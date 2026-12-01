@@ -34,7 +34,7 @@ interface VerifyValues {
 type AuthErrors = Partial<Record<keyof AuthValues, string>>;
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const MIN_PASSWORD_LENGTH = 12;
+const MIN_PASSWORD_LENGTH = 4;
 
 const MODE_COPY: Record<AuthMode, {
   heading: string;
