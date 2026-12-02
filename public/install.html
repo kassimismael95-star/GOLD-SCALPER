@@ -1,0 +1,135 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <meta name="theme-color" content="#101116">
+  <link rel="manifest" href="/manifest.json">
+
+  <title>Install Gold Scalper</title>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #101116;
+      color: white;
+      font-family: Arial, sans-serif;
+      padding: 24px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 380px;
+      text-align: center;
+    }
+
+    .logo {
+      width: 90px;
+      height: 90px;
+      margin: 0 auto 24px;
+    }
+
+    h1 {
+      color: #f5c542;
+      font-size: 27px;
+      margin-bottom: 12px;
+    }
+
+    p {
+      color: #a9abb5;
+      line-height: 1.6;
+      margin-bottom: 32px;
+    }
+
+    button {
+      width: 100%;
+      padding: 19px;
+      border: none;
+      border-radius: 14px;
+      background: linear-gradient(135deg, #ffe16b, #f4b900);
+      color: #101116;
+      font-size: 18px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    #message {
+      margin-top: 22px;
+      font-size: 14px;
+      color: #f5c542;
+      line-height: 1.6;
+    }
+  </style>
+</head>
+
+<body>
+  <main class="container">
+    <img
+      class="logo"
+      src="/icons/icon.svg"
+      alt="Gold Scalper"
+    >
+
+    <h1>GOLD MOBILE EA</h1>
+
+    <p>
+      Install Gold Scalper on your Android phone
+      and access it from your home screen.
+    </p>
+
+    <button id="installButton">
+      Install Gold Scalper
+    </button>
+
+    <div id="message"></div>
+  </main>
+
+  <script>
+    let installPrompt = null;
+
+    const installButton = document.getElementById("installButton");
+    const message = document.getElementById("message");
+
+    window.addEventListener("beforeinstallprompt", (event) => {
+      event.preventDefault();
+      installPrompt = event;
+    });
+
+    installButton.addEventListener("click", async () => {
+      if (installPrompt) {
+        installPrompt.prompt();
+
+        const result = await installPrompt.userChoice;
+
+        if (result.outcome === "accepted") {
+          message.textContent = "Gold Scalper installation started.";
+        } else {
+          message.textContent = "Installation was cancelled.";
+        }
+
+        installPrompt = null;
+        return;
+      }
+
+      message.textContent =
+        "If the installation prompt did not appear, open this page in Google Chrome, tap the menu (⋮), then choose Install app or Add to Home screen.";
+    });
+
+    window.addEventListener("appinstalled", () => {
+      message.textContent = "Gold Scalper has been installed!";
+      installButton.textContent = "App Installed";
+      installButton.disabled = true;
+    });
+  </script>
+</body>
+</html>
