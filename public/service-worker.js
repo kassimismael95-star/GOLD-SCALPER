@@ -1,12 +1,13 @@
 
-const CACHE_NAME = 'gold-mobile-ea-v1';
+const CACHE_NAME = 'gold-mobile-ea-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then(async (cache) => {
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
       await cache.add('/');
       await self.skipWaiting();
-    })
+    })()
   );
 });
 
@@ -37,11 +38,9 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Only handle this website's own files.
   if (url.origin !== self.location.origin) return;
 
-  // Never cache API, authentication, account, licence,
-  // payment, wallet, or other personal data.
+  // Never cache API or private account data.
   if (
     /\/(api|auth|payments?|accounts?|licenses?|licences?|wallet|admin)(\/|$)/i.test(
       url.pathname
@@ -50,7 +49,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Website navigation: try the live website first.
+  // Always try the latest website page first.
   if (request.mode === 'navigate') {
     event.respondWith(
       (async () => {
@@ -66,12 +65,15 @@ self.addEventListener('fetch', (event) => {
         } catch {
           return (
             (await caches.match('/')) ||
-            new Response('You are offline. Please reconnect to use Gold Scalper.', {
-              status: 503,
-              headers: {
-                'Content-Type': 'text/plain; charset=utf-8'
+            new Response(
+              'You are offline. Please reconnect to use Gold Scalper.',
+              {
+                status: 503,
+                headers: {
+                  'Content-Type': 'text/plain; charset=utf-8'
+                }
               }
-            })
+            )
           );
         }
       })()
@@ -80,7 +82,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Cache static frontend assets for faster loading.
+  // Network-first for frontend assets so updated code is used.
   if (
     /\.(js|css|png|jpg|jpeg|webp|svg|ico|woff2?)$/i.test(
       url.pathname
@@ -89,18 +91,28 @@ self.addEventListener('fetch', (event) => {
   ) {
     event.respondWith(
       (async () => {
-        const cached = await caches.match(request);
+        const cache = await caches.open(CACHE_NAME);
 
-        if (cached) return cached;
+        try {
+          const response = await fetch(request);
 
-        const response = await fetch(request);
+          if (response.ok) {
+            await cache.put(request, response.clone());
+          }
 
-        if (response.ok) {
-          const cache = await caches.open(CACHE_NAME);
-          await cache.put(request, response.clone());
+          return response;
+        } catch {
+          const cached = await cache.match(request);
+
+          if (cached) return cached;
+
+          return new Response('Asset unavailable while offline.', {
+            status: 503,
+            headers: {
+              'Content-Type': 'text/plain; charset=utf-8'
+            }
+          });
         }
-
-        return response;
       })()
     );
   }
