@@ -1,0 +1,29 @@
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="100" fill="#101116"/>
+  <rect
+    x="48"
+    y="48"
+    width="416"
+    height="416"
+    rx="76"
+    fill="none"
+    stroke="#DCAE3F"
+    stroke-width="18"
+  />
+  <path
+    d="M130 350V270H190V350Z
+       M220 350V210H280V350Z
+       M310 350V150H370V350Z"
+    fill="#EABC4D"
+  />
+  <path
+    d="M120 235L215 170L285 190L390 105"
+    fill="none"
+    stroke="#FFE09A"
+    stroke-width="22"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="390" cy="105" r="18" fill="#FFE09A"/>
+</svg>
