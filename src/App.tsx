@@ -1,4 +1,3 @@
-
 import {
   useCallback,
   useEffect,
@@ -436,8 +435,6 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | number | null>(null);
 
   const [entitlement, setEntitlement] = useState<Entitlement | null>(null);
-  // A license is re-entered after a stopped bot session is reopened. The
-  // server entitlement remains authoritative; this is only the UI session gate.
   const [licenseUnlocked, setLicenseUnlocked] = useState(false);
 
   const [paymentMethod, setPaymentMethod] = useState<
@@ -534,6 +531,7 @@ export default function App() {
         const plans = result.plans.filter((plan: SubscriptionPlan) =>
           ['PLAN_15D', 'PLAN_33D', 'PLAN_70D'].includes(plan.plan_code)
         );
+
         if (plans.length) {
           setAvailablePlans(plans);
           setSelectedPlanCode(plans[0].plan_code);
@@ -551,6 +549,7 @@ export default function App() {
           code: result.code || 'BOSSMODE30D',
           expires_at: result.expires_at || null,
         }));
+
         setLicenseUnlocked(true);
         setShowPlanSelection(false);
         setPage('activation');
@@ -566,6 +565,7 @@ export default function App() {
       const rows: Account[] = (result.accounts || []).filter(
         (account: Account) => !account.is_deleted
       );
+
       if (rows.length) {
         setSelectedId(rows[0].id);
         setPage('home');
@@ -614,12 +614,10 @@ export default function App() {
         setLicenseUnlocked(false);
         setPage('activation');
       } else {
-        // Restore directly to the active dashboard when the server confirms
-        // the customer's bot was left running. A stopped session must re-enter
-        // its license key after a full page/app reload.
         const runningAccount = rows.find(
           (account) => account.desired_state === 'RUNNING'
         );
+
         if (runningAccount) {
           setSelectedId(runningAccount.id);
           setLicenseUnlocked(true);
@@ -665,19 +663,26 @@ export default function App() {
 
   useEffect(() => {
     if (!authenticated) return;
+
     let active = true;
+
     api<any>('/api/health/ready', 'GET', undefined, false)
       .then((result) => {
         if (!active) return;
+
         setLiveTradingEnabled(Boolean(result.live_trading_enabled));
         setLiveTradingStatusKnown(true);
       })
       .catch(() => {
         if (!active) return;
+
         setLiveTradingEnabled(false);
         setLiveTradingStatusKnown(false);
       });
-    return () => { active = false; };
+
+    return () => {
+      active = false;
+    };
   }, [authenticated]);
 
   useEffect(() => {
@@ -702,6 +707,7 @@ export default function App() {
     }
 
     let active = true;
+
     setMomoQuote(null);
     setMomoQuoteError('');
 
@@ -726,17 +732,28 @@ export default function App() {
     const url = new URL(window.location.href);
     const paymentState = url.searchParams.get('payment');
     const txRef = url.searchParams.get('tx_ref') || '';
+
     if (!paymentState) return;
 
     url.searchParams.delete('payment');
     url.searchParams.delete('tx_ref');
-    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+
+    window.history.replaceState(
+      {},
+      '',
+      `${url.pathname}${url.search}${url.hash}`
+    );
 
     if (paymentState === 'pending' && txRef) {
       setPendingPaymentRef(txRef);
       setPaymentWaiting(true);
       setPage('activation');
-      say('Payment is awaiting provider confirmation. Keep this page open or return later.', true);
+
+      say(
+        'Payment is awaiting provider confirmation. Keep this page open or return later.',
+        true
+      );
+
       return;
     }
 
@@ -746,40 +763,64 @@ export default function App() {
           const payment = await api<any>(
             `/api/payments/flutterwave/status?tx_ref=${encodeURIComponent(txRef)}`
           );
+
           if (String(payment.status).toUpperCase() === 'SUCCESS') {
             setPendingPaymentRef('');
             setPaymentWaiting(false);
             setLicenseUnlocked(true);
             setShowPlanSelection(false);
             setAvailablePlans([]);
+
             const status = await api<Entitlement>('/api/licences/status');
             setEntitlement(status);
+
             await loadData();
             await navigateAfterEntitlement();
+
             say('Payment verified. Your subscription is active.', true);
           } else {
             setPendingPaymentRef(txRef);
             setPaymentWaiting(true);
             setPage('activation');
-            say('Payment received by the provider is still being verified.', true);
+
+            say(
+              'Payment received by the provider is still being verified.',
+              true
+            );
           }
         } catch {
           setPendingPaymentRef(txRef);
           setPaymentWaiting(true);
           setPage('activation');
-          say('Checking payment confirmation. Your license will activate after verification.', true);
+
+          say(
+            'Checking payment confirmation. Your license will activate after verification.',
+            true
+          );
         }
       })();
+
       return;
     }
 
-    if (paymentState === 'verification_failed' || paymentState === 'cancelled') {
+    if (
+      paymentState === 'verification_failed' ||
+      paymentState === 'cancelled'
+    ) {
       setPaymentWaiting(false);
       setPendingPaymentRef('');
+
       say('Payment was not confirmed. You can choose a payment method and try again.');
+
       void openPaidPlanSelection();
     }
-  }, [authenticated, loadData, openPaidPlanSelection, navigateAfterEntitlement, say]);
+  }, [
+    authenticated,
+    loadData,
+    openPaidPlanSelection,
+    navigateAfterEntitlement,
+    say,
+  ]);
 
   useEffect(() => {
     if (!authenticated || !pendingPaymentRef) return;
@@ -789,10 +830,12 @@ export default function App() {
 
     const poll = async () => {
       if (!active) return;
+
       try {
         const payment = await api<any>(
           `/api/payments/flutterwave/status?tx_ref=${encodeURIComponent(pendingPaymentRef)}`
         );
+
         const status = String(payment.status || '').toUpperCase();
 
         if (status === 'SUCCESS') {
@@ -801,32 +844,44 @@ export default function App() {
           setLicenseUnlocked(true);
           setShowPlanSelection(false);
           setAvailablePlans([]);
-          const entitlementResult = await api<Entitlement>('/api/licences/status');
+
+          const entitlementResult = await api<Entitlement>(
+            '/api/licences/status'
+          );
+
           setEntitlement(entitlementResult);
+
           await loadData();
+
           setPage('home');
           say('Payment verified. Your subscription is active.', true);
+
           return;
         }
 
         if (status === 'FAILED' || status === 'INIT_FAILED') {
           setPendingPaymentRef('');
           setPaymentWaiting(false);
+
           say('The payment was not completed. Please choose a plan and try again.');
+
           await openPaidPlanSelection();
         }
       } catch {
-        // Temporary provider/API errors are retried; they do not mean payment failed.
+        // Temporary provider/API errors are retried.
       }
     };
 
     void poll();
+
     const timer = window.setInterval(() => {
       attempts += 1;
+
       if (attempts >= 120) {
         window.clearInterval(timer);
         return;
       }
+
       void poll();
     }, 5000);
 
@@ -834,7 +889,14 @@ export default function App() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [authenticated, pendingPaymentRef, loadData, openPaidPlanSelection, navigateAfterEntitlement, say]);
+  }, [
+    authenticated,
+    pendingPaymentRef,
+    loadData,
+    openPaidPlanSelection,
+    navigateAfterEntitlement,
+    say,
+  ]);
 
   const run = async (
     key: string,
@@ -879,7 +941,12 @@ export default function App() {
 
           await loadData();
           await navigateAfterEntitlement();
-          say('Your paid subscription is already active. Welcome back.', true);
+
+          say(
+            'Your paid subscription is already active. Welcome back.',
+            true
+          );
+
           return;
         }
 
@@ -908,6 +975,7 @@ export default function App() {
           setLicense('');
 
           say('Choose a subscription plan to continue.', true);
+
           return;
         }
 
@@ -943,6 +1011,7 @@ export default function App() {
       const selectedPlan = availablePlans.find(
         (plan) => plan.plan_code === selectedPlanCode
       );
+
       if (!selectedPlan) {
         throw new Error('Select a valid subscription plan.');
       }
@@ -951,8 +1020,11 @@ export default function App() {
         if (!mobileNumber.trim()) {
           throw new Error('Enter the MTN or Airtel mobile money number.');
         }
+
         if (!momoQuote) {
-          throw new Error(momoQuoteError || 'The UGX payment quote is not available.');
+          throw new Error(
+            momoQuoteError || 'The UGX payment quote is not available.'
+          );
         }
 
         const result = await api<any>(
@@ -967,21 +1039,28 @@ export default function App() {
         );
 
         if (!result.tx_ref) {
-          throw new Error('The payment server did not return a transaction reference.');
+          throw new Error(
+            'The payment server did not return a transaction reference.'
+          );
         }
 
         setPendingPaymentRef(String(result.tx_ref));
         setPaymentWaiting(true);
         setShowPlanSelection(false);
         setLicense('');
+
         say(
           `Payment request sent to ${mobileNetwork} ${mobileNumber.trim()}. Approve it on your phone.`,
           true
         );
 
-        if (result.authorization_url && String(result.authorization_url).startsWith('https://')) {
+        if (
+          result.authorization_url &&
+          String(result.authorization_url).startsWith('https://')
+        ) {
           window.location.assign(result.authorization_url);
         }
+
         return;
       }
 
@@ -995,14 +1074,18 @@ export default function App() {
         }
       );
 
-      if (!result.checkout_url || !String(result.checkout_url).startsWith('https://')) {
-        throw new Error('The payment server did not return a secure checkout link.');
+      if (
+        !result.checkout_url ||
+        !String(result.checkout_url).startsWith('https://')
+      ) {
+        throw new Error(
+          'The payment server did not return a secure checkout link.'
+        );
       }
 
       setPendingPaymentRef(String(result.tx_ref || ''));
       window.location.assign(result.checkout_url);
     });
-
 
   const createAccount = () =>
     run('account', async () => {
@@ -1039,7 +1122,11 @@ export default function App() {
       if (result.ea_token) {
         setNewToken(result.ea_token);
       }
-      if (result.account?.id !== undefined && result.account?.id !== null) {
+
+      if (
+        result.account?.id !== undefined &&
+        result.account?.id !== null
+      ) {
         setSelectedId(result.account.id);
       }
 
@@ -1067,17 +1154,23 @@ export default function App() {
       const login = credentials.login.trim();
       const server = credentials.server.trim();
       const symbol = credentials.symbol.trim() || 'XAUUSD';
+
       const identityChanged =
-        login !== String(selected.login) || server !== selected.server;
+        login !== String(selected.login) ||
+        server !== selected.server;
 
       if (!/^\d+$/.test(login)) {
         throw new Error('MT5 login ID must contain numbers only.');
       }
+
       if (!server) {
         throw new Error('Enter your broker server.');
       }
+
       if (identityChanged && !credentials.password) {
-        throw new Error('Enter the MT5 password for the account you are connecting.');
+        throw new Error(
+          'Enter the MT5 password for the account you are connecting.'
+        );
       }
 
       const result = await api<any>(
@@ -1098,6 +1191,7 @@ export default function App() {
       }));
 
       await loadData();
+
       say(
         result.password_updated
           ? 'MT5 account details and password saved securely. The account remains stopped until you start it again.'
@@ -1106,7 +1200,10 @@ export default function App() {
       );
     });
 
-  const waitForCommand = async (accountId: number, commandId: number) => {
+  const waitForCommand = async (
+    accountId: number,
+    commandId: number
+  ) => {
     for (let attempt = 0; attempt < 30; attempt += 1) {
       const status = await api<any>(
         `/api/accounts/${accountId}/commands/${commandId}`
@@ -1114,35 +1211,56 @@ export default function App() {
 
       if (status.status === 'DONE') {
         const result = status.result || {};
+
         if (result.accepted === false) {
           throw new Error(
             result.reason || 'The execution server rejected the command.'
           );
         }
+
         return status;
       }
 
-      if (status.status === 'FAILED' || status.status === 'CANCELLED') {
-        throw new Error('The execution server did not complete the command.');
+      if (
+        status.status === 'FAILED' ||
+        status.status === 'CANCELLED'
+      ) {
+        throw new Error(
+          'The execution server did not complete the command.'
+        );
       }
 
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 1000));
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, 1000)
+      );
     }
 
-    throw new Error('The execution server has not acknowledged the command yet.');
+    throw new Error(
+      'The execution server has not acknowledged the command yet.'
+    );
   };
 
-  const waitForEntriesState = async (accountId: number, enabled: boolean) => {
+  const waitForEntriesState = async (
+    accountId: number,
+    enabled: boolean
+  ) => {
     for (let attempt = 0; attempt < 15; attempt += 1) {
       const response = await api<any>('/api/accounts');
+
       const account = (response.accounts || []).find(
         (item: Account) => String(item.id) === String(accountId)
       );
+
       const telemetry = account?.telemetry;
+
       const updatedAt = telemetry?.updated_at
         ? new Date(telemetry.updated_at).getTime()
         : 0;
-      const fresh = Number.isFinite(updatedAt) && Date.now() - updatedAt <= 30000;
+
+      const fresh =
+        Number.isFinite(updatedAt) &&
+        Date.now() - updatedAt <= 30000;
+
       if (
         account &&
         telemetry &&
@@ -1152,39 +1270,26 @@ export default function App() {
       ) {
         return account;
       }
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 1000));
+
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, 1000)
+      );
     }
+
     return null;
   };
 
-  const command = (name: string) =>
+  // Only the normal START and STOP commands are supported by this dashboard.
+  const command = (name: 'START' | 'STOP') =>
     run(name, async () => {
-      if (name === 'EMERGENCY_STOP') {
-        if (!accounts.length) {
-          throw new Error('There are no MT5 accounts to stop.');
-        }
-
-        const result = await api<any>(
-          '/api/accounts/emergency-stop-all',
-          'POST',
-          {}
-        );
-        const commands = Array.isArray(result.commands) ? result.commands : [];
-        await loadData();
-
-        say(
-          `Emergency stop queued for ${commands.length} account(s). New entries are blocked by the server immediately; execution workers will acknowledge the command. Existing positions remain managed.`,
-          true
-        );
-        return;
-      }
-
       if (!selected) {
         throw new Error('Connect an MT5 account first.');
       }
 
       if (name === 'START' && !hasEntitlement) {
-        throw new Error('An active license is required to start the bot.');
+        throw new Error(
+          'An active license is required to start the bot.'
+        );
       }
 
       const result = await api<any>(
@@ -1205,32 +1310,51 @@ export default function App() {
       );
 
       if (name === 'START') {
-        const account = await waitForEntriesState(Number(selected.id), true);
+        const account = await waitForEntriesState(
+          Number(selected.id),
+          true
+        );
+
         await loadData();
+
         if (!account) {
           say(
             'START was acknowledged, but the latest broker heartbeat has not confirmed entries are enabled. Check the account connection and live authorization.',
             false
           );
+
           return;
         }
-        say('START confirmed by the execution server and broker heartbeat.', true);
+
+        say(
+          'START confirmed by the execution server and broker heartbeat.',
+          true
+        );
       } else {
-        const account = await waitForEntriesState(Number(selected.id), false);
+        const account = await waitForEntriesState(
+          Number(selected.id),
+          false
+        );
+
         await loadData();
+
         if (!account) {
           say(
             'STOP was acknowledged, but a fresh broker heartbeat has not yet confirmed entries are disabled. The server has set the account to STOPPED; check the execution connection.',
             false
           );
+
           return;
         }
-        say('STOP confirmed by the execution server and broker heartbeat. Existing positions remain under position management.', true);
+
+        say(
+          'STOP confirmed by the execution server and broker heartbeat. Existing positions remain under position management.',
+          true
+        );
       }
 
       return acknowledged;
     });
-
 
   const doLogout = () =>
     run('logout', async () => {
@@ -1279,12 +1403,16 @@ export default function App() {
       selected?.actual_state !== 'STALE'
   );
 
-  const entriesEnabled = Boolean(selected?.telemetry?.entries_enabled);
+  const entriesEnabled = Boolean(
+    selected?.telemetry?.entries_enabled
+  );
+
   const running = Boolean(
     selected?.desired_state === 'RUNNING' ||
-    selected?.actual_state === 'RUNNING' ||
-    entriesEnabled
+      selected?.actual_state === 'RUNNING' ||
+      entriesEnabled
   );
+
   const botStatus = running
     ? entriesEnabled
       ? 'RUNNING'
@@ -1292,6 +1420,7 @@ export default function App() {
         ? 'STARTING'
         : 'STOPPING'
     : 'STOPPED';
+
   const telemetry = selected?.telemetry;
 
   return (
@@ -1385,19 +1514,22 @@ export default function App() {
               ) : paymentWaiting ? (
                 <div className="stack payment-waiting">
                   <h3>PAYMENT PENDING</h3>
+
                   <p className="muted">
-                    Your payment is awaiting confirmation. If you selected mobile
-                    money, approve the prompt through your provider on your phone.
-                    Your subscription starts only after the backend verifies the
-                    payment with Flutterwave.
+                    Your payment is awaiting confirmation. If you selected
+                    mobile money, approve the prompt through your provider
+                    on your phone. Your subscription starts only after the
+                    backend verifies the payment with Flutterwave.
                   </p>
+
                   <p className="muted small">
                     Reference: <b>{pendingPaymentRef || 'Checking provider return'}</b>
                   </p>
+
                   <p className="muted small">
-                    This page checks payment status automatically. You can close
-                    the website and return later; the server will keep processing
-                    the payment notification.
+                    This page checks payment status automatically. You can
+                    close the website and return later; the server will keep
+                    processing the payment notification.
                   </p>
                 </div>
               ) : (
@@ -1427,9 +1559,11 @@ export default function App() {
                   ) : (
                     <div className="stack">
                       <h3>Choose Your Subscription</h3>
+
                       <p className="muted">
-                        Select a plan and payment method. Card checkout offers
-                        other methods enabled for your Flutterwave account.
+                        Select a plan and payment method. Card checkout
+                        offers other methods enabled for your Flutterwave
+                        account.
                       </p>
 
                       {availablePlans.map((plan) => (
@@ -1437,9 +1571,13 @@ export default function App() {
                           type="button"
                           key={plan.plan_code}
                           className={`account-choice ${
-                            selectedPlanCode === plan.plan_code ? 'selected' : ''
+                            selectedPlanCode === plan.plan_code
+                              ? 'selected'
+                              : ''
                           }`}
-                          onClick={() => setSelectedPlanCode(plan.plan_code)}
+                          onClick={() =>
+                            setSelectedPlanCode(plan.plan_code)
+                          }
                         >
                           <b>
                             {plan.duration_days} Days — {plan.currency}{' '}
@@ -1450,39 +1588,59 @@ export default function App() {
                       ))}
 
                       <h3>PAYMENT METHOD</h3>
+
                       <button
                         type="button"
                         className={`account-choice ${
-                          paymentMethod === 'UGANDA_MOBILE_MONEY' ? 'selected' : ''
+                          paymentMethod === 'UGANDA_MOBILE_MONEY'
+                            ? 'selected'
+                            : ''
                         }`}
-                        onClick={() => setPaymentMethod('UGANDA_MOBILE_MONEY')}
+                        onClick={() =>
+                          setPaymentMethod('UGANDA_MOBILE_MONEY')
+                        }
                       >
                         <b>MTN / Airtel Mobile Money</b>
                         <span>Pay in UGX and approve on your phone</span>
                       </button>
+
                       <button
                         type="button"
                         className={`account-choice ${
-                          paymentMethod === 'CHECKOUT' ? 'selected' : ''
+                          paymentMethod === 'CHECKOUT'
+                            ? 'selected'
+                            : ''
                         }`}
                         onClick={() => setPaymentMethod('CHECKOUT')}
                       >
                         <b>Debit / Credit Card & Checkout</b>
-                        <span>Visa, Mastercard and methods enabled by Flutterwave</span>
+                        <span>
+                          Visa, Mastercard and methods enabled by
+                          Flutterwave
+                        </span>
                       </button>
 
                       {paymentMethod === 'UGANDA_MOBILE_MONEY' && (
                         <div className="stack">
                           <label className="field">
                             <span>MOBILE MONEY NETWORK</span>
+
                             <select
                               value={mobileNetwork}
                               onChange={(event) =>
-                                setMobileNetwork(event.target.value as 'MTN' | 'AIRTEL')
+                                setMobileNetwork(
+                                  event.target.value as
+                                    | 'MTN'
+                                    | 'AIRTEL'
+                                )
                               }
                             >
-                              <option value="MTN">MTN Mobile Money</option>
-                              <option value="AIRTEL">Airtel Money</option>
+                              <option value="MTN">
+                                MTN Mobile Money
+                              </option>
+                              <option value="AIRTEL">
+                                Airtel Money
+                              </option>
                             </select>
                           </label>
 
@@ -1497,19 +1655,32 @@ export default function App() {
                           {momoQuote && (
                             <div className="subtle-card">
                               <b>Amount to approve</b>
+
                               <p className="muted">
-                                UGX {Number(momoQuote.charge_amount).toLocaleString()}
+                                UGX{' '}
+                                {Number(
+                                  momoQuote.charge_amount
+                                ).toLocaleString()}
                               </p>
+
                               <p className="muted small">
-                                Conversion rate: 1 USD = {Number(momoQuote.fx_rate).toLocaleString()} UGX
+                                Conversion rate: 1 USD ={' '}
+                                {Number(
+                                  momoQuote.fx_rate
+                                ).toLocaleString()}{' '}
+                                UGX
                               </p>
                             </div>
                           )}
 
-                          {momoQuoteError && <Message text={momoQuoteError} />}
+                          {momoQuoteError && (
+                            <Message text={momoQuoteError} />
+                          )}
+
                           <p className="muted small">
-                            Never enter your mobile money PIN on this website.
-                            Approve the charge only through your mobile money provider.
+                            Never enter your mobile money PIN on this
+                            website. Approve the charge only through your
+                            mobile money provider.
                           </p>
                         </div>
                       )}
@@ -1543,14 +1714,18 @@ export default function App() {
                   )}
                 </>
               )}
-
             </div>
 
             {hasEntitlement && (
               <>
                 <div className="row-between">
                   <h2>MT5 Connection</h2>
-                  <span className={`pill ${connected ? 'pill-green' : ''}`}>
+
+                  <span
+                    className={`pill ${
+                      connected ? 'pill-green' : ''
+                    }`}
+                  >
                     {connected ? 'CONNECTED' : 'NOT CONNECTED'}
                   </span>
                 </div>
@@ -1564,7 +1739,8 @@ export default function App() {
                         type="button"
                         key={account.id}
                         className={`account-choice ${
-                          String(selected?.id) === String(account.id)
+                          String(selected?.id) ===
+                          String(account.id)
                             ? 'selected'
                             : ''
                         }`}
@@ -1579,7 +1755,9 @@ export default function App() {
 
                     <Button
                       kind="outline"
-                      onClick={() => setShowCreate((value) => !value)}
+                      onClick={() =>
+                        setShowCreate((value) => !value)
+                      }
                     >
                       {showCreate
                         ? 'Cancel'
@@ -1662,7 +1840,9 @@ export default function App() {
                         <button
                           type="button"
                           className={
-                            accountMode === 'demo' ? 'selected' : ''
+                            accountMode === 'demo'
+                              ? 'selected'
+                              : ''
                           }
                           onClick={() => setAccountMode('demo')}
                         >
@@ -1672,7 +1852,9 @@ export default function App() {
                         <button
                           type="button"
                           className={
-                            accountMode === 'live' ? 'selected' : ''
+                            accountMode === 'live'
+                              ? 'selected'
+                              : ''
                           }
                           onClick={() => setAccountMode('live')}
                         >
@@ -1715,9 +1897,10 @@ export default function App() {
                     </Button>
 
                     <p className="muted small">
-                      Your MT5 account details are saved to your signed-in
-                      account on the server. Your password is encrypted and is
-                      never returned to the browser or saved in browser storage.
+                      Your MT5 account details are saved to your
+                      signed-in account on the server. Your password
+                      is encrypted and is never returned to the browser
+                      or saved in browser storage.
                     </p>
                   </div>
                 )}
@@ -1736,7 +1919,9 @@ export default function App() {
                     <Info
                       label="CONNECTION"
                       value={
-                        connected ? 'CONNECTED' : 'WAITING FOR MT5'
+                        connected
+                          ? 'CONNECTED'
+                          : 'WAITING FOR MT5'
                       }
                     />
 
@@ -1744,7 +1929,10 @@ export default function App() {
                       label="LOGIN ID"
                       value={credentials.login}
                       onChange={(value) =>
-                        setCredentials((current) => ({ ...current, login: value }))
+                        setCredentials((current) => ({
+                          ...current,
+                          login: value,
+                        }))
                       }
                       inputMode="numeric"
                       placeholder="MT5 login ID"
@@ -1754,7 +1942,10 @@ export default function App() {
                       label="BROKER SERVER"
                       value={credentials.server}
                       onChange={(value) =>
-                        setCredentials((current) => ({ ...current, server: value }))
+                        setCredentials((current) => ({
+                          ...current,
+                          server: value,
+                        }))
                       }
                       placeholder="Exact MT5 server name"
                     />
@@ -1763,7 +1954,10 @@ export default function App() {
                       label="BROKER"
                       value={credentials.broker}
                       onChange={(value) =>
-                        setCredentials((current) => ({ ...current, broker: value }))
+                        setCredentials((current) => ({
+                          ...current,
+                          broker: value,
+                        }))
                       }
                       placeholder="Broker name"
                     />
@@ -1772,7 +1966,10 @@ export default function App() {
                       label="GOLD SYMBOL"
                       value={credentials.symbol}
                       onChange={(value) =>
-                        setCredentials((current) => ({ ...current, symbol: value }))
+                        setCredentials((current) => ({
+                          ...current,
+                          symbol: value,
+                        }))
                       }
                       placeholder="XAUUSD"
                     />
@@ -1781,16 +1978,20 @@ export default function App() {
                       label="MT5 PASSWORD (OPTIONAL)"
                       value={credentials.password}
                       onChange={(value) =>
-                        setCredentials((current) => ({ ...current, password: value }))
+                        setCredentials((current) => ({
+                          ...current,
+                          password: value,
+                        }))
                       }
                       secret
                       placeholder="Leave blank to keep current password"
                     />
 
                     <p className="muted small">
-                      Stop the bot first. If the account has open positions, wait
-                      until the broker confirms the account is flat before changing
-                      its login or server. Updating credentials never closes trades.
+                      Stop the bot first. If the account has open
+                      positions, wait until the broker confirms the
+                      account is flat before changing its login or
+                      server. Updating credentials never closes trades.
                     </p>
 
                     <Button
@@ -1851,13 +2052,21 @@ export default function App() {
 
               <Metric
                 label="Balance"
-                value={selected ? money(telemetry?.balance) : 'NO ACCOUNT'}
+                value={
+                  selected
+                    ? money(telemetry?.balance)
+                    : 'NO ACCOUNT'
+                }
                 icon={<Wallet />}
               />
 
               <Metric
                 label="Equity"
-                value={selected ? money(telemetry?.equity) : 'NO ACCOUNT'}
+                value={
+                  selected
+                    ? money(telemetry?.equity)
+                    : 'NO ACCOUNT'
+                }
                 icon={<TrendingUp />}
               />
 
@@ -1865,7 +2074,9 @@ export default function App() {
                 label="Open Positions"
                 value={
                   selected
-                    ? String(telemetry?.open_positions_count ?? '—')
+                    ? String(
+                        telemetry?.open_positions_count ?? '—'
+                      )
                     : 'NO ACCOUNT'
                 }
                 icon={<Layers />}
@@ -1879,10 +2090,15 @@ export default function App() {
 
                 <select
                   value={selected?.id ?? ''}
-                  onChange={(event) => setSelectedId(event.target.value)}
+                  onChange={(event) =>
+                    setSelectedId(event.target.value)
+                  }
                 >
                   {accounts.map((account) => (
-                    <option key={account.id} value={account.id}>
+                    <option
+                      key={account.id}
+                      value={account.id}
+                    >
                       {account.label} · {account.mode.toUpperCase()} ·{' '}
                       {account.login}
                     </option>
@@ -1909,17 +2125,6 @@ export default function App() {
                 icon={<Square size={18} />}
               >
                 Stop Bot
-              </Button>
-
-              <Button
-                kind="danger"
-                compact
-                disabled={!accounts.length}
-                busy={busyAction === 'EMERGENCY_STOP'}
-                onClick={() => void command('EMERGENCY_STOP')}
-                icon={<AlertTriangle size={16} />}
-              >
-                Emergency Stop All Accounts
               </Button>
             </div>
 
@@ -1951,7 +2156,12 @@ export default function App() {
             <div className="subtle-card">
               <div className="row-between">
                 <b>Account Status</b>
-                <span className={`pill ${connected ? 'pill-green' : ''}`}>
+
+                <span
+                  className={`pill ${
+                    connected ? 'pill-green' : ''
+                  }`}
+                >
                   {selected?.actual_state || 'NO ACCOUNT'}
                 </span>
               </div>
@@ -1964,7 +2174,9 @@ export default function App() {
 
               <p className="muted small">
                 Last update:{' '}
-                {formatTime(telemetry?.updated_at || selected?.last_seen)}
+                {formatTime(
+                  telemetry?.updated_at || selected?.last_seen
+                )}
               </p>
             </div>
           </section>
@@ -1976,15 +2188,22 @@ export default function App() {
 
             <div className="panel stack">
               <h3>ACCOUNT</h3>
-              <Info label="Email session" value="Authenticated" />
+
+              <Info
+                label="Email session"
+                value="Authenticated"
+              />
+
               <Info
                 label="License"
                 value={entitlement?.code || 'NONE'}
               />
+
               <Info
                 label="License status"
                 value={hasEntitlement ? 'ACTIVE' : 'INACTIVE'}
               />
+
               <Info
                 label="Expiry"
                 value={formatTime(entitlement?.expires_at)}
@@ -1993,8 +2212,17 @@ export default function App() {
 
             <div className="panel stack">
               <h3>MT5 ACCOUNT</h3>
-              <Info label="Login ID" value={selected?.login || '—'} />
-              <Info label="Broker server" value={selected?.server || '—'} />
+
+              <Info
+                label="Login ID"
+                value={selected?.login || '—'}
+              />
+
+              <Info
+                label="Broker server"
+                value={selected?.server || '—'}
+              />
+
               <Info
                 label="Mode"
                 value={selected?.mode?.toUpperCase() || '—'}
@@ -2071,7 +2299,13 @@ function Metric({
   );
 }
 
-function Info({ label, value }: { label: string; value: string }) {
+function Info({
+  label,
+  value,
+}: {
+  label: string;
+  value: string;
+}) {
   return (
     <div className="info-row">
       <span>{label}</span>
