@@ -367,15 +367,14 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
         }
 
         await api(
-          '/api/auth/password/change',
-          'POST',
-          {
-            email: normalizedEmail,
-            current_password: currentPassword,
-            new_password: newPassword,
-          },
-          false
-        );
+  '/api/auth/password/change',
+  'POST',
+  {
+    current_password: currentPassword,
+    new_password: newPassword,
+  },
+  true
+);
 
         setPassword('');
         setCurrentPassword('');
