@@ -1,5 +1,5 @@
 
-import {
+import React, {
   useCallback,
   useEffect,
   useMemo,
@@ -96,10 +96,10 @@ const getError = (error: unknown) =>
     ? error.message
     : 'Something went wrong. Please try again.';
 
-/**
- * GOLD MOBILE EA brand mark.
- * This is an inline vector logo, so it does not depend on an external image.
- */
+/* =========================================================
+   GOLD MOBILE EA BRAND MARK
+========================================================= */
+
 function BrandMark() {
   return (
     <span className="brand-icon" aria-label="GOLD MOBILE EA logo">
@@ -113,26 +113,29 @@ function BrandMark() {
       >
         <path
           d="M24 3.5 43 14.25v19.5L24 44.5 5 33.75v-19.5L24 3.5Z"
-          fill="#DCEEFF"
-          stroke="#65A9E8"
+          fill="#123F68"
+          stroke="#E6BD62"
           strokeWidth="2"
         />
+
         <path
           d="m13 29 7-10 5 6 4-5 6 9"
-          stroke="#176BB4"
+          stroke="#FFE3A0"
           strokeWidth="3"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
+
         <path
           d="M13 34h22"
-          stroke="#176BB4"
+          stroke="#FFE3A0"
           strokeWidth="2.5"
           strokeLinecap="round"
         />
+
         <path
           d="m20 19 4-5 4 5"
-          stroke="#D4A84E"
+          stroke="#E6BD62"
           strokeWidth="2.5"
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -141,6 +144,10 @@ function BrandMark() {
     </span>
   );
 }
+
+/* =========================================================
+   FORM FIELD
+========================================================= */
 
 function Field({
   label,
@@ -194,6 +201,10 @@ function Field({
   );
 }
 
+/* =========================================================
+   MESSAGE
+========================================================= */
+
 function Message({
   text,
   ok = false,
@@ -211,6 +222,10 @@ function Message({
     </div>
   );
 }
+
+/* =========================================================
+   BUTTON
+========================================================= */
 
 function Button({
   children,
@@ -241,6 +256,10 @@ function Button({
     </button>
   );
 }
+
+/* =========================================================
+   AUTHENTICATION
+========================================================= */
 
 function Auth({ onAuthed }: { onAuthed: () => void }) {
   const [mode, setMode] = useState<
@@ -472,6 +491,7 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
                 <LockKeyhole size={19} />
                 <b>Password security</b>
               </div>
+
               <p className="muted small">
                 Your current password is checked by the server. Your new
                 password is saved to your account only after verification.
@@ -565,6 +585,10 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
   );
 }
 
+/* =========================================================
+   MAIN APPLICATION
+========================================================= */
+
 export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
   const [checking, setChecking] = useState(true);
@@ -620,6 +644,7 @@ export default function App() {
         symbol: 'XAUUSD',
         password: '',
       }));
+
       return;
     }
 
@@ -644,6 +669,7 @@ export default function App() {
   const navigateAfterEntitlement = useCallback(async () => {
     try {
       const result = await api<any>('/api/accounts');
+
       const rows: Account[] = (result.accounts || []).filter(
         (account: Account) => !account.is_deleted
       );
@@ -714,6 +740,8 @@ export default function App() {
     }
   }, [authenticated]);
 
+  /* Restore saved login session */
+
   useEffect(() => {
     let alive = true;
 
@@ -738,11 +766,15 @@ export default function App() {
     };
   }, []);
 
+  /* Initial account and licence loading */
+
   useEffect(() => {
     if (authenticated) {
       void loadData();
     }
   }, [authenticated, loadData]);
+
+  /* Backend live trading authorization */
 
   useEffect(() => {
     if (!authenticated) return;
@@ -767,6 +799,8 @@ export default function App() {
       active = false;
     };
   }, [authenticated]);
+
+  /* Automatic dashboard refresh */
 
   useEffect(() => {
     if (!authenticated) return;
@@ -794,6 +828,8 @@ export default function App() {
     }
   };
 
+  /* Licence activation - backend remains authoritative */
+
   const activateLicense = () =>
     run('license', async () => {
       const code = license.trim().toUpperCase();
@@ -802,7 +838,6 @@ export default function App() {
         throw new Error('Enter your license key.');
       }
 
-      // Licence validity and activation limits are controlled by the backend.
       const result = await api<any>(
         '/api/licences/activate',
         'POST',
@@ -818,6 +853,7 @@ export default function App() {
       }
 
       setLicense('');
+
       setEntitlement({
         active: true,
         code: result.code || code,
@@ -825,6 +861,7 @@ export default function App() {
         trial_uses: result.trial_uses,
         trial_uses_remaining: result.trial_uses_remaining,
       });
+
       setLicenseUnlocked(true);
 
       await loadData();
@@ -835,6 +872,8 @@ export default function App() {
         true
       );
     });
+
+  /* Create MT5 account */
 
   const createAccount = () =>
     run('account', async () => {
@@ -894,6 +933,8 @@ export default function App() {
       );
     });
 
+  /* Update existing MT5 account credentials */
+
   const saveCredentials = () =>
     run('credentials', async () => {
       if (!selected) {
@@ -949,6 +990,8 @@ export default function App() {
       );
     });
 
+  /* Wait for execution server command acknowledgement */
+
   const waitForCommand = async (
     accountId: number,
     commandId: number
@@ -989,6 +1032,8 @@ export default function App() {
     );
   };
 
+  /* Wait for a fresh broker heartbeat */
+
   const waitForEntriesState = async (
     accountId: number,
     enabled: boolean
@@ -1028,7 +1073,8 @@ export default function App() {
     return null;
   };
 
-  // Only the normal START and STOP commands are supported by this dashboard.
+  /* Normal START and STOP commands only */
+
   const command = (name: 'START' | 'STOP') =>
     run(name, async () => {
       if (!selected) {
@@ -1105,6 +1151,8 @@ export default function App() {
       return acknowledged;
     });
 
+  /* Logout */
+
   const doLogout = () =>
     run('logout', async () => {
       await logout();
@@ -1117,11 +1165,15 @@ export default function App() {
       setPage('activation');
     });
 
+  /* Manual refresh */
+
   const refresh = () =>
     run('refresh', async () => {
       await loadData();
       say('Information refreshed.', true);
     });
+
+  /* Loading screen */
 
   if (checking) {
     return (
@@ -1131,6 +1183,8 @@ export default function App() {
       </div>
     );
   }
+
+  /* Authentication screen */
 
   if (!authenticated) {
     return (
@@ -1170,8 +1224,15 @@ export default function App() {
 
   const telemetry = selected?.telemetry;
 
+  /* =======================================================
+     MAIN DASHBOARD
+  ======================================================= */
+
   return (
     <div className="app-frame">
+
+      {/* HEADER */}
+
       <header className="topbar">
         <div className="brand">
           <BrandMark />
@@ -1183,6 +1244,7 @@ export default function App() {
             className="round-icon"
             onClick={() => void refresh()}
             aria-label="Refresh"
+            title="Refresh dashboard"
           >
             <RotateCcw size={17} />
           </button>
@@ -1197,8 +1259,14 @@ export default function App() {
       </header>
 
       <main className="main-content">
+
+        {/* =================================================
+            ACTIVATION PAGE
+        ================================================= */}
+
         {page === 'activation' && (
           <section className="stack">
+
             <div className="page-heading">
               <Plug />
               <h1>Account Activation</h1>
@@ -1318,6 +1386,7 @@ export default function App() {
                         onClick={() => setSelectedId(account.id)}
                       >
                         <b>{account.label}</b>
+
                         <span>
                           {account.mode.toUpperCase()} · {account.login}
                         </span>
@@ -1477,10 +1546,12 @@ export default function App() {
                     <Info label="LOGIN ID" value={selected.login} />
                     <Info label="SERVER" value={selected.server} />
                     <Info label="SYMBOL" value={selected.symbol} />
+
                     <Info
                       label="MODE"
                       value={selected.mode.toUpperCase()}
                     />
+
                     <Info
                       label="CONNECTION"
                       value={
@@ -1578,6 +1649,10 @@ export default function App() {
             )}
           </section>
         )}
+
+        {/* =================================================
+            HOME DASHBOARD
+        ================================================= */}
 
         {page === 'home' && (
           <section className="stack">
@@ -1685,7 +1760,9 @@ export default function App() {
             {newToken && (
               <div className="token-panel">
                 <b>One-time EA token</b>
+
                 <p>Copy this token and store it securely.</p>
+
                 <code>{newToken}</code>
 
                 <button
@@ -1733,6 +1810,10 @@ export default function App() {
             </div>
           </section>
         )}
+
+        {/* =================================================
+            SETTINGS
+        ================================================= */}
 
         {page === 'settings' && (
           <section className="stack">
@@ -1792,6 +1873,10 @@ export default function App() {
         )}
       </main>
 
+      {/* =====================================================
+          BOTTOM NAVIGATION
+      ===================================================== */}
+
       <nav className="bottom-nav">
         <button
           className={page === 'home' ? 'active' : ''}
@@ -1823,6 +1908,10 @@ export default function App() {
   );
 }
 
+/* =========================================================
+   DASHBOARD METRIC
+========================================================= */
+
 function Metric({
   label,
   value,
@@ -1847,6 +1936,10 @@ function Metric({
     </div>
   );
 }
+
+/* =========================================================
+   INFORMATION ROW
+========================================================= */
 
 function Info({
   label,
