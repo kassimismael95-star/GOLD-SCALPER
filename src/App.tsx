@@ -19,7 +19,6 @@ import {
   Loader2,
   LockKeyhole,
   LogOut,
-  Monitor,
   Plug,
   Power,
   RotateCcw,
@@ -41,22 +40,6 @@ import {
 import './index.css';
 
 type Page = 'activation' | 'home' | 'settings';
-type AccountMode = 'demo' | 'live';
-
-type Telemetry = {
-  connected_to_broker?: boolean;
-  connector_connected?: boolean;
-  computer_connected?: boolean;
-  balance?: number;
-  equity?: number;
-  floating_profit?: number;
-  floating_pl?: number;
-  profit?: number;
-  open_positions_count?: number;
-  entries_enabled?: boolean;
-  updated_at?: string;
-  computer_name?: string;
-};
 
 type Account = {
   id: string | number;
@@ -64,13 +47,20 @@ type Account = {
   broker: string;
   login: string;
   server: string;
-  mode: AccountMode;
+  mode: 'demo' | 'live';
   symbol: string;
   desired_state?: string;
   actual_state?: string;
   is_deleted?: boolean;
   last_seen?: string | null;
-  telemetry?: Telemetry;
+  telemetry?: {
+    connected_to_broker?: boolean;
+    balance?: number;
+    equity?: number;
+    open_positions_count?: number;
+    entries_enabled?: boolean;
+    updated_at?: string;
+  };
 };
 
 type Entitlement = {
@@ -79,15 +69,6 @@ type Entitlement = {
   expires_at: string | null;
   trial_uses?: number;
   trial_uses_remaining?: number;
-};
-
-type Computer = {
-  id: string | number;
-  name?: string;
-  status?: string;
-  connected?: boolean;
-  last_seen?: string | null;
-  accounts?: number;
 };
 
 type Credentials = {
@@ -99,10 +80,10 @@ type Credentials = {
   password: string;
 };
 
-type AuthMode = 'login' | 'register' | 'verify' | 'forgot' | 'reset';
-
-const money = (value: unknown): string => {
-  if (value === null || value === undefined || value === '') return '—';
+const money = (value: unknown) => {
+  if (value === null || value === undefined || value === '') {
+    return '—';
+  }
 
   const number = Number(value);
 
@@ -114,40 +95,16 @@ const money = (value: unknown): string => {
     : '—';
 };
 
-const formatTime = (value?: string | null): string => {
-  if (!value) return '—';
+const formatTime = (value?: string | null) =>
+  value ? new Date(value).toLocaleString() : '—';
 
-  const date = new Date(value);
-
-  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
-};
-
-const getError = (error: unknown): string =>
+const getError = (error: unknown) =>
   error instanceof Error
     ? error.message
     : 'Something went wrong. Please try again.';
 
-const normalizeEmail = (value: string): string =>
-  value.trim().toLowerCase();
-
-const isOnline = (computer: Computer): boolean =>
-  computer.connected === true ||
-  String(computer.status || '').toUpperCase() === 'ONLINE';
-
-const isFreshTelemetry = (telemetry?: Telemetry): boolean => {
-  if (!telemetry?.updated_at) return false;
-
-  const timestamp = new Date(telemetry.updated_at).getTime();
-
-  return (
-    Number.isFinite(timestamp) &&
-    timestamp > 0 &&
-    Date.now() - timestamp <= 30_000
-  );
-};
-
 /* =========================================================
-   BRAND
+   GOLD MOBILE EA BRAND MARK
 ========================================================= */
 
 function BrandMark() {
@@ -167,6 +124,7 @@ function BrandMark() {
           stroke="#E6BD62"
           strokeWidth="2"
         />
+
         <path
           d="m13 29 7-10 5 6 4-5 6 9"
           stroke="#FFE3A0"
@@ -174,12 +132,14 @@ function BrandMark() {
           strokeLinecap="round"
           strokeLinejoin="round"
         />
+
         <path
           d="M13 34h22"
           stroke="#FFE3A0"
           strokeWidth="2.5"
           strokeLinecap="round"
         />
+
         <path
           d="m20 19 4-5 4 5"
           stroke="#E6BD62"
@@ -193,7 +153,7 @@ function BrandMark() {
 }
 
 /* =========================================================
-   SHARED COMPONENTS
+   FORM FIELD
 ========================================================= */
 
 function Field({
@@ -220,6 +180,7 @@ function Field({
   return (
     <label className="field">
       <span>{label}</span>
+
       <div className="field-wrap">
         <input
           value={value}
@@ -227,7 +188,9 @@ function Field({
           type={secret ? (visible ? 'text' : 'password') : type}
           placeholder={placeholder}
           inputMode={inputMode}
-          autoComplete={autoComplete || (secret ? 'new-password' : 'off')}
+          autoComplete={
+            autoComplete || (secret ? 'new-password' : 'off')
+          }
         />
 
         {secret && (
@@ -245,6 +208,10 @@ function Field({
   );
 }
 
+/* =========================================================
+   MESSAGE
+========================================================= */
+
 function Message({
   text,
   ok = false,
@@ -253,12 +220,19 @@ function Message({
   ok?: boolean;
 }) {
   return (
-    <div className={`message ${ok ? 'success' : 'error'}`} role={ok ? 'status' : 'alert'}>
+    <div
+      className={`message ${ok ? 'success' : 'error'}`}
+      role={ok ? 'status' : 'alert'}
+    >
       {ok ? <CheckCircle2 size={18} /> : <AlertTriangle size={18} />}
       <span>{text}</span>
     </div>
   );
 }
+
+/* =========================================================
+   BUTTON
+========================================================= */
 
 function Button({
   children,
@@ -268,7 +242,6 @@ function Button({
   disabled = false,
   compact = false,
   icon,
-  type = 'button',
 }: {
   children: React.ReactNode;
   onClick?: () => void;
@@ -277,11 +250,10 @@ function Button({
   disabled?: boolean;
   compact?: boolean;
   icon?: React.ReactNode;
-  type?: 'button' | 'submit';
 }) {
   return (
     <button
-      type={type}
+      type="button"
       className={`btn ${kind} ${compact ? 'compact' : ''}`}
       onClick={onClick}
       disabled={disabled || busy}
@@ -292,59 +264,8 @@ function Button({
   );
 }
 
-function Info({
-  label,
-  value,
-}: {
-  label: string;
-  value: string;
-}) {
-  return (
-    <div className="info-row">
-      <span>{label}</span>
-      <b>{value}</b>
-    </div>
-  );
-}
-
-function Metric({
-  label,
-  value,
-  icon,
-  good = false,
-  wide = false,
-  profit = false,
-  loss = false,
-}: {
-  label: string;
-  value: string;
-  icon: React.ReactNode;
-  good?: boolean;
-  wide?: boolean;
-  profit?: boolean;
-  loss?: boolean;
-}) {
-  const valueClass = [
-    good ? 'good' : '',
-    profit ? 'good' : '',
-    loss ? 'loss' : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
-
-  return (
-    <div className={`metric ${wide ? 'wide' : ''}`}>
-      <div className="metric-top">
-        <span>{label}</span>
-        {icon}
-      </div>
-      <b className={valueClass}>{value}</b>
-    </div>
-  );
-}
-
 /* =========================================================
-   PASSWORD CHANGE
+   AUTHENTICATED PASSWORD CHANGE
 ========================================================= */
 
 function PasswordChangeForm({
@@ -361,11 +282,17 @@ function PasswordChangeForm({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+
     setMessage('');
     setSuccess(false);
 
     if (!currentPassword) {
       setMessage('Enter your current password.');
+      return;
+    }
+
+    if (!newPassword) {
+      setMessage('Enter your new password.');
       return;
     }
 
@@ -375,7 +302,9 @@ function PasswordChangeForm({
     }
 
     if (newPassword === currentPassword) {
-      setMessage('Your new password must be different from your current password.');
+      setMessage(
+        'Your new password must be different from your current password.'
+      );
       return;
     }
 
@@ -397,10 +326,16 @@ function PasswordChangeForm({
         true
       );
 
+      /*
+       * The backend changes the password and invalidates the
+       * current session. Clear the local tokens and return to
+       * the sign-in screen.
+       */
       clearAuthTokens();
       onChanged();
     } catch (error) {
       setMessage(getError(error));
+      setSuccess(false);
       setBusy(false);
     }
   };
@@ -408,10 +343,15 @@ function PasswordChangeForm({
   return (
     <div className="panel stack">
       <div className="row">
-        <span className="icon-bubble"><LockKeyhole /></span>
+        <span className="icon-bubble">
+          <LockKeyhole />
+        </span>
+
         <div>
           <h3>CHANGE PASSWORD</h3>
-          <p className="muted small">Update the password used to sign in.</p>
+          <p className="muted small">
+            Update the password used to sign in to GOLD MOBILE EA.
+          </p>
         </div>
       </div>
 
@@ -421,26 +361,48 @@ function PasswordChangeForm({
           value={currentPassword}
           onChange={setCurrentPassword}
           secret
+          placeholder="Enter your current password"
           autoComplete="current-password"
         />
+
         <Field
           label="NEW PASSWORD"
           value={newPassword}
           onChange={setNewPassword}
           secret
+          placeholder="Enter your new password"
           autoComplete="new-password"
         />
+
         <Field
           label="CONFIRM NEW PASSWORD"
           value={confirmPassword}
           onChange={setConfirmPassword}
           secret
+          placeholder="Enter your new password again"
           autoComplete="new-password"
         />
 
+        <div className="subtle-card">
+          <div className="row">
+            <LockKeyhole size={19} />
+            <b>Password security</b>
+          </div>
+
+          <p className="muted small">
+            Your current password is verified by the server.
+            Your new password must contain at least 8 characters.
+            After changing it, you will need to sign in again.
+          </p>
+        </div>
+
         {message && <Message text={message} ok={success} />}
 
-        <button className="btn primary" type="submit" disabled={busy}>
+        <button
+          className="btn primary"
+          type="submit"
+          disabled={busy}
+        >
           {busy && <Loader2 className="spin" size={19} />}
           {busy ? 'Changing Password...' : 'Change Password'}
         </button>
@@ -460,26 +422,17 @@ function Auth({
   onAuthed: () => void;
   initialNotice?: string;
 }) {
-  const [mode, setMode] = useState<AuthMode>('login');
+  const [mode, setMode] = useState<
+    'login' | 'register' | 'verify'
+  >('login');
+
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [code, setCode] = useState('');
-  const [resetToken, setResetToken] = useState('');
+
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(initialNotice);
   const [success, setSuccess] = useState(Boolean(initialNotice));
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get('reset_token');
-
-    if (token) {
-      setResetToken(token);
-      setMode('reset');
-      window.history.replaceState({}, document.title, window.location.pathname);
-    }
-  }, []);
 
   const clearMessage = () => {
     setMessage('');
@@ -488,24 +441,35 @@ function Auth({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+
     setBusy(true);
     clearMessage();
 
-    const normalizedEmail = normalizeEmail(email);
+    const normalizedEmail = email.trim().toLowerCase();
 
     try {
       if (mode === 'login' || mode === 'register') {
-        if (!normalizedEmail) throw new Error('Enter your email address.');
-        if (!password) throw new Error('Enter your password.');
+        if (!normalizedEmail) {
+          throw new Error('Enter your email address.');
+        }
 
-        if (mode === 'register' && password.length < 8) {
-          throw new Error('Password must contain at least 8 characters.');
+        if (!password) {
+          throw new Error('Enter your password.');
+        }
+
+        if (mode === 'register' && password.length < 4) {
+          throw new Error(
+            'Password must contain at least 4 characters.'
+          );
         }
 
         const result = await api<any>(
           `/api/auth/${mode === 'login' ? 'login' : 'register'}`,
           'POST',
-          { email: normalizedEmail, password },
+          {
+            email: normalizedEmail,
+            password,
+          },
           false
         );
 
@@ -517,68 +481,31 @@ function Auth({
           setMessage('Check your email for the verification code.');
           setSuccess(true);
         } else {
-          throw new Error('The server did not return a login session.');
+          throw new Error(
+            'The server did not return a login session.'
+          );
         }
       } else if (mode === 'verify') {
-        if (!normalizedEmail || !code.trim()) {
-          throw new Error('Enter your email and verification code.');
+        if (!normalizedEmail) {
+          throw new Error('Enter your email address.');
+        }
+
+        if (!code.trim()) {
+          throw new Error('Enter the verification code.');
         }
 
         const result = await api<any>(
           '/api/auth/verify-email',
           'POST',
-          { email: normalizedEmail, code: code.trim() },
+          {
+            email: normalizedEmail,
+            code: code.trim(),
+          },
           false
         );
-
-        if (!result.access_token) {
-          throw new Error('Email verification did not return a login session.');
-        }
 
         saveTokens(result.access_token, result.refresh_token);
         onAuthed();
-      } else if (mode === 'forgot') {
-        if (!normalizedEmail) {
-          throw new Error('Enter your registered email address.');
-        }
-
-        await api(
-          '/api/auth/password-reset/request',
-          'POST',
-          { email: normalizedEmail },
-          false
-        );
-
-        setMessage(
-          'If an account exists for this email, password reset instructions have been sent.'
-        );
-        setSuccess(true);
-      } else if (mode === 'reset') {
-        if (!resetToken) {
-          throw new Error('The password reset link is invalid or incomplete.');
-        }
-
-        if (password.length < 8) {
-          throw new Error('Your new password must contain at least 8 characters.');
-        }
-
-        if (password !== confirmPassword) {
-          throw new Error('The new passwords do not match.');
-        }
-
-        await api(
-          '/api/auth/password-reset/confirm',
-          'POST',
-          { token: resetToken, new_password: password },
-          false
-        );
-
-        setPassword('');
-        setConfirmPassword('');
-        setResetToken('');
-        setMode('login');
-        setMessage('Password reset successfully. Sign in with your new password.');
-        setSuccess(true);
       }
     } catch (error) {
       setMessage(getError(error));
@@ -589,31 +516,11 @@ function Auth({
   };
 
   const title =
-    mode === 'login' ? 'Welcome Back' :
-    mode === 'register' ? 'Create Account' :
-    mode === 'verify' ? 'Verify Email' :
-    mode === 'forgot' ? 'Forgot Password' : 'Reset Password';
-
-  const resendVerification = async () => {
-    setBusy(true);
-    clearMessage();
-
-    try {
-      await api(
-        '/api/auth/verification/resend',
-        'POST',
-        { email: normalizeEmail(email) },
-        false
-      );
-
-      setMessage('A new verification code was requested.');
-      setSuccess(true);
-    } catch (error) {
-      setMessage(getError(error));
-    } finally {
-      setBusy(false);
-    }
-  };
+    mode === 'login'
+      ? 'Welcome Back'
+      : mode === 'register'
+        ? 'Create Account'
+        : 'Verify Email';
 
   return (
     <div className="auth-screen">
@@ -623,45 +530,36 @@ function Auth({
       </div>
 
       <h1>{title}</h1>
+
       <p className="muted auth-sub">
         Secure access to your personal MT5 control panel.
       </p>
 
       <form onSubmit={submit} className="stack">
-        {mode !== 'reset' && (
-          <Field
-            label="EMAIL ADDRESS"
-            value={email}
-            onChange={setEmail}
-            type="email"
-            inputMode="email"
-            placeholder="Enter your registered email"
-            autoComplete="email"
-          />
-        )}
+        <Field
+          label="EMAIL ADDRESS"
+          value={email}
+          onChange={setEmail}
+          type="email"
+          inputMode="email"
+          placeholder="Enter your registered email"
+          autoComplete="email"
+        />
 
-        {(mode === 'login' || mode === 'register' || mode === 'reset') && (
+        {(mode === 'login' || mode === 'register') && (
           <Field
-            label={mode === 'reset' ? 'NEW PASSWORD' : 'PASSWORD'}
+            label="PASSWORD"
             value={password}
             onChange={setPassword}
             secret
             placeholder={
-              mode === 'register' ? 'Create a password' :
-              mode === 'reset' ? 'Enter your new password' :
-              'Enter your password'
+              mode === 'register'
+                ? 'Create a password'
+                : 'Enter your password'
             }
-            autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-          />
-        )}
-
-        {mode === 'reset' && (
-          <Field
-            label="CONFIRM NEW PASSWORD"
-            value={confirmPassword}
-            onChange={setConfirmPassword}
-            secret
-            autoComplete="new-password"
+            autoComplete={
+              mode === 'login' ? 'current-password' : 'new-password'
+            }
           />
         )}
 
@@ -675,13 +573,18 @@ function Auth({
           />
         )}
 
-        <button className="btn primary" type="submit" disabled={busy}>
+        <button
+          className="btn primary"
+          type="submit"
+          disabled={busy}
+        >
           {busy && <Loader2 className="spin" size={19} />}
-          {busy ? 'Please wait...' :
-            mode === 'login' ? 'Sign In' :
-            mode === 'register' ? 'Create Account' :
-            mode === 'verify' ? 'Verify Email' :
-            mode === 'forgot' ? 'Send Reset Instructions' : 'Reset Password'}
+
+          {mode === 'login'
+            ? 'Sign In'
+            : mode === 'register'
+              ? 'Create Account'
+              : 'Verify Email'}
         </button>
       </form>
 
@@ -689,31 +592,14 @@ function Auth({
 
       <div className="auth-links">
         {mode === 'login' && (
-          <>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('register');
-                clearMessage();
-              }}
-            >
-              New here? Create an account
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('forgot');
-                clearMessage();
-              }}
-            >
-              Forgot your password?
-            </button>
-          </>
-        )}
-
-        {mode === 'verify' && (
-          <button type="button" disabled={busy} onClick={() => void resendVerification()}>
-            Resend verification code
+          <button
+            type="button"
+            onClick={() => {
+              setMode('register');
+              clearMessage();
+            }}
+          >
+            New here? Create an account
           </button>
         )}
 
@@ -723,13 +609,43 @@ function Auth({
             onClick={() => {
               setMode('login');
               setCode('');
-              setPassword('');
-              setConfirmPassword('');
               clearMessage();
             }}
           >
             Back to Sign In
           </button>
+        )}
+
+        {mode === 'verify' && (
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await api(
+                  '/api/auth/verification/resend',
+                  'POST',
+                  { email: email.trim().toLowerCase() },
+                  false
+                );
+
+                setMessage(
+                  'A new verification code was requested.'
+                );
+                setSuccess(true);
+              } catch (error) {
+                setMessage(getError(error));
+                setSuccess(false);
+              }
+            }}
+          >
+            Resend verification code
+          </button>
+        )}
+
+        {mode === 'login' && (
+          <p className="muted small">
+            To change your password, sign in and open Settings.
+          </p>
         )}
       </div>
     </div>
@@ -743,15 +659,14 @@ function Auth({
 export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
   const [checking, setChecking] = useState(true);
+
   const [page, setPage] = useState<Page>('activation');
 
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [selectedId, setSelectedId] = useState<string | number | null>(null);
-  const [entitlement, setEntitlement] = useState<Entitlement | null>(null);
-  const [computers, setComputers] = useState<Computer[]>([]);
 
-  const [pairingCode, setPairingCode] = useState('');
-  const [pairingExpiresAt, setPairingExpiresAt] = useState<string | null>(null);
+  const [entitlement, setEntitlement] = useState<Entitlement | null>(null);
+  const [licenseUnlocked, setLicenseUnlocked] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -760,38 +675,34 @@ export default function App() {
   const [busyAction, setBusyAction] = useState('');
 
   const [authNotice, setAuthNotice] = useState('');
-  const [license, setLicense] = useState('');
-  const [showCreate, setShowCreate] = useState(false);
 
-  const [accountMode, setAccountMode] = useState<AccountMode>('demo');
+  const [license, setLicense] = useState('');
+
+  const [showCreate, setShowCreate] = useState(false);
+  const [newToken, setNewToken] = useState('');
+
+  const [accountMode, setAccountMode] = useState<'demo' | 'live'>('demo');
   const [liveTradingEnabled, setLiveTradingEnabled] = useState(false);
   const [liveTradingStatusKnown, setLiveTradingStatusKnown] = useState(false);
 
-  const [credentials, setCredentials] = useState<Credentials>({
+  const [credentials, setCredentials] = useState<Credentials>(() => ({
     label: 'My MT5 Account',
     login: '',
     server: '',
     broker: 'Exness',
     symbol: 'XAUUSD',
     password: '',
-  });
+  }));
 
   const selected = useMemo(
     () =>
-      accounts.find((account) => String(account.id) === String(selectedId)) ||
+      accounts.find(
+        (account) => String(account.id) === String(selectedId)
+      ) ||
       accounts[0] ||
       null,
     [accounts, selectedId]
   );
-
-  const hasEntitlement = entitlement?.active === true;
-
-  const say = useCallback((text: string, ok = false) => {
-    setNotice(text);
-    setNoticeOk(ok);
-  }, []);
-
-  /* Synchronize the account editor with the selected account. */
 
   useEffect(() => {
     if (!selected) {
@@ -802,6 +713,7 @@ export default function App() {
         symbol: 'XAUUSD',
         password: '',
       }));
+
       return;
     }
 
@@ -814,18 +726,35 @@ export default function App() {
       symbol: selected.symbol || 'XAUUSD',
       password: '',
     }));
-
-    setAccountMode(selected.mode || 'demo');
   }, [selected?.id]);
 
-  /* =======================================================
-     LOAD ACCOUNT, LICENCE AND COMPUTER DATA
+  const hasEntitlement = Boolean(
+    entitlement?.active && licenseUnlocked
+  );
 
-     Required backend endpoints:
-     GET /api/accounts
-     GET /api/licences/status
-     GET /api/computers
-  ======================================================= */
+  const say = useCallback((text: string, ok = false) => {
+    setNotice(text);
+    setNoticeOk(ok);
+  }, []);
+
+  const navigateAfterEntitlement = useCallback(async () => {
+    try {
+      const result = await api<any>('/api/accounts');
+
+      const rows: Account[] = (result.accounts || []).filter(
+        (account: Account) => !account.is_deleted
+      );
+
+      if (rows.length) {
+        setSelectedId(rows[0].id);
+        setPage('home');
+      } else {
+        setPage('activation');
+      }
+    } catch {
+      setPage('activation');
+    }
+  }, []);
 
   const loadData = useCallback(async () => {
     if (!authenticated) return;
@@ -844,36 +773,45 @@ export default function App() {
       );
 
       setAccounts(rows);
-      setEntitlement(licenceResult);
 
       setSelectedId((current) => {
         if (
           current !== null &&
-          rows.some((account) => String(account.id) === String(current))
+          rows.some(
+            (account) => String(account.id) === String(current)
+          )
         ) {
           return current;
         }
+
         return rows[0]?.id ?? null;
       });
 
-      if (licenceResult.active && page === 'activation' && rows.length > 0) {
-        setPage('home');
-      }
+      setEntitlement(licenceResult);
 
-      try {
-        const computerResult = await api<any>('/api/computers');
-        setComputers(computerResult.computers || []);
-      } catch {
-        setComputers([]);
+      if (licenceResult.active) {
+        setLicenseUnlocked(true);
+
+        const runningAccount = rows.find(
+          (account) => account.desired_state === 'RUNNING'
+        );
+
+        if (runningAccount) {
+          setSelectedId(runningAccount.id);
+          setPage('home');
+        }
+      } else {
+        setLicenseUnlocked(false);
+        setPage('activation');
       }
     } catch (error) {
       setError(getError(error));
     } finally {
       setLoading(false);
     }
-  }, [authenticated, page]);
+  }, [authenticated]);
 
-  /* Restore the login session. */
+  /* Restore saved login session */
 
   useEffect(() => {
     let alive = true;
@@ -881,9 +819,14 @@ export default function App() {
     (async () => {
       try {
         const valid = await restoreSession();
-        if (alive) setAuthenticated(valid);
+
+        if (!alive) return;
+
+        setAuthenticated(valid);
       } catch {
-        if (alive) setAuthenticated(false);
+        if (!alive) return;
+
+        setAuthenticated(false);
       } finally {
         if (alive) setChecking(false);
       }
@@ -894,11 +837,15 @@ export default function App() {
     };
   }, []);
 
+  /* Initial account and licence loading */
+
   useEffect(() => {
-    if (authenticated) void loadData();
+    if (authenticated) {
+      void loadData();
+    }
   }, [authenticated, loadData]);
 
-  /* Check whether live accounts are authorized by the backend. */
+  /* Backend live trading authorization */
 
   useEffect(() => {
     if (!authenticated) return;
@@ -908,11 +855,13 @@ export default function App() {
     api<any>('/api/health/ready', 'GET', undefined, false)
       .then((result) => {
         if (!active) return;
+
         setLiveTradingEnabled(Boolean(result.live_trading_enabled));
         setLiveTradingStatusKnown(true);
       })
       .catch(() => {
         if (!active) return;
+
         setLiveTradingEnabled(false);
         setLiveTradingStatusKnown(false);
       });
@@ -922,24 +871,24 @@ export default function App() {
     };
   }, [authenticated]);
 
-  /* Refresh the dashboard periodically. */
+  /* Automatic dashboard refresh */
 
   useEffect(() => {
     if (!authenticated) return;
 
     const interval = window.setInterval(() => {
       void loadData();
-    }, 15_000);
+    }, 15000);
 
     return () => window.clearInterval(interval);
   }, [authenticated, loadData]);
 
-  /* Common action runner. */
-
-  const run = async (key: string, action: () => Promise<void>) => {
+  const run = async (
+    key: string,
+    action: () => Promise<void>
+  ) => {
     setBusyAction(key);
     setNotice('');
-    setError('');
 
     try {
       await action();
@@ -950,19 +899,15 @@ export default function App() {
     }
   };
 
-  /* =======================================================
-     LICENCE ACTIVATION
-
-     The server is the authority for licence validation.
-     Supported codes are validated server-side:
-     BOSSMODE98, BOSSMODE99 and BOSSMODE01D.
-  ======================================================= */
+  /* Licence activation - backend remains authoritative */
 
   const activateLicense = () =>
     run('license', async () => {
       const code = license.trim().toUpperCase();
 
-      if (!code) throw new Error('Enter your license key.');
+      if (!code) {
+        throw new Error('Enter your license key.');
+      }
 
       const result = await api<any>(
         '/api/licences/activate',
@@ -972,11 +917,14 @@ export default function App() {
 
       if (result.active !== true) {
         throw new Error(
-          result.error || result.message || 'The server did not confirm an active license.'
+          result.error ||
+            result.message ||
+            'The server did not confirm an active license.'
         );
       }
 
       setLicense('');
+
       setEntitlement({
         active: true,
         code: result.code || code,
@@ -985,38 +933,43 @@ export default function App() {
         trial_uses_remaining: result.trial_uses_remaining,
       });
 
-      await loadData();
+      setLicenseUnlocked(true);
 
-      say(`License ${result.code || code} was accepted by the server.`, true);
-      setPage('home');
+      await loadData();
+      await navigateAfterEntitlement();
+
+      say(
+        `License ${result.code || code} was accepted by the server.`,
+        true
+      );
     });
 
-  /* =======================================================
-     CREATE MT5 ACCOUNT
-
-     No EA token is generated or shown.
-     The Windows connector obtains authorized account
-     credentials through the authenticated backend.
-  ======================================================= */
+  /* Create MT5 account */
 
   const createAccount = () =>
     run('account', async () => {
       const login = credentials.login.trim();
       const server = credentials.server.trim();
+      const password = credentials.password;
 
       if (!hasEntitlement) {
-        throw new Error('Activate a license before connecting MT5.');
+        throw new Error(
+          'Activate a license before connecting MT5.'
+        );
       }
 
       if (!/^\d+$/.test(login)) {
-        throw new Error('MT5 login ID must contain numbers only.');
+        throw new Error(
+          'MT5 login ID must contain numbers only.'
+        );
       }
 
-      if (!server) throw new Error('Enter your broker server.');
-      if (!credentials.password) throw new Error('Enter your MT5 trading password.');
+      if (!server) {
+        throw new Error('Enter your broker server.');
+      }
 
-      if (accountMode === 'live' && !liveTradingEnabled) {
-        throw new Error('Live trading is not authorized by the backend.');
+      if (!password) {
+        throw new Error('Enter your MT5 trading password.');
       }
 
       const result = await api<any>('/api/accounts', 'POST', {
@@ -1025,47 +978,66 @@ export default function App() {
         server,
         broker: credentials.broker.trim() || 'Exness',
         symbol: credentials.symbol.trim() || 'XAUUSD',
-        mt5_password: credentials.password,
+        mt5_password: password,
         mode: accountMode,
       });
 
-      if (result.account?.id !== undefined && result.account?.id !== null) {
+      if (result.ea_token) {
+        setNewToken(result.ea_token);
+      }
+
+      if (
+        result.account?.id !== undefined &&
+        result.account?.id !== null
+      ) {
         setSelectedId(result.account.id);
       }
 
-      setCredentials((current) => ({ ...current, password: '' }));
+      setCredentials((current) => ({
+        ...current,
+        password: '',
+      }));
+
       setShowCreate(false);
 
       await loadData();
 
       say(
-        'MT5 account submitted. The Windows connector must connect before the account can trade.',
+        'The MT5 account details were submitted to the backend.',
         true
       );
     });
 
-  /* Update saved account credentials. */
+  /* Update existing MT5 account credentials */
 
   const saveCredentials = () =>
     run('credentials', async () => {
-      if (!selected) throw new Error('Select an MT5 account first.');
+      if (!selected) {
+        throw new Error('Select an MT5 account first.');
+      }
 
       const login = credentials.login.trim();
       const server = credentials.server.trim();
       const symbol = credentials.symbol.trim() || 'XAUUSD';
 
-      if (!/^\d+$/.test(login)) {
-        throw new Error('MT5 login ID must contain numbers only.');
-      }
-
-      if (!server) throw new Error('Enter your broker server.');
-
       const identityChanged =
         login !== String(selected.login) ||
         server !== selected.server;
 
+      if (!/^\d+$/.test(login)) {
+        throw new Error(
+          'MT5 login ID must contain numbers only.'
+        );
+      }
+
+      if (!server) {
+        throw new Error('Enter your broker server.');
+      }
+
       if (identityChanged && !credentials.password) {
-        throw new Error('Enter the MT5 password for the account you are connecting.');
+        throw new Error(
+          'Enter the MT5 password for the account you are connecting.'
+        );
       }
 
       const result = await api<any>(
@@ -1080,96 +1052,116 @@ export default function App() {
         }
       );
 
-      setCredentials((current) => ({ ...current, password: '' }));
+      setCredentials((current) => ({
+        ...current,
+        password: '',
+      }));
+
       await loadData();
 
       say(
         result.password_updated
-          ? 'MT5 account details and password saved securely.'
-          : 'MT5 account details saved securely.',
+          ? 'MT5 account details and password saved securely. The account remains stopped until you start it again.'
+          : 'MT5 account details saved securely. The account remains stopped until you start it again.',
         true
       );
     });
 
-  /* =======================================================
-     COMPUTER PAIRING
+  /* Wait for execution server command acknowledgement */
 
-     Required backend endpoint:
-     POST /api/computers/pairing-code
+  const waitForCommand = async (
+    accountId: number,
+    commandId: number
+  ) => {
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const status = await api<any>(
+        `/api/accounts/${accountId}/commands/${commandId}`
+      );
 
-     Pairing codes must be short-lived, single-use and
-     bound to the authenticated customer.
-  ======================================================= */
+      if (status.status === 'DONE') {
+        const result = status.result || {};
 
-  const generatePairingCode = () =>
-    run('pair', async () => {
-      const result = await api<any>('/api/computers/pairing-code', 'POST', {});
+        if (result.accepted === false) {
+          throw new Error(
+            result.reason ||
+              'The execution server rejected the command.'
+          );
+        }
 
-      if (!result.code) {
-        throw new Error('The server did not return a pairing code.');
+        return status;
       }
 
-      setPairingCode(String(result.code));
-      setPairingExpiresAt(result.expires_at || null);
+      if (
+        status.status === 'FAILED' ||
+        status.status === 'CANCELLED'
+      ) {
+        throw new Error(
+          'The execution server did not complete the command.'
+        );
+      }
 
-      say('Computer pairing code generated.', true);
-    });
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, 1000)
+      );
+    }
 
-  /* =======================================================
-     WAIT FOR FRESH CONNECTOR / BROKER CONFIRMATION
+    throw new Error(
+      'The execution server has not acknowledged the command yet.'
+    );
+  };
 
-     A queued command is not proof that trading started.
-     Confirmation requires fresh telemetry.
-  ======================================================= */
+  /* Wait for a fresh broker heartbeat */
 
-  const waitForAccountState = async (
-    accountId: string | number,
-    expectedRunning: boolean
-  ): Promise<Account | null> => {
-    for (let attempt = 0; attempt < 20; attempt += 1) {
+  const waitForEntriesState = async (
+    accountId: number,
+    enabled: boolean
+  ) => {
+    for (let attempt = 0; attempt < 15; attempt += 1) {
       const response = await api<any>('/api/accounts');
 
-      const account: Account | undefined = (response.accounts || []).find(
+      const account = (response.accounts || []).find(
         (item: Account) => String(item.id) === String(accountId)
       );
 
-      if (account && isFreshTelemetry(account.telemetry)) {
-        const entriesMatch =
-          typeof account.telemetry?.entries_enabled === 'boolean' &&
-          account.telemetry.entries_enabled === expectedRunning;
+      const telemetry = account?.telemetry;
 
-        const stateMatch = expectedRunning
-          ? account.desired_state === 'RUNNING'
-          : account.desired_state === 'STOPPED';
+      const updatedAt = telemetry?.updated_at
+        ? new Date(telemetry.updated_at).getTime()
+        : 0;
 
-        if (entriesMatch && stateMatch) return account;
+      const fresh =
+        Number.isFinite(updatedAt) &&
+        Date.now() - updatedAt <= 30000;
+
+      if (
+        account &&
+        telemetry &&
+        typeof telemetry.entries_enabled === 'boolean' &&
+        fresh &&
+        telemetry.entries_enabled === enabled
+      ) {
+        return account;
       }
 
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 1000));
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, 1000)
+      );
     }
 
     return null;
   };
 
-  /* =======================================================
-     START / STOP
-
-     START requires active licence and an online connector.
-     STOP disables new entries only. It must not close
-     positions or stop management of existing positions.
-  ======================================================= */
+  /* Normal START and STOP commands only */
 
   const command = (name: 'START' | 'STOP') =>
     run(name, async () => {
-      if (!selected) throw new Error('Connect an MT5 account first.');
-
-      if (name === 'START' && !hasEntitlement) {
-        throw new Error('An active license is required to start the bot.');
+      if (!selected) {
+        throw new Error('Connect an MT5 account first.');
       }
 
-      if (name === 'START' && connectedComputers.length === 0) {
+      if (name === 'START' && !hasEntitlement) {
         throw new Error(
-          'No Windows connector is online. Connect your computer before starting the bot.'
+          'An active license is required to start the bot.'
         );
       }
 
@@ -1179,38 +1171,67 @@ export default function App() {
         { command: name, payload: {} }
       );
 
-      if (result.command_id === undefined || result.command_id === null) {
-        throw new Error('The server did not return a command ID.');
+      if (!Number.isInteger(Number(result.command_id))) {
+        throw new Error(
+          'The server did not return a command ID.'
+        );
       }
-
-      say(`${name} command accepted. Waiting for fresh broker confirmation.`, true);
-
-      const confirmed = await waitForAccountState(
-        selected.id,
-        name === 'START'
-      );
 
       await loadData();
 
-      if (!confirmed) {
+      const acknowledged = await waitForCommand(
+        Number(selected.id),
+        Number(result.command_id)
+      );
+
+      if (name === 'START') {
+        const account = await waitForEntriesState(
+          Number(selected.id),
+          true
+        );
+
+        await loadData();
+
+        if (!account) {
+          say(
+            'START was acknowledged, but the latest broker heartbeat has not confirmed entries are enabled. Check the account connection and live authorization.',
+            false
+          );
+
+          return;
+        }
+
         say(
-          name === 'START'
-            ? 'START was submitted, but fresh telemetry has not confirmed that entries are enabled. Do not assume the bot is running.'
-            : 'STOP was submitted, but fresh telemetry has not confirmed that entries are disabled. Existing positions must remain under management.',
+          'START confirmed by the execution server and broker heartbeat.',
+          true
+        );
+      } else {
+        const account = await waitForEntriesState(
+          Number(selected.id),
           false
         );
-        return;
+
+        await loadData();
+
+        if (!account) {
+          say(
+            'STOP was acknowledged, but a fresh broker heartbeat has not yet confirmed entries are disabled. The server has set the account to STOPPED; check the execution connection.',
+            false
+          );
+
+          return;
+        }
+
+        say(
+          'STOP confirmed by the execution server and broker heartbeat. Existing positions remain under position management.',
+          true
+        );
       }
 
-      say(
-        name === 'START'
-          ? 'Bot start confirmed by fresh connector and broker telemetry.'
-          : 'Bot stop confirmed. New entries are disabled; existing positions remain under management.',
-        true
-      );
+      return acknowledged;
     });
 
-  /* Logout. */
+  /* Logout */
 
   const doLogout = () =>
     run('logout', async () => {
@@ -1218,15 +1239,13 @@ export default function App() {
 
       setAuthenticated(false);
       setAccounts([]);
-      setComputers([]);
       setEntitlement(null);
+      setLicenseUnlocked(false);
       setSelectedId(null);
-      setPairingCode('');
-      setPairingExpiresAt(null);
       setPage('activation');
     });
 
-  /* Password changed: require a fresh login. */
+  /* Password changed successfully */
 
   const handlePasswordChanged = () => {
     setAuthNotice(
@@ -1234,8 +1253,8 @@ export default function App() {
     );
 
     setAccounts([]);
-    setComputers([]);
     setEntitlement(null);
+    setLicenseUnlocked(false);
     setSelectedId(null);
     setNotice('');
     setError('');
@@ -1243,15 +1262,15 @@ export default function App() {
     setAuthenticated(false);
   };
 
+  /* Manual refresh */
+
   const refresh = () =>
     run('refresh', async () => {
       await loadData();
       say('Information refreshed.', true);
     });
 
-  /* =======================================================
-     LOADING / AUTHENTICATION SCREENS
-  ======================================================= */
+  /* Loading screen */
 
   if (checking) {
     return (
@@ -1261,6 +1280,8 @@ export default function App() {
       </div>
     );
   }
+
+  /* Authentication screen */
 
   if (!authenticated) {
     return (
@@ -1277,21 +1298,19 @@ export default function App() {
     );
   }
 
-  /* =======================================================
-     DASHBOARD VALUES
-  ======================================================= */
-
   const connected = Boolean(
     selected?.telemetry?.connected_to_broker &&
-    selected?.actual_state !== 'STALE'
+      selected?.actual_state !== 'STALE'
   );
 
-  const entriesEnabled = selected?.telemetry?.entries_enabled === true;
+  const entriesEnabled = Boolean(
+    selected?.telemetry?.entries_enabled
+  );
 
   const running = Boolean(
     selected?.desired_state === 'RUNNING' ||
-    selected?.actual_state === 'RUNNING' ||
-    entriesEnabled
+      selected?.actual_state === 'RUNNING' ||
+      entriesEnabled
   );
 
   const botStatus = running
@@ -1304,19 +1323,15 @@ export default function App() {
 
   const telemetry = selected?.telemetry;
 
-  const floatingProfit =
-    telemetry?.floating_profit ??
-    telemetry?.floating_pl ??
-    telemetry?.profit;
-
-  const connectedComputers = computers.filter(isOnline);
-
   /* =======================================================
-     APPLICATION LAYOUT
+     MAIN DASHBOARD
   ======================================================= */
 
   return (
     <div className="app-frame">
+
+      {/* HEADER */}
+
       <header className="topbar">
         <div className="brand">
           <BrandMark />
@@ -1343,31 +1358,47 @@ export default function App() {
       </header>
 
       <main className="main-content">
-        {/* ACTIVATION */}
+
+        {/* =================================================
+            ACTIVATION PAGE
+        ================================================= */}
 
         {page === 'activation' && (
           <section className="stack">
+
             <div className="page-heading">
               <Plug />
               <h1>Account Activation</h1>
             </div>
 
             <p className="muted">
-              Activate your license, connect your Windows computer and manage MT5 accounts.
+              Activate your license before connecting your MT5 account.
             </p>
 
             {error && <Message text={error} />}
             {notice && <Message text={notice} ok={noticeOk} />}
 
-            <div className={`panel license-panel ${hasEntitlement ? 'active' : ''}`}>
+            <div
+              className={`panel license-panel ${
+                hasEntitlement ? 'active' : ''
+              }`}
+            >
               <div className="row">
-                <span className="icon-bubble"><LockKeyhole /></span>
+                <span className="icon-bubble">
+                  <LockKeyhole />
+                </span>
+
                 <div>
-                  <h2>{hasEntitlement ? 'License Active' : 'Enter License Key'}</h2>
+                  <h2>
+                    {hasEntitlement
+                      ? 'License Active'
+                      : 'Enter License Key'}
+                  </h2>
+
                   <p className="muted">
                     {hasEntitlement
                       ? `Your ${entitlement?.code || 'license'} is active.`
-                      : 'Enter your authorized VIP key or trial key.'}
+                      : 'Enter your VIP key or trial key.'}
                   </p>
                 </div>
               </div>
@@ -1375,9 +1406,14 @@ export default function App() {
               {hasEntitlement ? (
                 <>
                   <div className="license-meta">
-                    <span>STATUS</span><b>ACTIVE</b>
-                    <span>LICENSE</span><b>{entitlement?.code || 'ACTIVE'}</b>
-                    <span>EXPIRES</span><b>{formatTime(entitlement?.expires_at)}</b>
+                    <span>STATUS</span>
+                    <b>ACTIVE</b>
+
+                    <span>LICENSE</span>
+                    <b>{entitlement?.code || 'ACTIVE'}</b>
+
+                    <span>EXPIRES</span>
+                    <b>{formatTime(entitlement?.expires_at)}</b>
                   </div>
 
                   {entitlement?.trial_uses_remaining !== undefined && (
@@ -1391,7 +1427,7 @@ export default function App() {
                     onClick={() => setPage('home')}
                     icon={<CheckCircle2 size={18} />}
                   >
-                    Continue to Dashboard
+                    Continue to MT5 Setup
                   </Button>
                 </>
               ) : (
@@ -1408,11 +1444,12 @@ export default function App() {
                     onClick={() => void activateLicense()}
                     icon={<KeyRound size={18} />}
                   >
-                    Activate License
+                    Activate / Continue
                   </Button>
 
                   <p className="muted small">
-                    Your licence is verified by the server. Only authorized codes can be activated.
+                    Your licence is verified securely by the licence server.
+                    Only authorized licence codes can be activated.
                   </p>
                 </>
               )}
@@ -1420,90 +1457,14 @@ export default function App() {
 
             {hasEntitlement && (
               <>
-                {/* WINDOWS CONNECTOR */}
-
-                <div className="panel stack">
-                  <div className="row">
-                    <span className="icon-bubble"><Monitor /></span>
-                    <div>
-                      <h3>WINDOWS CONNECTOR</h3>
-                      <p className="muted small">
-                        Your computer runs the Python trading engine locally through MT5.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="info-row">
-                    <span>CONNECTED COMPUTERS</span>
-                    <b>{connectedComputers.length}</b>
-                  </div>
-
-                  {computers.length > 0 ? (
-                    computers.map((computer) => (
-                      <div className="account-choice" key={computer.id}>
-                        <b>{computer.name || 'Windows Computer'}</b>
-                        <span>{isOnline(computer) ? 'ONLINE' : 'OFFLINE'}</span>
-                        <span className="muted small">
-                          Last seen: {formatTime(computer.last_seen)}
-                        </span>
-                      </div>
-                    ))
-                  ) : (
-                    <p className="muted small">
-                      No registered Windows connector is currently shown.
-                    </p>
-                  )}
-
-                  <Button
-                    kind="outline"
-                    busy={busyAction === 'pair'}
-                    onClick={() => void generatePairingCode()}
-                    icon={<Monitor size={18} />}
-                  >
-                    Connect a Windows Computer
-                  </Button>
-
-                  {pairingCode && (
-                    <div className="subtle-card">
-                      <b>Computer Pairing Code</b>
-                      <p className="muted small">
-                        Enter this code in the Gold Scalper Windows connector.
-                      </p>
-                      <code>{pairingCode}</code>
-                      <p className="muted small">
-                        Expires: {formatTime(pairingExpiresAt)}
-                      </p>
-                      <button
-                        className="text-button"
-                        type="button"
-                        onClick={() => {
-                          if (!navigator.clipboard?.writeText) {
-                            say('Clipboard access is unavailable in this browser.');
-                            return;
-                          }
-
-                          void navigator.clipboard.writeText(pairingCode)
-                            .then(() => say('Pairing code copied.', true))
-                            .catch(() => say('Could not copy the pairing code.'));
-                        }}
-                      >
-                        Copy pairing code
-                      </button>
-                    </div>
-                  )}
-
-                  <p className="muted small">
-                    The Windows computer must be running and connected for local execution.
-                    Broker-side protective stop-loss and take-profit orders should remain
-                    at the broker if the computer disconnects.
-                  </p>
-                </div>
-
-                {/* MT5 ACCOUNT LIST */}
-
                 <div className="row-between">
-                  <h2>MT5 Accounts</h2>
-                  <span className={`pill ${connected ? 'pill-green' : ''}`}>
+                  <h2>MT5 Connection</h2>
+
+                  <span
+                    className={`pill ${
+                      connected ? 'pill-green' : ''
+                    }`}
+                  >
                     {connected ? 'CONNECTED' : 'NOT CONNECTED'}
                   </span>
                 </div>
@@ -1517,7 +1478,9 @@ export default function App() {
                         type="button"
                         key={account.id}
                         className={`account-choice ${
-                          String(selected?.id) === String(account.id) ? 'selected' : ''
+                          String(selected?.id) === String(account.id)
+                            ? 'selected'
+                            : ''
                         } ${
                           account.telemetry?.connected_to_broker &&
                           account.actual_state !== 'STALE'
@@ -1527,6 +1490,7 @@ export default function App() {
                         onClick={() => setSelectedId(account.id)}
                       >
                         <b>{account.label}</b>
+
                         <span>
                           {account.mode.toUpperCase()} · {account.login}
                         </span>
@@ -1537,25 +1501,41 @@ export default function App() {
                       kind="outline"
                       onClick={() => setShowCreate((value) => !value)}
                     >
-                      {showCreate ? 'Cancel' : 'Add another MT5 account'}
+                      {showCreate
+                        ? 'Cancel'
+                        : 'Add another MT5 account'}
                     </Button>
                   </div>
                 )}
 
                 {(!selected || showCreate) && (
                   <div className="panel stack">
-                    <h2>{selected ? 'Add MT5 Account' : 'Connect MT5 Account'}</h2>
+                    <h2>
+                      {selected
+                        ? 'Add MT5 Account'
+                        : 'Connect MT5 Account'}
+                    </h2>
 
                     <Field
                       label="ACCOUNT LABEL"
                       value={credentials.label}
-                      onChange={(value) => setCredentials((current) => ({ ...current, label: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          label: value,
+                        }))
+                      }
                     />
 
                     <Field
                       label="MT5 LOGIN ID"
                       value={credentials.login}
-                      onChange={(value) => setCredentials((current) => ({ ...current, login: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          login: value,
+                        }))
+                      }
                       inputMode="numeric"
                       placeholder="Enter MT5 login ID"
                     />
@@ -1563,36 +1543,57 @@ export default function App() {
                     <Field
                       label="BROKER SERVER"
                       value={credentials.server}
-                      onChange={(value) => setCredentials((current) => ({ ...current, server: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          server: value,
+                        }))
+                      }
                       placeholder="e.g. Exness-MT5Trial"
                     />
 
                     <Field
                       label="BROKER"
                       value={credentials.broker}
-                      onChange={(value) => setCredentials((current) => ({ ...current, broker: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          broker: value,
+                        }))
+                      }
                     />
 
                     <Field
                       label="GOLD SYMBOL"
                       value={credentials.symbol}
-                      onChange={(value) => setCredentials((current) => ({ ...current, symbol: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          symbol: value,
+                        }))
+                      }
                       placeholder="XAUUSD"
                     />
 
                     <div className="field">
                       <span>ACCOUNT TYPE</span>
+
                       <div className="segmented">
                         <button
                           type="button"
-                          className={accountMode === 'demo' ? 'selected' : ''}
+                          className={
+                            accountMode === 'demo' ? 'selected' : ''
+                          }
                           onClick={() => setAccountMode('demo')}
                         >
                           DEMO
                         </button>
+
                         <button
                           type="button"
-                          className={accountMode === 'live' ? 'selected' : ''}
+                          className={
+                            accountMode === 'live' ? 'selected' : ''
+                          }
                           onClick={() => setAccountMode('live')}
                         >
                           REAL
@@ -1604,10 +1605,10 @@ export default function App() {
                       <Message
                         text={
                           liveTradingEnabled
-                            ? 'Backend live-account authorization is enabled. The server must still validate this account.'
+                            ? 'Live-account authorization is enabled on the backend. The MT5 broker login and real-account terminal must still be verified.'
                             : liveTradingStatusKnown
-                              ? 'Live-account creation is disabled by the backend.'
-                              : 'Live-account authorization could not be confirmed.'
+                              ? 'Live-account creation is disabled on the Render backend. Enable live trading only after confirming the live execution safeguards.'
+                              : 'Checking the backend live-trading authorization. If unavailable, the server will reject real-account creation until authorization is enabled.'
                         }
                         ok={liveTradingEnabled}
                       />
@@ -1616,7 +1617,12 @@ export default function App() {
                     <Field
                       label="MT5 TRADING PASSWORD"
                       value={credentials.password}
-                      onChange={(value) => setCredentials((current) => ({ ...current, password: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          password: value,
+                        }))
+                      }
                       secret
                       placeholder="Enter MT5 trading password"
                     />
@@ -1629,8 +1635,10 @@ export default function App() {
                     </Button>
 
                     <p className="muted small">
-                      Credentials are submitted to the backend for encrypted storage.
-                      They must never be exposed in browser storage or returned in API responses.
+                      Your MT5 account details are saved to your
+                      signed-in account on the server. Your password
+                      is encrypted and is never returned to the browser
+                      or saved in browser storage.
                     </p>
                   </div>
                 )}
@@ -1642,45 +1650,86 @@ export default function App() {
                     <Info label="LOGIN ID" value={selected.login} />
                     <Info label="SERVER" value={selected.server} />
                     <Info label="SYMBOL" value={selected.symbol} />
-                    <Info label="MODE" value={selected.mode.toUpperCase()} />
-                    <Info label="CONNECTION" value={connected ? 'CONNECTED' : 'WAITING FOR MT5'} />
+
+                    <Info
+                      label="MODE"
+                      value={selected.mode.toUpperCase()}
+                    />
+
+                    <Info
+                      label="CONNECTION"
+                      value={
+                        connected ? 'CONNECTED' : 'WAITING FOR MT5'
+                      }
+                    />
 
                     <Field
                       label="LOGIN ID"
                       value={credentials.login}
-                      onChange={(value) => setCredentials((current) => ({ ...current, login: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          login: value,
+                        }))
+                      }
                       inputMode="numeric"
+                      placeholder="MT5 login ID"
                     />
 
                     <Field
                       label="BROKER SERVER"
                       value={credentials.server}
-                      onChange={(value) => setCredentials((current) => ({ ...current, server: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          server: value,
+                        }))
+                      }
+                      placeholder="Exact MT5 server name"
                     />
 
                     <Field
                       label="BROKER"
                       value={credentials.broker}
-                      onChange={(value) => setCredentials((current) => ({ ...current, broker: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          broker: value,
+                        }))
+                      }
+                      placeholder="Broker name"
                     />
 
                     <Field
                       label="GOLD SYMBOL"
                       value={credentials.symbol}
-                      onChange={(value) => setCredentials((current) => ({ ...current, symbol: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          symbol: value,
+                        }))
+                      }
+                      placeholder="XAUUSD"
                     />
 
                     <Field
                       label="MT5 PASSWORD (OPTIONAL)"
                       value={credentials.password}
-                      onChange={(value) => setCredentials((current) => ({ ...current, password: value }))}
+                      onChange={(value) =>
+                        setCredentials((current) => ({
+                          ...current,
+                          password: value,
+                        }))
+                      }
                       secret
                       placeholder="Leave blank to keep current password"
                     />
 
                     <p className="muted small">
-                      Stop new entries before changing account credentials.
-                      Existing positions must remain protected and managed.
+                      Stop the bot first. If the account has open
+                      positions, wait until the broker confirms the
+                      account is flat before changing its login or
+                      server. Updating credentials never closes trades.
                     </p>
 
                     <Button
@@ -1705,7 +1754,9 @@ export default function App() {
           </section>
         )}
 
-        {/* HOME DASHBOARD */}
+        {/* =================================================
+            HOME DASHBOARD
+        ================================================= */}
 
         {page === 'home' && (
           <section className="stack">
@@ -1715,16 +1766,20 @@ export default function App() {
             {notice && <Message text={notice} ok={noticeOk} />}
 
             {!hasEntitlement && (
-              <Message text="Your license is inactive. New entries cannot be started." />
+              <Message text="Activate your license before using the trading controls." />
             )}
 
             <div className="metric-grid">
               <Metric
                 label="MT5 Connection"
                 value={
-                  !selected ? 'NO ACCOUNT' :
-                  loading ? 'CHECKING' :
-                  connected ? 'CONNECTED' : 'DISCONNECTED'
+                  !selected
+                    ? 'NO ACCOUNT'
+                    : loading
+                      ? 'CHECKING'
+                      : connected
+                        ? 'CONNECTED'
+                        : 'DISCONNECTED'
                 }
                 icon={<Plug />}
                 good={connected}
@@ -1739,96 +1794,55 @@ export default function App() {
 
               <Metric
                 label="Balance"
-                value={selected ? money(telemetry?.balance) : 'NO ACCOUNT'}
+                value={
+                  selected ? money(telemetry?.balance) : 'NO ACCOUNT'
+                }
                 icon={<Wallet />}
               />
 
               <Metric
                 label="Equity"
-                value={selected ? money(telemetry?.equity) : 'NO ACCOUNT'}
+                value={
+                  selected ? money(telemetry?.equity) : 'NO ACCOUNT'
+                }
                 icon={<TrendingUp />}
-              />
-
-              <Metric
-                label="Floating P/L"
-                value={selected ? money(floatingProfit) : 'NO ACCOUNT'}
-                icon={<TrendingUp />}
-                profit={Number(floatingProfit) > 0}
-                loss={Number(floatingProfit) < 0}
               />
 
               <Metric
                 label="Open Positions"
-                value={selected ? String(telemetry?.open_positions_count ?? '—') : 'NO ACCOUNT'}
+                value={
+                  selected
+                    ? String(telemetry?.open_positions_count ?? '—')
+                    : 'NO ACCOUNT'
+                }
                 icon={<Layers />}
                 wide
               />
             </div>
 
-            {accounts.length > 0 && (
+            {accounts.length > 1 && (
               <label className="field">
                 <span>SELECT MT5 ACCOUNT</span>
+
                 <select
                   value={selected?.id ?? ''}
-                  onChange={(event) => {
-                    const match = accounts.find(
-                      (account) => String(account.id) === event.target.value
-                    );
-                    if (match) setSelectedId(match.id);
-                  }}
+                  onChange={(event) =>
+                    setSelectedId(event.target.value)
+                  }
                 >
                   {accounts.map((account) => (
                     <option key={account.id} value={account.id}>
-                      {account.label} · {account.mode.toUpperCase()} · {account.login}
+                      {account.label} · {account.mode.toUpperCase()} ·{' '}
+                      {account.login}
                     </option>
                   ))}
                 </select>
               </label>
             )}
 
-            <div className="panel stack">
-              <div className="row-between">
-                <b>Windows Connector</b>
-                <span className={`pill ${connectedComputers.length > 0 ? 'pill-green' : ''}`}>
-                  {connectedComputers.length > 0 ? 'ONLINE' : 'OFFLINE'}
-                </span>
-              </div>
-
-              <p className="muted small">
-                Connected computers: {connectedComputers.length}
-              </p>
-
-              {connectedComputers.map((computer) => (
-                <Info
-                  key={computer.id}
-                  label="COMPUTER"
-                  value={computer.name || 'Windows Computer'}
-                />
-              ))}
-
-              {connectedComputers.length === 0 && (
-                <p className="muted small">
-                  Connect your Windows computer before starting trading.
-                </p>
-              )}
-
-              <Button
-                kind="outline"
-                onClick={() => setPage('activation')}
-                icon={<Monitor size={18} />}
-              >
-                Computer and Account Setup
-              </Button>
-            </div>
-
             <div className="stack controls">
               <Button
-                disabled={
-                  !selected ||
-                  !hasEntitlement ||
-                  running ||
-                  connectedComputers.length === 0
-                }
+                disabled={!selected || !hasEntitlement || running}
                 busy={busyAction === 'START'}
                 onClick={() => void command('START')}
                 icon={<Power size={19} />}
@@ -1847,10 +1861,40 @@ export default function App() {
               </Button>
             </div>
 
+            {newToken && (
+              <div className="token-panel">
+                <b>One-time EA token</b>
+
+                <p>Copy this token and store it securely.</p>
+
+                <code>{newToken}</code>
+
+                <button
+                  className="text-button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(newToken);
+                    say('Token copied.', true);
+                  }}
+                >
+                  Copy token
+                </button>
+
+                <button
+                  className="text-button"
+                  onClick={() => setNewToken('')}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             <div className="subtle-card">
               <div className="row-between">
                 <b>Account Status</b>
-                <span className={`pill ${connected ? 'pill-green' : ''}`}>
+
+                <span
+                  className={`pill ${connected ? 'pill-green' : ''}`}
+                >
                   {selected?.actual_state || 'NO ACCOUNT'}
                 </span>
               </div>
@@ -1862,58 +1906,65 @@ export default function App() {
               </p>
 
               <p className="muted small">
-                Last update: {formatTime(telemetry?.updated_at || selected?.last_seen)}
-              </p>
-
-              <p className="muted small">
-                STOP disables new entries. Existing positions must continue
-                to be managed by the execution engine.
+                Last update:{' '}
+                {formatTime(
+                  telemetry?.updated_at || selected?.last_seen
+                )}
               </p>
             </div>
           </section>
         )}
 
-        {/* SETTINGS */}
+        {/* =================================================
+            SETTINGS
+        ================================================= */}
 
         {page === 'settings' && (
           <section className="stack">
             <h1>Settings</h1>
 
-            {error && <Message text={error} />}
-            {notice && <Message text={notice} ok={noticeOk} />}
-
             <div className="panel stack">
               <h3>ACCOUNT</h3>
+
               <Info label="Email session" value="Authenticated" />
-              <Info label="License" value={entitlement?.code || 'NONE'} />
-              <Info label="License status" value={hasEntitlement ? 'ACTIVE' : 'INACTIVE'} />
-              <Info label="Expiry" value={formatTime(entitlement?.expires_at)} />
-            </div>
 
-            <div className="panel stack">
-              <h3>WINDOWS CONNECTOR</h3>
-              <Info label="Connected computers" value={String(connectedComputers.length)} />
               <Info
-                label="Connector status"
-                value={connectedComputers.length > 0 ? 'ONLINE' : 'OFFLINE'}
+                label="License"
+                value={entitlement?.code || 'NONE'}
               />
-              <Button
-                kind="outline"
-                onClick={() => setPage('activation')}
-                icon={<Monitor size={18} />}
-              >
-                Manage Computer Connection
-              </Button>
+
+              <Info
+                label="License status"
+                value={hasEntitlement ? 'ACTIVE' : 'INACTIVE'}
+              />
+
+              <Info
+                label="Expiry"
+                value={formatTime(entitlement?.expires_at)}
+              />
             </div>
 
-            <PasswordChangeForm onChanged={handlePasswordChanged} />
+            <PasswordChangeForm
+              onChanged={handlePasswordChanged}
+            />
 
             <div className="panel stack">
-              <h3>SELECTED MT5 ACCOUNT</h3>
-              <Info label="Login ID" value={selected?.login || '—'} />
-              <Info label="Broker server" value={selected?.server || '—'} />
-              <Info label="Mode" value={selected?.mode?.toUpperCase() || '—'} />
-              <Info label="Symbol" value={selected?.symbol || '—'} />
+              <h3>MT5 ACCOUNT</h3>
+
+              <Info
+                label="Login ID"
+                value={selected?.login || '—'}
+              />
+
+              <Info
+                label="Broker server"
+                value={selected?.server || '—'}
+              />
+
+              <Info
+                label="Mode"
+                value={selected?.mode?.toUpperCase() || '—'}
+              />
             </div>
 
             <Button
@@ -1924,11 +1975,15 @@ export default function App() {
             >
               Sign Out
             </Button>
+
+            {notice && <Message text={notice} ok={noticeOk} />}
           </section>
         )}
       </main>
 
-      {/* BOTTOM NAVIGATION */}
+      {/* =====================================================
+          BOTTOM NAVIGATION
+      ===================================================== */}
 
       <nav className="bottom-nav">
         <button
@@ -1957,6 +2012,54 @@ export default function App() {
 
         <div className="nav-brand">GOLD MOBILE EA</div>
       </nav>
+    </div>
+  );
+}
+
+/* =========================================================
+   DASHBOARD METRIC
+========================================================= */
+
+function Metric({
+  label,
+  value,
+  icon,
+  good = false,
+  wide = false,
+}: {
+  label: string;
+  value: string;
+  icon: React.ReactNode;
+  good?: boolean;
+  wide?: boolean;
+}) {
+  return (
+    <div className={`metric ${wide ? 'wide' : ''}`}>
+      <div className="metric-top">
+        <span>{label}</span>
+        {icon}
+      </div>
+
+      <b className={good ? 'good' : ''}>{value}</b>
+    </div>
+  );
+}
+
+/* =========================================================
+   INFORMATION ROW
+========================================================= */
+
+function Info({
+  label,
+  value,
+}: {
+  label: string;
+  value: string;
+}) {
+  return (
+    <div className="info-row">
+      <span>{label}</span>
+      <b>{value}</b>
     </div>
   );
 }
