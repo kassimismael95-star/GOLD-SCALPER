@@ -737,6 +737,13 @@ p {
   box-shadow: 0 3px 12px rgba(3,20,38,.25);
 }
 
+.divider {
+  width: 100%;
+  height: 1px;
+  margin: 5px 0;
+  background: linear-gradient(90deg,transparent,rgba(164,207,239,.42),transparent);
+}
+
 /* One-time EA token: shown only after successful token creation */
 
 .token-panel {
