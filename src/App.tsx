@@ -1,3 +1,4 @@
+
 import {
   useCallback,
   useEffect,
@@ -12,7 +13,6 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
-  Gem,
   House,
   KeyRound,
   Layers,
@@ -62,14 +62,6 @@ type Entitlement = {
   expires_at: string | null;
   trial_uses?: number;
   trial_uses_remaining?: number;
-  paid_subscription_active?: boolean;
-};
-
-type SubscriptionPlan = {
-  plan_code: 'PLAN_15D' | 'PLAN_33D' | 'PLAN_70D';
-  amount: number;
-  currency: string;
-  duration_days: number;
 };
 
 type Credentials = {
@@ -80,13 +72,6 @@ type Credentials = {
   symbol: string;
   password: string;
 };
-
-const VALID_LICENSES = [
-  'BOSSMODE98',
-  'BOSSMODE99',
-  'BOSSMODE01D',
-  'BOSSMODE30D',
-];
 
 const money = (value: unknown) => {
   if (value === null || value === undefined || value === '') {
@@ -111,6 +96,52 @@ const getError = (error: unknown) =>
     ? error.message
     : 'Something went wrong. Please try again.';
 
+/**
+ * GOLD MOBILE EA brand mark.
+ * This is an inline vector logo, so it does not depend on an external image.
+ */
+function BrandMark() {
+  return (
+    <span className="brand-icon" aria-label="GOLD MOBILE EA logo">
+      <svg
+        viewBox="0 0 48 48"
+        role="img"
+        aria-hidden="true"
+        width="30"
+        height="30"
+        fill="none"
+      >
+        <path
+          d="M24 3.5 43 14.25v19.5L24 44.5 5 33.75v-19.5L24 3.5Z"
+          fill="#DCEEFF"
+          stroke="#65A9E8"
+          strokeWidth="2"
+        />
+        <path
+          d="m13 29 7-10 5 6 4-5 6 9"
+          stroke="#176BB4"
+          strokeWidth="3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M13 34h22"
+          stroke="#176BB4"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+        />
+        <path
+          d="m20 19 4-5 4 5"
+          stroke="#D4A84E"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </span>
+  );
+}
+
 function Field({
   label,
   value,
@@ -119,6 +150,7 @@ function Field({
   placeholder = '',
   secret = false,
   inputMode,
+  autoComplete,
 }: {
   label: string;
   value: string;
@@ -127,6 +159,7 @@ function Field({
   placeholder?: string;
   secret?: boolean;
   inputMode?: 'text' | 'email' | 'numeric';
+  autoComplete?: string;
 }) {
   const [visible, setVisible] = useState(false);
 
@@ -141,7 +174,9 @@ function Field({
           type={secret ? (visible ? 'text' : 'password') : type}
           placeholder={placeholder}
           inputMode={inputMode}
-          autoComplete={secret ? 'new-password' : 'off'}
+          autoComplete={
+            autoComplete || (secret ? 'new-password' : 'off')
+          }
         />
 
         {secret && (
@@ -209,27 +244,43 @@ function Button({
 
 function Auth({ onAuthed }: { onAuthed: () => void }) {
   const [mode, setMode] = useState<
-    'login' | 'register' | 'verify' | 'reset' | 'resetConfirm'
+    'login' | 'register' | 'verify' | 'reset'
   >('login');
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [code, setCode] = useState('');
+
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [success, setSuccess] = useState(false);
+
+  const clearMessage = () => {
+    setMessage('');
+    setSuccess(false);
+  };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
 
     setBusy(true);
-    setMessage('');
-    setSuccess(false);
+    clearMessage();
 
     const normalizedEmail = email.trim().toLowerCase();
 
     try {
       if (mode === 'login' || mode === 'register') {
+        if (!normalizedEmail) {
+          throw new Error('Enter your email address.');
+        }
+
+        if (!password) {
+          throw new Error('Enter your password.');
+        }
+
         if (mode === 'register' && password.length < 4) {
           throw new Error('Password must contain at least 4 characters.');
         }
@@ -255,6 +306,10 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
           throw new Error('The server did not return a login session.');
         }
       } else if (mode === 'verify') {
+        if (!code.trim()) {
+          throw new Error('Enter the verification code.');
+        }
+
         const result = await api<any>(
           '/api/auth/verify-email',
           'POST',
@@ -268,34 +323,54 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
         saveTokens(result.access_token, result.refresh_token);
         onAuthed();
       } else if (mode === 'reset') {
-        await api(
-          '/api/auth/password-reset/request',
-          'POST',
-          { email: normalizedEmail },
-          false
-        );
+        if (!normalizedEmail) {
+          throw new Error('Enter the email address registered to your account.');
+        }
 
-        setMode('resetConfirm');
-        setMessage('If the account exists, a reset code has been sent.');
-        setSuccess(true);
-      } else {
+        if (!currentPassword) {
+          throw new Error('Enter your current account password.');
+        }
+
+        if (!newPassword) {
+          throw new Error('Enter your new password.');
+        }
+
+        if (newPassword.length < 8) {
+          throw new Error('Your new password must contain at least 8 characters.');
+        }
+
+        if (newPassword === currentPassword) {
+          throw new Error('Your new password must be different from your current password.');
+        }
+
+        if (newPassword !== confirmPassword) {
+          throw new Error('The new passwords do not match.');
+        }
+
         await api(
-          '/api/auth/password-reset/confirm',
+          '/api/auth/password/change',
           'POST',
           {
             email: normalizedEmail,
-            code: code.trim(),
-            new_password: password,
+            current_password: currentPassword,
+            new_password: newPassword,
           },
           false
         );
 
+        setPassword('');
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+        setCode('');
+
         setMode('login');
-        setMessage('Password reset. You can now sign in.');
+        setMessage('Your password has been changed successfully. Sign in using your new password.');
         setSuccess(true);
       }
     } catch (error) {
       setMessage(getError(error));
+      setSuccess(false);
     } finally {
       setBusy(false);
     }
@@ -303,52 +378,57 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
 
   const title =
     mode === 'login'
-      ? 'Sign In'
+      ? 'Welcome Back'
       : mode === 'register'
         ? 'Create Account'
         : mode === 'verify'
           ? 'Verify Email'
-          : mode === 'reset'
-            ? 'Reset Password'
-            : 'Confirm Password Reset';
+          : 'Change Your Password';
 
   return (
     <div className="auth-screen">
       <div className="brand">
-        <span className="brand-icon">
-          <Gem />
-        </span>
+        <BrandMark />
         <b>GOLD MOBILE EA</b>
       </div>
 
       <h1>{title}</h1>
+
       <p className="muted auth-sub">
-        Secure access to your personal MT5 control panel.
+        {mode === 'reset'
+          ? 'Verify your account using your current password, then choose a new password.'
+          : 'Secure access to your personal MT5 control panel.'}
       </p>
 
       <form onSubmit={submit} className="stack">
         <Field
-          label="EMAIL"
+          label="EMAIL ADDRESS"
           value={email}
           onChange={setEmail}
           type="email"
           inputMode="email"
-          placeholder="Enter your email"
+          placeholder="Enter your registered email"
+          autoComplete="email"
         />
 
-        {(mode === 'login' ||
-          mode === 'register' ||
-          mode === 'resetConfirm') && (
+        {(mode === 'login' || mode === 'register') && (
           <Field
             label="PASSWORD"
             value={password}
             onChange={setPassword}
             secret
-            placeholder="At least 4 characters"
+            placeholder={
+              mode === 'register'
+                ? 'Create a password'
+                : 'Enter your password'
+            }
+            autoComplete={
+              mode === 'login' ? 'current-password' : 'new-password'
+            }
           />
         )}
 
-        {(mode === 'verify' || mode === 'resetConfirm') && (
+        {mode === 'verify' && (
           <Field
             label="VERIFICATION CODE"
             value={code}
@@ -356,6 +436,49 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
             placeholder="Enter the code from your email"
             inputMode="numeric"
           />
+        )}
+
+        {mode === 'reset' && (
+          <>
+            <Field
+              label="CURRENT PASSWORD"
+              value={currentPassword}
+              onChange={setCurrentPassword}
+              secret
+              placeholder="Enter your existing password"
+              autoComplete="current-password"
+            />
+
+            <Field
+              label="NEW PASSWORD"
+              value={newPassword}
+              onChange={setNewPassword}
+              secret
+              placeholder="Create a new password"
+              autoComplete="new-password"
+            />
+
+            <Field
+              label="CONFIRM NEW PASSWORD"
+              value={confirmPassword}
+              onChange={setConfirmPassword}
+              secret
+              placeholder="Enter your new password again"
+              autoComplete="new-password"
+            />
+
+            <div className="subtle-card">
+              <div className="row">
+                <LockKeyhole size={19} />
+                <b>Password security</b>
+              </div>
+              <p className="muted small">
+                Your current password is checked by the server. Your new
+                password is saved to your account only after verification.
+                Use at least 8 characters.
+              </p>
+            </div>
+          </>
         )}
 
         <button className="btn primary" type="submit" disabled={busy}>
@@ -367,9 +490,7 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
               ? 'Create Account'
               : mode === 'verify'
                 ? 'Verify Email'
-                : mode === 'reset'
-                  ? 'Send Reset Code'
-                  : 'Reset Password'}
+                : 'Change Password'}
         </button>
       </form>
 
@@ -378,20 +499,38 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
       <div className="auth-links">
         {mode === 'login' && (
           <>
-            <button onClick={() => setMode('register')}>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('register');
+                clearMessage();
+              }}
+            >
               New here? Create an account
             </button>
-            <button onClick={() => setMode('reset')}>
-              Forgot password?
+
+            <button
+              type="button"
+              onClick={() => {
+                setMode('reset');
+                clearMessage();
+              }}
+            >
+              Forgot password? Change it here
             </button>
           </>
         )}
 
         {mode !== 'login' && (
           <button
+            type="button"
             onClick={() => {
               setMode('login');
-              setMessage('');
+              setCurrentPassword('');
+              setNewPassword('');
+              setConfirmPassword('');
+              setCode('');
+              clearMessage();
             }}
           >
             Back to Sign In
@@ -400,6 +539,7 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
 
         {mode === 'verify' && (
           <button
+            type="button"
             onClick={async () => {
               try {
                 await api(
@@ -437,20 +577,6 @@ export default function App() {
   const [entitlement, setEntitlement] = useState<Entitlement | null>(null);
   const [licenseUnlocked, setLicenseUnlocked] = useState(false);
 
-  const [paymentMethod, setPaymentMethod] = useState<
-    'CHECKOUT' | 'UGANDA_MOBILE_MONEY'
-  >('CHECKOUT');
-  const [mobileNetwork, setMobileNetwork] = useState<'MTN' | 'AIRTEL'>('MTN');
-  const [mobileNumber, setMobileNumber] = useState('');
-  const [momoQuote, setMomoQuote] = useState<{
-    charge_amount: number;
-    charge_currency: string;
-    fx_rate: string;
-  } | null>(null);
-  const [momoQuoteError, setMomoQuoteError] = useState('');
-  const [pendingPaymentRef, setPendingPaymentRef] = useState('');
-  const [paymentWaiting, setPaymentWaiting] = useState(false);
-
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -458,10 +584,6 @@ export default function App() {
   const [busyAction, setBusyAction] = useState('');
 
   const [license, setLicense] = useState('');
-  const [availablePlans, setAvailablePlans] = useState<SubscriptionPlan[]>([]);
-  const [selectedPlanCode, setSelectedPlanCode] =
-    useState<SubscriptionPlan['plan_code']>('PLAN_15D');
-  const [showPlanSelection, setShowPlanSelection] = useState(false);
 
   const [showCreate, setShowCreate] = useState(false);
   const [newToken, setNewToken] = useState('');
@@ -519,46 +641,6 @@ export default function App() {
     setNoticeOk(ok);
   }, []);
 
-  const openPaidPlanSelection = useCallback(async () => {
-    try {
-      const result = await api<any>(
-        '/api/licences/activate',
-        'POST',
-        { code: 'BOSSMODE30D' }
-      );
-
-      if (result.requires_plan_selection && Array.isArray(result.plans)) {
-        const plans = result.plans.filter((plan: SubscriptionPlan) =>
-          ['PLAN_15D', 'PLAN_33D', 'PLAN_70D'].includes(plan.plan_code)
-        );
-
-        if (plans.length) {
-          setAvailablePlans(plans);
-          setSelectedPlanCode(plans[0].plan_code);
-          setShowPlanSelection(true);
-          setLicenseUnlocked(false);
-          setPage('activation');
-          return;
-        }
-      }
-
-      if (result.active) {
-        setEntitlement((current) => ({
-          ...(current || { active: false, code: null, expires_at: null }),
-          active: true,
-          code: result.code || 'BOSSMODE30D',
-          expires_at: result.expires_at || null,
-        }));
-
-        setLicenseUnlocked(true);
-        setShowPlanSelection(false);
-        setPage('activation');
-      }
-    } catch (error) {
-      say(getError(error));
-    }
-  }, [say]);
-
   const navigateAfterEntitlement = useCallback(async () => {
     try {
       const result = await api<any>('/api/accounts');
@@ -610,19 +692,20 @@ export default function App() {
 
       setEntitlement(licenceResult);
 
-      if (!licenceResult.active) {
-        setLicenseUnlocked(false);
-        setPage('activation');
-      } else {
+      if (licenceResult.active) {
+        setLicenseUnlocked(true);
+
         const runningAccount = rows.find(
           (account) => account.desired_state === 'RUNNING'
         );
 
         if (runningAccount) {
           setSelectedId(runningAccount.id);
-          setLicenseUnlocked(true);
           setPage('home');
         }
+      } else {
+        setLicenseUnlocked(false);
+        setPage('activation');
       }
     } catch (error) {
       setError(getError(error));
@@ -695,209 +778,6 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [authenticated, loadData]);
 
-  useEffect(() => {
-    if (
-      !authenticated ||
-      !showPlanSelection ||
-      paymentMethod !== 'UGANDA_MOBILE_MONEY'
-    ) {
-      setMomoQuote(null);
-      setMomoQuoteError('');
-      return;
-    }
-
-    let active = true;
-
-    setMomoQuote(null);
-    setMomoQuoteError('');
-
-    api<any>(
-      `/api/payments/flutterwave/quote?plan_code=${encodeURIComponent(selectedPlanCode)}`
-    )
-      .then((quote) => {
-        if (active) setMomoQuote(quote);
-      })
-      .catch((error) => {
-        if (active) setMomoQuoteError(getError(error));
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [authenticated, showPlanSelection, paymentMethod, selectedPlanCode]);
-
-  useEffect(() => {
-    if (!authenticated) return;
-
-    const url = new URL(window.location.href);
-    const paymentState = url.searchParams.get('payment');
-    const txRef = url.searchParams.get('tx_ref') || '';
-
-    if (!paymentState) return;
-
-    url.searchParams.delete('payment');
-    url.searchParams.delete('tx_ref');
-
-    window.history.replaceState(
-      {},
-      '',
-      `${url.pathname}${url.search}${url.hash}`
-    );
-
-    if (paymentState === 'pending' && txRef) {
-      setPendingPaymentRef(txRef);
-      setPaymentWaiting(true);
-      setPage('activation');
-
-      say(
-        'Payment is awaiting provider confirmation. Keep this page open or return later.',
-        true
-      );
-
-      return;
-    }
-
-    if (paymentState === 'success' && txRef) {
-      void (async () => {
-        try {
-          const payment = await api<any>(
-            `/api/payments/flutterwave/status?tx_ref=${encodeURIComponent(txRef)}`
-          );
-
-          if (String(payment.status).toUpperCase() === 'SUCCESS') {
-            setPendingPaymentRef('');
-            setPaymentWaiting(false);
-            setLicenseUnlocked(true);
-            setShowPlanSelection(false);
-            setAvailablePlans([]);
-
-            const status = await api<Entitlement>('/api/licences/status');
-            setEntitlement(status);
-
-            await loadData();
-            await navigateAfterEntitlement();
-
-            say('Payment verified. Your subscription is active.', true);
-          } else {
-            setPendingPaymentRef(txRef);
-            setPaymentWaiting(true);
-            setPage('activation');
-
-            say(
-              'Payment received by the provider is still being verified.',
-              true
-            );
-          }
-        } catch {
-          setPendingPaymentRef(txRef);
-          setPaymentWaiting(true);
-          setPage('activation');
-
-          say(
-            'Checking payment confirmation. Your license will activate after verification.',
-            true
-          );
-        }
-      })();
-
-      return;
-    }
-
-    if (
-      paymentState === 'verification_failed' ||
-      paymentState === 'cancelled'
-    ) {
-      setPaymentWaiting(false);
-      setPendingPaymentRef('');
-
-      say('Payment was not confirmed. You can choose a payment method and try again.');
-
-      void openPaidPlanSelection();
-    }
-  }, [
-    authenticated,
-    loadData,
-    openPaidPlanSelection,
-    navigateAfterEntitlement,
-    say,
-  ]);
-
-  useEffect(() => {
-    if (!authenticated || !pendingPaymentRef) return;
-
-    let active = true;
-    let attempts = 0;
-
-    const poll = async () => {
-      if (!active) return;
-
-      try {
-        const payment = await api<any>(
-          `/api/payments/flutterwave/status?tx_ref=${encodeURIComponent(pendingPaymentRef)}`
-        );
-
-        const status = String(payment.status || '').toUpperCase();
-
-        if (status === 'SUCCESS') {
-          setPendingPaymentRef('');
-          setPaymentWaiting(false);
-          setLicenseUnlocked(true);
-          setShowPlanSelection(false);
-          setAvailablePlans([]);
-
-          const entitlementResult = await api<Entitlement>(
-            '/api/licences/status'
-          );
-
-          setEntitlement(entitlementResult);
-
-          await loadData();
-
-          setPage('home');
-          say('Payment verified. Your subscription is active.', true);
-
-          return;
-        }
-
-        if (status === 'FAILED' || status === 'INIT_FAILED') {
-          setPendingPaymentRef('');
-          setPaymentWaiting(false);
-
-          say('The payment was not completed. Please choose a plan and try again.');
-
-          await openPaidPlanSelection();
-        }
-      } catch {
-        // Temporary provider/API errors are retried.
-      }
-    };
-
-    void poll();
-
-    const timer = window.setInterval(() => {
-      attempts += 1;
-
-      if (attempts >= 120) {
-        window.clearInterval(timer);
-        return;
-      }
-
-      void poll();
-    }, 5000);
-
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [
-    authenticated,
-    pendingPaymentRef,
-    loadData,
-    openPaidPlanSelection,
-    navigateAfterEntitlement,
-    say,
-  ]);
-
   const run = async (
     key: string,
     action: () => Promise<void>
@@ -922,76 +802,30 @@ export default function App() {
         throw new Error('Enter your license key.');
       }
 
-      if (!VALID_LICENSES.includes(code)) {
-        throw new Error('This license key is not recognized.');
-      }
-
+      // Licence validity and activation limits are controlled by the backend.
       const result = await api<any>(
         '/api/licences/activate',
         'POST',
         { code }
       );
 
-      if (code === 'BOSSMODE30D') {
-        if (result.status === 'ACTIVE' && result.already_active) {
-          setLicense('');
-          setLicenseUnlocked(true);
-          setShowPlanSelection(false);
-          setAvailablePlans([]);
-
-          await loadData();
-          await navigateAfterEntitlement();
-
-          say(
-            'Your paid subscription is already active. Welcome back.',
-            true
-          );
-
-          return;
-        }
-
-        if (
-          result.status === 'PLAN_SELECTION_REQUIRED' &&
-          result.requires_plan_selection === true
-        ) {
-          if (!Array.isArray(result.plans) || result.plans.length === 0) {
-            throw new Error(
-              'The server did not return any available subscription plans.'
-            );
-          }
-
-          const allowedPlans = result.plans.filter(
-            (plan: SubscriptionPlan) =>
-              ['PLAN_15D', 'PLAN_33D', 'PLAN_70D'].includes(plan.plan_code)
-          );
-
-          if (allowedPlans.length === 0) {
-            throw new Error('No valid subscription plans were returned.');
-          }
-
-          setAvailablePlans(allowedPlans);
-          setSelectedPlanCode(allowedPlans[0].plan_code);
-          setShowPlanSelection(true);
-          setLicense('');
-
-          say('Choose a subscription plan to continue.', true);
-
-          return;
-        }
-
+      if (result.active !== true) {
         throw new Error(
           result.error ||
-            'The server could not verify your subscription status.'
+            result.message ||
+            'The server did not confirm an active license.'
         );
       }
 
-      if (result.active === false) {
-        throw new Error('The server did not confirm an active license.');
-      }
-
       setLicense('');
+      setEntitlement({
+        active: true,
+        code: result.code || code,
+        expires_at: result.expires_at || null,
+        trial_uses: result.trial_uses,
+        trial_uses_remaining: result.trial_uses_remaining,
+      });
       setLicenseUnlocked(true);
-      setShowPlanSelection(false);
 
       await loadData();
       await navigateAfterEntitlement();
@@ -1000,91 +834,6 @@ export default function App() {
         `License ${result.code || code} was accepted by the server.`,
         true
       );
-    });
-
-  const purchaseSubscription = () =>
-    run('payment', async () => {
-      if (!availablePlans.length) {
-        throw new Error('No subscription plans are available.');
-      }
-
-      const selectedPlan = availablePlans.find(
-        (plan) => plan.plan_code === selectedPlanCode
-      );
-
-      if (!selectedPlan) {
-        throw new Error('Select a valid subscription plan.');
-      }
-
-      if (paymentMethod === 'UGANDA_MOBILE_MONEY') {
-        if (!mobileNumber.trim()) {
-          throw new Error('Enter the MTN or Airtel mobile money number.');
-        }
-
-        if (!momoQuote) {
-          throw new Error(
-            momoQuoteError || 'The UGX payment quote is not available.'
-          );
-        }
-
-        const result = await api<any>(
-          '/api/payments/flutterwave/initialize',
-          'POST',
-          {
-            plan_code: selectedPlan.plan_code,
-            payment_method: 'UGANDA_MOBILE_MONEY',
-            network: mobileNetwork,
-            phone_number: mobileNumber.trim(),
-          }
-        );
-
-        if (!result.tx_ref) {
-          throw new Error(
-            'The payment server did not return a transaction reference.'
-          );
-        }
-
-        setPendingPaymentRef(String(result.tx_ref));
-        setPaymentWaiting(true);
-        setShowPlanSelection(false);
-        setLicense('');
-
-        say(
-          `Payment request sent to ${mobileNetwork} ${mobileNumber.trim()}. Approve it on your phone.`,
-          true
-        );
-
-        if (
-          result.authorization_url &&
-          String(result.authorization_url).startsWith('https://')
-        ) {
-          window.location.assign(result.authorization_url);
-        }
-
-        return;
-      }
-
-      const result = await api<any>(
-        '/api/payments/flutterwave/initialize',
-        'POST',
-        {
-          plan_code: selectedPlan.plan_code,
-          currency: selectedPlan.currency,
-          payment_method: 'CHECKOUT',
-        }
-      );
-
-      if (
-        !result.checkout_url ||
-        !String(result.checkout_url).startsWith('https://')
-      ) {
-        throw new Error(
-          'The payment server did not return a secure checkout link.'
-        );
-      }
-
-      setPendingPaymentRef(String(result.tx_ref || ''));
-      window.location.assign(result.checkout_url);
     });
 
   const createAccount = () =>
@@ -1366,8 +1115,6 @@ export default function App() {
       setLicenseUnlocked(false);
       setSelectedId(null);
       setPage('activation');
-      setShowPlanSelection(false);
-      setAvailablePlans([]);
     });
 
   const refresh = () =>
@@ -1427,9 +1174,7 @@ export default function App() {
     <div className="app-frame">
       <header className="topbar">
         <div className="brand">
-          <span className="brand-icon">
-            <Gem />
-          </span>
+          <BrandMark />
           <b>GOLD MOBILE EA</b>
         </div>
 
@@ -1486,7 +1231,7 @@ export default function App() {
                   <p className="muted">
                     {hasEntitlement
                       ? `Your ${entitlement?.code || 'license'} is active.`
-                      : 'Enter your VIP key, trial key, or paid subscription key.'}
+                      : 'Enter your VIP key or trial key.'}
                   </p>
                 </div>
               </div>
@@ -1504,6 +1249,13 @@ export default function App() {
                     <b>{formatTime(entitlement?.expires_at)}</b>
                   </div>
 
+                  {entitlement?.trial_uses_remaining !== undefined && (
+                    <div className="license-meta">
+                      <span>TRIAL USES REMAINING</span>
+                      <b>{entitlement.trial_uses_remaining}</b>
+                    </div>
+                  )}
+
                   <Button
                     onClick={() => setPage('home')}
                     icon={<CheckCircle2 size={18} />}
@@ -1511,207 +1263,27 @@ export default function App() {
                     Continue to MT5 Setup
                   </Button>
                 </>
-              ) : paymentWaiting ? (
-                <div className="stack payment-waiting">
-                  <h3>PAYMENT PENDING</h3>
-
-                  <p className="muted">
-                    Your payment is awaiting confirmation. If you selected
-                    mobile money, approve the prompt through your provider
-                    on your phone. Your subscription starts only after the
-                    backend verifies the payment with Flutterwave.
-                  </p>
-
-                  <p className="muted small">
-                    Reference: <b>{pendingPaymentRef || 'Checking provider return'}</b>
-                  </p>
-
-                  <p className="muted small">
-                    This page checks payment status automatically. You can
-                    close the website and return later; the server will keep
-                    processing the payment notification.
-                  </p>
-                </div>
               ) : (
                 <>
-                  {!showPlanSelection ? (
-                    <>
-                      <Field
-                        label="LICENSE KEY"
-                        value={license}
-                        onChange={setLicense}
-                        placeholder="Enter your license key"
-                      />
+                  <Field
+                    label="LICENSE KEY"
+                    value={license}
+                    onChange={setLicense}
+                    placeholder="Enter your license key"
+                  />
 
-                      <Button
-                        busy={busyAction === 'license'}
-                        onClick={() => void activateLicense()}
-                        icon={<KeyRound size={18} />}
-                      >
-                        Activate / Continue
-                      </Button>
+                  <Button
+                    busy={busyAction === 'license'}
+                    onClick={() => void activateLicense()}
+                    icon={<KeyRound size={18} />}
+                  >
+                    Activate / Continue
+                  </Button>
 
-                      <p className="muted small">
-                        Enter your VIP key, trial key, or BOSSMODE30D
-                        subscription key.
-                      </p>
-                    </>
-                  ) : (
-                    <div className="stack">
-                      <h3>Choose Your Subscription</h3>
-
-                      <p className="muted">
-                        Select a plan and payment method. Card checkout
-                        offers other methods enabled for your Flutterwave
-                        account.
-                      </p>
-
-                      {availablePlans.map((plan) => (
-                        <button
-                          type="button"
-                          key={plan.plan_code}
-                          className={`account-choice ${
-                            selectedPlanCode === plan.plan_code
-                              ? 'selected'
-                              : ''
-                          }`}
-                          onClick={() =>
-                            setSelectedPlanCode(plan.plan_code)
-                          }
-                        >
-                          <b>
-                            {plan.duration_days} Days — {plan.currency}{' '}
-                            {plan.amount}
-                          </b>
-                          <span>{plan.plan_code}</span>
-                        </button>
-                      ))}
-
-                      <h3>PAYMENT METHOD</h3>
-
-                      <button
-                        type="button"
-                        className={`account-choice ${
-                          paymentMethod === 'UGANDA_MOBILE_MONEY'
-                            ? 'selected'
-                            : ''
-                        }`}
-                        onClick={() =>
-                          setPaymentMethod('UGANDA_MOBILE_MONEY')
-                        }
-                      >
-                        <b>MTN / Airtel Mobile Money</b>
-                        <span>Pay in UGX and approve on your phone</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className={`account-choice ${
-                          paymentMethod === 'CHECKOUT'
-                            ? 'selected'
-                            : ''
-                        }`}
-                        onClick={() => setPaymentMethod('CHECKOUT')}
-                      >
-                        <b>Debit / Credit Card & Checkout</b>
-                        <span>
-                          Visa, Mastercard and methods enabled by
-                          Flutterwave
-                        </span>
-                      </button>
-
-                      {paymentMethod === 'UGANDA_MOBILE_MONEY' && (
-                        <div className="stack">
-                          <label className="field">
-                            <span>MOBILE MONEY NETWORK</span>
-
-                            <select
-                              value={mobileNetwork}
-                              onChange={(event) =>
-                                setMobileNetwork(
-                                  event.target.value as
-                                    | 'MTN'
-                                    | 'AIRTEL'
-                                )
-                              }
-                            >
-                              <option value="MTN">
-                                MTN Mobile Money
-                              </option>
-                              <option value="AIRTEL">
-                                Airtel Money
-                              </option>
-                            </select>
-                          </label>
-
-                          <Field
-                            label="MOBILE MONEY NUMBER"
-                            value={mobileNumber}
-                            onChange={setMobileNumber}
-                            placeholder="07XXXXXXXX or +2567XXXXXXXX"
-                            inputMode="numeric"
-                          />
-
-                          {momoQuote && (
-                            <div className="subtle-card">
-                              <b>Amount to approve</b>
-
-                              <p className="muted">
-                                UGX{' '}
-                                {Number(
-                                  momoQuote.charge_amount
-                                ).toLocaleString()}
-                              </p>
-
-                              <p className="muted small">
-                                Conversion rate: 1 USD ={' '}
-                                {Number(
-                                  momoQuote.fx_rate
-                                ).toLocaleString()}{' '}
-                                UGX
-                              </p>
-                            </div>
-                          )}
-
-                          {momoQuoteError && (
-                            <Message text={momoQuoteError} />
-                          )}
-
-                          <p className="muted small">
-                            Never enter your mobile money PIN on this
-                            website. Approve the charge only through your
-                            mobile money provider.
-                          </p>
-                        </div>
-                      )}
-
-                      <Button
-                        busy={busyAction === 'payment'}
-                        disabled={
-                          !selectedPlanCode ||
-                          (paymentMethod === 'UGANDA_MOBILE_MONEY' &&
-                            (!momoQuote || !mobileNumber.trim()))
-                        }
-                        onClick={() => void purchaseSubscription()}
-                        icon={<Wallet size={18} />}
-                      >
-                        {paymentMethod === 'UGANDA_MOBILE_MONEY'
-                          ? `Pay with ${mobileNetwork} Mobile Money`
-                          : 'Continue to Secure Checkout'}
-                      </Button>
-
-                      <Button
-                        kind="outline"
-                        onClick={() => {
-                          setShowPlanSelection(false);
-                          setAvailablePlans([]);
-                          setNotice('');
-                        }}
-                      >
-                        Back
-                      </Button>
-                    </div>
-                  )}
+                  <p className="muted small">
+                    Your licence is verified securely by the licence server.
+                    Only authorized licence codes can be activated.
+                  </p>
                 </>
               )}
             </div>
@@ -1739,8 +1311,7 @@ export default function App() {
                         type="button"
                         key={account.id}
                         className={`account-choice ${
-                          String(selected?.id) ===
-                          String(account.id)
+                          String(selected?.id) === String(account.id)
                             ? 'selected'
                             : ''
                         }`}
@@ -1755,9 +1326,7 @@ export default function App() {
 
                     <Button
                       kind="outline"
-                      onClick={() =>
-                        setShowCreate((value) => !value)
-                      }
+                      onClick={() => setShowCreate((value) => !value)}
                     >
                       {showCreate
                         ? 'Cancel'
@@ -1840,9 +1409,7 @@ export default function App() {
                         <button
                           type="button"
                           className={
-                            accountMode === 'demo'
-                              ? 'selected'
-                              : ''
+                            accountMode === 'demo' ? 'selected' : ''
                           }
                           onClick={() => setAccountMode('demo')}
                         >
@@ -1852,9 +1419,7 @@ export default function App() {
                         <button
                           type="button"
                           className={
-                            accountMode === 'live'
-                              ? 'selected'
-                              : ''
+                            accountMode === 'live' ? 'selected' : ''
                           }
                           onClick={() => setAccountMode('live')}
                         >
@@ -1869,8 +1434,8 @@ export default function App() {
                           liveTradingEnabled
                             ? 'Live-account authorization is enabled on the backend. The MT5 broker login and real-account terminal must still be verified.'
                             : liveTradingStatusKnown
-                              ? 'Live-account creation is disabled on the Render backend. Set ALLOW_LIVE_TRADING=true in the API service environment after confirming the live execution safeguards, then redeploy.'
-                              : 'Checking the backend live-trading authorization. If unavailable, the server will reject real-account creation until ALLOW_LIVE_TRADING is enabled.'
+                              ? 'Live-account creation is disabled on the Render backend. Enable live trading only after confirming the live execution safeguards.'
+                              : 'Checking the backend live-trading authorization. If unavailable, the server will reject real-account creation until authorization is enabled.'
                         }
                         ok={liveTradingEnabled}
                       />
@@ -1919,9 +1484,7 @@ export default function App() {
                     <Info
                       label="CONNECTION"
                       value={
-                        connected
-                          ? 'CONNECTED'
-                          : 'WAITING FOR MT5'
+                        connected ? 'CONNECTED' : 'WAITING FOR MT5'
                       }
                     />
 
@@ -2053,9 +1616,7 @@ export default function App() {
               <Metric
                 label="Balance"
                 value={
-                  selected
-                    ? money(telemetry?.balance)
-                    : 'NO ACCOUNT'
+                  selected ? money(telemetry?.balance) : 'NO ACCOUNT'
                 }
                 icon={<Wallet />}
               />
@@ -2063,9 +1624,7 @@ export default function App() {
               <Metric
                 label="Equity"
                 value={
-                  selected
-                    ? money(telemetry?.equity)
-                    : 'NO ACCOUNT'
+                  selected ? money(telemetry?.equity) : 'NO ACCOUNT'
                 }
                 icon={<TrendingUp />}
               />
@@ -2074,9 +1633,7 @@ export default function App() {
                 label="Open Positions"
                 value={
                   selected
-                    ? String(
-                        telemetry?.open_positions_count ?? '—'
-                      )
+                    ? String(telemetry?.open_positions_count ?? '—')
                     : 'NO ACCOUNT'
                 }
                 icon={<Layers />}
@@ -2095,10 +1652,7 @@ export default function App() {
                   }
                 >
                   {accounts.map((account) => (
-                    <option
-                      key={account.id}
-                      value={account.id}
-                    >
+                    <option key={account.id} value={account.id}>
                       {account.label} · {account.mode.toUpperCase()} ·{' '}
                       {account.login}
                     </option>
@@ -2158,9 +1712,7 @@ export default function App() {
                 <b>Account Status</b>
 
                 <span
-                  className={`pill ${
-                    connected ? 'pill-green' : ''
-                  }`}
+                  className={`pill ${connected ? 'pill-green' : ''}`}
                 >
                   {selected?.actual_state || 'NO ACCOUNT'}
                 </span>
@@ -2189,10 +1741,7 @@ export default function App() {
             <div className="panel stack">
               <h3>ACCOUNT</h3>
 
-              <Info
-                label="Email session"
-                value="Authenticated"
-              />
+              <Info label="Email session" value="Authenticated" />
 
               <Info
                 label="License"
