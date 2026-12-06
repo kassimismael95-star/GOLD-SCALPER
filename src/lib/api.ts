@@ -15,6 +15,11 @@ export type ApiMethod =
   | 'PATCH'
   | 'DELETE';
 
+type RefreshResult =
+  | 'refreshed'
+  | 'invalid'
+  | 'unavailable';
+
 const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL ||
   'https://gold-trading-bot-1-15n5.onrender.com'
@@ -27,15 +32,17 @@ const REQUEST_TIMEOUT_MS = 20000;
 
 const activeRequests = new Set<AbortController>();
 
-let refreshPromise: Promise<boolean> | null = null;
+let refreshPromise: Promise<RefreshResult> | null = null;
 
 /* =========================================================
-   AUTHENTICATION STORAGE
+   BROWSER AND AUTHENTICATION STORAGE
 ========================================================= */
 
 function isBrowser(): boolean {
-  return typeof window !== 'undefined' &&
-    typeof localStorage !== 'undefined';
+  return (
+    typeof window !== 'undefined' &&
+    typeof localStorage !== 'undefined'
+  );
 }
 
 export function getAccessToken(): string | null {
@@ -51,11 +58,11 @@ export function getRefreshToken(): string | null {
 }
 
 function notifyAuthChanged(): void {
-  if (isBrowser()) {
-    window.dispatchEvent(
-      new Event('gold-auth-changed')
-    );
-  }
+  if (!isBrowser()) return;
+
+  window.dispatchEvent(
+    new Event('gold-auth-changed')
+  );
 }
 
 export function saveTokens(
@@ -63,11 +70,20 @@ export function saveTokens(
   refreshToken: string
 ): void {
   if (!isBrowser()) {
-    throw new Error('Authentication storage is unavailable.');
+    throw new Error(
+      'Authentication storage is unavailable.'
+    );
   }
 
-  if (!accessToken || !refreshToken) {
-    throw new Error('The server returned invalid authentication tokens.');
+  if (
+    typeof accessToken !== 'string' ||
+    !accessToken.trim() ||
+    typeof refreshToken !== 'string' ||
+    !refreshToken.trim()
+  ) {
+    throw new Error(
+      'The server returned invalid authentication tokens.'
+    );
   }
 
   localStorage.setItem(
@@ -136,7 +152,7 @@ function getErrorMessage(
     typeof data.error === 'string' &&
     data.error.trim()
   ) {
-    return data.error.replaceAll('_', ' ');
+    return data.error.replace(/_/g, ' ');
   }
 
   return fallback;
@@ -194,11 +210,15 @@ export function abortAllRequests(): void {
    TOKEN REFRESH
 ========================================================= */
 
-async function performTokenRefresh(): Promise<boolean> {
+async function performTokenRefresh(): Promise<RefreshResult> {
+  if (!isBrowser()) {
+    return 'unavailable';
+  }
+
   const refreshToken = getRefreshToken();
 
   if (!refreshToken) {
-    return false;
+    return 'invalid';
   }
 
   const controller = createRequestController();
@@ -213,12 +233,10 @@ async function performTokenRefresh(): Promise<boolean> {
       `${API_BASE_URL}/api/auth/refresh`,
       {
         method: 'POST',
-
         headers: {
           Accept: 'application/json',
           Authorization: `Bearer ${refreshToken}`,
         },
-
         signal: controller.signal,
       }
     );
@@ -227,55 +245,41 @@ async function performTokenRefresh(): Promise<boolean> {
 
     if (!response.ok) {
       /*
-       * A rejected refresh token means the session
-       * cannot be refreshed.
+       * Only explicit authentication rejection
+       * invalidates the stored refresh token.
        *
-       * A server error is not automatically treated
-       * as proof that the refresh token is invalid.
+       * Server errors and rate limits are temporary
+       * failures, not proof of an invalid session.
        */
       if (
         response.status === 401 ||
         response.status === 422
       ) {
-        clearAuthTokens();
-        return false;
+        return 'invalid';
       }
 
-      throw new Error(
-        getErrorMessage(
-          payload,
-          `Session refresh failed (${response.status}).`
-        )
-      );
+      return 'unavailable';
     }
 
     if (
       typeof payload !== 'object' ||
       payload === null
     ) {
-      throw new Error(
-        'The server returned an invalid refresh response.'
-      );
+      return 'unavailable';
     }
 
     const data = payload as Record<string, unknown>;
 
     if (
       typeof data.access_token !== 'string' ||
-      !data.access_token
+      !data.access_token.trim()
     ) {
-      throw new Error(
-        'The server did not return a valid access token.'
-      );
+      return 'unavailable';
     }
 
-    /*
-     * Support token rotation when the backend returns
-     * a new refresh token.
-     */
     const nextRefreshToken =
       typeof data.refresh_token === 'string' &&
-      data.refresh_token
+      data.refresh_token.trim()
         ? data.refresh_token
         : refreshToken;
 
@@ -284,25 +288,30 @@ async function performTokenRefresh(): Promise<boolean> {
       nextRefreshToken
     );
 
-    return true;
+    return 'refreshed';
+  } catch {
+    /*
+     * A network error or timeout must not erase
+     * the user's saved authentication tokens.
+     */
+    return 'unavailable';
   } finally {
     window.clearTimeout(timeout);
     releaseRequestController(controller);
   }
 }
 
-async function refreshAccessToken(): Promise<boolean> {
+async function refreshAccessToken(): Promise<RefreshResult> {
   if (!getRefreshToken()) {
-    return false;
+    return 'invalid';
   }
 
   /*
-   * All simultaneous expired-token requests share
-   * one refresh operation.
+   * All simultaneous refresh attempts share
+   * one request.
    */
   if (!refreshPromise) {
     refreshPromise = performTokenRefresh()
-      .catch(() => false)
       .finally(() => {
         refreshPromise = null;
       });
@@ -320,15 +329,13 @@ function normalizeApiPath(path: string): string {
     typeof path !== 'string' ||
     !path.trim()
   ) {
-    throw new Error('An API endpoint is required.');
+    throw new Error(
+      'An API endpoint is required.'
+    );
   }
 
   const normalized = path.trim();
 
-  /*
-   * This client accepts application-relative API paths.
-   * It does not allow arbitrary external URLs.
-   */
   if (
     normalized.startsWith('//') ||
     /^[a-z][a-z0-9+.-]*:/i.test(normalized)
@@ -397,29 +404,26 @@ export async function api<T = any>(
       {
         method,
         headers,
-
         body:
           body === undefined
             ? undefined
             : JSON.stringify(body),
-
         signal: controller.signal,
       }
     );
 
     /*
-     * Attempt one refresh after an authenticated
-     * request receives HTTP 401.
+     * Retry an authenticated request once after
+     * a successful token refresh.
      */
     if (
       response.status === 401 &&
       authenticated &&
-      retryAfterRefresh &&
-      getRefreshToken()
+      retryAfterRefresh
     ) {
-      const refreshed = await refreshAccessToken();
+      const refreshResult = await refreshAccessToken();
 
-      if (refreshed) {
+      if (refreshResult === 'refreshed') {
         return await api<T>(
           endpoint,
           method,
@@ -429,10 +433,20 @@ export async function api<T = any>(
         );
       }
 
-      clearAuthTokens();
+      if (refreshResult === 'invalid') {
+        clearAuthTokens();
 
+        throw new Error(
+          'Your session has expired. Please sign in again.'
+        );
+      }
+
+      /*
+       * Keep existing tokens when refresh fails
+       * because the server is temporarily unavailable.
+       */
       throw new Error(
-        'Your session has expired. Please sign in again.'
+        'Unable to verify your session because the server is temporarily unavailable. Please try again.'
       );
     }
 
@@ -473,6 +487,10 @@ export async function api<T = any>(
 ========================================================= */
 
 export async function restoreSession(): Promise<boolean> {
+  if (!isBrowser()) {
+    return false;
+  }
+
   const accessToken = getAccessToken();
   const refreshToken = getRefreshToken();
 
@@ -481,22 +499,25 @@ export async function restoreSession(): Promise<boolean> {
   }
 
   if (!refreshToken) {
-    /*
-     * Without a refresh token, the application can
-     * attempt the existing access token. Protected
-     * API requests will handle an expired session.
-     */
     return Boolean(accessToken);
   }
 
-  const refreshed = await refreshAccessToken();
+  const result = await refreshAccessToken();
 
-  if (!refreshed) {
+  if (result === 'refreshed') {
+    return true;
+  }
+
+  if (result === 'invalid') {
     clearAuthTokens();
     return false;
   }
 
-  return true;
+  /*
+   * Temporary server/network failure:
+   * preserve tokens and let the application retry.
+   */
+  return Boolean(accessToken);
 }
 
 /* =========================================================
