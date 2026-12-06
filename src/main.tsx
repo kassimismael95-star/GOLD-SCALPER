@@ -10,8 +10,16 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>
 );
 
-// Register the service worker only once, in production.
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  let refreshing = false;
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (refreshing) return;
+
+    refreshing = true;
+    window.location.reload();
+  });
+
   window.addEventListener('load', () => {
     void navigator.serviceWorker
       .register('/service-worker.js', {
@@ -21,10 +29,8 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
       .then((registration) => {
         console.log('GOLD MOBILE EA service worker registered.');
 
-        // Check whether a newer website version is available.
         void registration.update();
 
-        // Check periodically while the app remains open.
         window.setInterval(() => {
           void registration.update();
         }, 60 * 60 * 1000);
