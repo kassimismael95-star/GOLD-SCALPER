@@ -29,7 +29,14 @@ import {
   Zap,
 } from 'lucide-react';
 
-import { api, logout, restoreSession, saveTokens } from '@/lib/api';
+import {
+  api,
+  clearAuthTokens,
+  logout,
+  restoreSession,
+  saveTokens,
+} from '@/lib/api';
+
 import './index.css';
 
 type Page = 'activation' | 'home' | 'settings';
@@ -258,24 +265,174 @@ function Button({
 }
 
 /* =========================================================
+   AUTHENTICATED PASSWORD CHANGE
+========================================================= */
+
+function PasswordChangeForm({
+  onChanged,
+}: {
+  onChanged: () => void;
+}) {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [success, setSuccess] = useState(false);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+
+    setMessage('');
+    setSuccess(false);
+
+    if (!currentPassword) {
+      setMessage('Enter your current password.');
+      return;
+    }
+
+    if (!newPassword) {
+      setMessage('Enter your new password.');
+      return;
+    }
+
+    if (newPassword.length < 8) {
+      setMessage('Your new password must contain at least 8 characters.');
+      return;
+    }
+
+    if (newPassword === currentPassword) {
+      setMessage(
+        'Your new password must be different from your current password.'
+      );
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      setMessage('The new passwords do not match.');
+      return;
+    }
+
+    setBusy(true);
+
+    try {
+      await api(
+        '/api/auth/password/change',
+        'POST',
+        {
+          current_password: currentPassword,
+          new_password: newPassword,
+        },
+        true
+      );
+
+      /*
+       * The backend changes the password and invalidates the
+       * current session. Clear the local tokens and return to
+       * the sign-in screen.
+       */
+      clearAuthTokens();
+      onChanged();
+    } catch (error) {
+      setMessage(getError(error));
+      setSuccess(false);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="panel stack">
+      <div className="row">
+        <span className="icon-bubble">
+          <LockKeyhole />
+        </span>
+
+        <div>
+          <h3>CHANGE PASSWORD</h3>
+          <p className="muted small">
+            Update the password used to sign in to GOLD MOBILE EA.
+          </p>
+        </div>
+      </div>
+
+      <form onSubmit={submit} className="stack">
+        <Field
+          label="CURRENT PASSWORD"
+          value={currentPassword}
+          onChange={setCurrentPassword}
+          secret
+          placeholder="Enter your current password"
+          autoComplete="current-password"
+        />
+
+        <Field
+          label="NEW PASSWORD"
+          value={newPassword}
+          onChange={setNewPassword}
+          secret
+          placeholder="Enter your new password"
+          autoComplete="new-password"
+        />
+
+        <Field
+          label="CONFIRM NEW PASSWORD"
+          value={confirmPassword}
+          onChange={setConfirmPassword}
+          secret
+          placeholder="Enter your new password again"
+          autoComplete="new-password"
+        />
+
+        <div className="subtle-card">
+          <div className="row">
+            <LockKeyhole size={19} />
+            <b>Password security</b>
+          </div>
+
+          <p className="muted small">
+            Your current password is verified by the server.
+            Your new password must contain at least 8 characters.
+            After changing it, you will need to sign in again.
+          </p>
+        </div>
+
+        {message && <Message text={message} ok={success} />}
+
+        <button
+          className="btn primary"
+          type="submit"
+          disabled={busy}
+        >
+          {busy && <Loader2 className="spin" size={19} />}
+          {busy ? 'Changing Password...' : 'Change Password'}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+/* =========================================================
    AUTHENTICATION
 ========================================================= */
 
-function Auth({ onAuthed }: { onAuthed: () => void }) {
+function Auth({
+  onAuthed,
+  initialNotice = '',
+}: {
+  onAuthed: () => void;
+  initialNotice?: string;
+}) {
   const [mode, setMode] = useState<
-    'login' | 'register' | 'verify' | 'reset'
+    'login' | 'register' | 'verify'
   >('login');
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [currentPassword, setCurrentPassword] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [code, setCode] = useState('');
 
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('');
-  const [success, setSuccess] = useState(false);
+  const [message, setMessage] = useState(initialNotice);
+  const [success, setSuccess] = useState(Boolean(initialNotice));
 
   const clearMessage = () => {
     setMessage('');
@@ -301,7 +458,9 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
         }
 
         if (mode === 'register' && password.length < 4) {
-          throw new Error('Password must contain at least 4 characters.');
+          throw new Error(
+            'Password must contain at least 4 characters.'
+          );
         }
 
         const result = await api<any>(
@@ -322,9 +481,15 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
           setMessage('Check your email for the verification code.');
           setSuccess(true);
         } else {
-          throw new Error('The server did not return a login session.');
+          throw new Error(
+            'The server did not return a login session.'
+          );
         }
       } else if (mode === 'verify') {
+        if (!normalizedEmail) {
+          throw new Error('Enter your email address.');
+        }
+
         if (!code.trim()) {
           throw new Error('Enter the verification code.');
         }
@@ -341,50 +506,6 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
 
         saveTokens(result.access_token, result.refresh_token);
         onAuthed();
-      } else if (mode === 'reset') {
-        if (!normalizedEmail) {
-          throw new Error('Enter the email address registered to your account.');
-        }
-
-        if (!currentPassword) {
-          throw new Error('Enter your current account password.');
-        }
-
-        if (!newPassword) {
-          throw new Error('Enter your new password.');
-        }
-
-        if (newPassword.length < 8) {
-          throw new Error('Your new password must contain at least 8 characters.');
-        }
-
-        if (newPassword === currentPassword) {
-          throw new Error('Your new password must be different from your current password.');
-        }
-
-        if (newPassword !== confirmPassword) {
-          throw new Error('The new passwords do not match.');
-        }
-
-        await api(
-  '/api/auth/password/change',
-  'POST',
-  {
-    current_password: currentPassword,
-    new_password: newPassword,
-  },
-  true
-);
-
-        setPassword('');
-        setCurrentPassword('');
-        setNewPassword('');
-        setConfirmPassword('');
-        setCode('');
-
-        setMode('login');
-        setMessage('Your password has been changed successfully. Sign in using your new password.');
-        setSuccess(true);
       }
     } catch (error) {
       setMessage(getError(error));
@@ -399,9 +520,7 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
       ? 'Welcome Back'
       : mode === 'register'
         ? 'Create Account'
-        : mode === 'verify'
-          ? 'Verify Email'
-          : 'Change Your Password';
+        : 'Verify Email';
 
   return (
     <div className="auth-screen">
@@ -413,9 +532,7 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
       <h1>{title}</h1>
 
       <p className="muted auth-sub">
-        {mode === 'reset'
-          ? 'Verify your account using your current password, then choose a new password.'
-          : 'Secure access to your personal MT5 control panel.'}
+        Secure access to your personal MT5 control panel.
       </p>
 
       <form onSubmit={submit} className="stack">
@@ -456,60 +573,18 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
           />
         )}
 
-        {mode === 'reset' && (
-          <>
-            <Field
-              label="CURRENT PASSWORD"
-              value={currentPassword}
-              onChange={setCurrentPassword}
-              secret
-              placeholder="Enter your existing password"
-              autoComplete="current-password"
-            />
-
-            <Field
-              label="NEW PASSWORD"
-              value={newPassword}
-              onChange={setNewPassword}
-              secret
-              placeholder="Create a new password"
-              autoComplete="new-password"
-            />
-
-            <Field
-              label="CONFIRM NEW PASSWORD"
-              value={confirmPassword}
-              onChange={setConfirmPassword}
-              secret
-              placeholder="Enter your new password again"
-              autoComplete="new-password"
-            />
-
-            <div className="subtle-card">
-              <div className="row">
-                <LockKeyhole size={19} />
-                <b>Password security</b>
-              </div>
-
-              <p className="muted small">
-                Your current password is checked by the server. Your new
-                password is saved to your account only after verification.
-                Use at least 8 characters.
-              </p>
-            </div>
-          </>
-        )}
-
-        <button className="btn primary" type="submit" disabled={busy}>
+        <button
+          className="btn primary"
+          type="submit"
+          disabled={busy}
+        >
           {busy && <Loader2 className="spin" size={19} />}
 
           {mode === 'login'
             ? 'Sign In'
             : mode === 'register'
               ? 'Create Account'
-              : mode === 'verify'
-                ? 'Verify Email'
-                : 'Change Password'}
+              : 'Verify Email'}
         </button>
       </form>
 
@@ -517,27 +592,15 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
 
       <div className="auth-links">
         {mode === 'login' && (
-          <>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('register');
-                clearMessage();
-              }}
-            >
-              New here? Create an account
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setMode('reset');
-                clearMessage();
-              }}
-            >
-              Forgot password? Change it here
-            </button>
-          </>
+          <button
+            type="button"
+            onClick={() => {
+              setMode('register');
+              clearMessage();
+            }}
+          >
+            New here? Create an account
+          </button>
         )}
 
         {mode !== 'login' && (
@@ -545,9 +608,6 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
             type="button"
             onClick={() => {
               setMode('login');
-              setCurrentPassword('');
-              setNewPassword('');
-              setConfirmPassword('');
               setCode('');
               clearMessage();
             }}
@@ -568,7 +628,9 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
                   false
                 );
 
-                setMessage('A new verification code was requested.');
+                setMessage(
+                  'A new verification code was requested.'
+                );
                 setSuccess(true);
               } catch (error) {
                 setMessage(getError(error));
@@ -578,6 +640,12 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
           >
             Resend verification code
           </button>
+        )}
+
+        {mode === 'login' && (
+          <p className="muted small">
+            To change your password, sign in and open Settings.
+          </p>
         )}
       </div>
     </div>
@@ -605,6 +673,8 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [noticeOk, setNoticeOk] = useState(false);
   const [busyAction, setBusyAction] = useState('');
+
+  const [authNotice, setAuthNotice] = useState('');
 
   const [license, setLicense] = useState('');
 
@@ -658,7 +728,9 @@ export default function App() {
     }));
   }, [selected?.id]);
 
-  const hasEntitlement = Boolean(entitlement?.active && licenseUnlocked);
+  const hasEntitlement = Boolean(
+    entitlement?.active && licenseUnlocked
+  );
 
   const say = useCallback((text: string, ok = false) => {
     setNotice(text);
@@ -881,11 +953,15 @@ export default function App() {
       const password = credentials.password;
 
       if (!hasEntitlement) {
-        throw new Error('Activate a license before connecting MT5.');
+        throw new Error(
+          'Activate a license before connecting MT5.'
+        );
       }
 
       if (!/^\d+$/.test(login)) {
-        throw new Error('MT5 login ID must contain numbers only.');
+        throw new Error(
+          'MT5 login ID must contain numbers only.'
+        );
       }
 
       if (!server) {
@@ -949,7 +1025,9 @@ export default function App() {
         server !== selected.server;
 
       if (!/^\d+$/.test(login)) {
-        throw new Error('MT5 login ID must contain numbers only.');
+        throw new Error(
+          'MT5 login ID must contain numbers only.'
+        );
       }
 
       if (!server) {
@@ -1005,7 +1083,8 @@ export default function App() {
 
         if (result.accepted === false) {
           throw new Error(
-            result.reason || 'The execution server rejected the command.'
+            result.reason ||
+              'The execution server rejected the command.'
           );
         }
 
@@ -1093,7 +1172,9 @@ export default function App() {
       );
 
       if (!Number.isInteger(Number(result.command_id))) {
-        throw new Error('The server did not return a command ID.');
+        throw new Error(
+          'The server did not return a command ID.'
+        );
       }
 
       await loadData();
@@ -1164,6 +1245,23 @@ export default function App() {
       setPage('activation');
     });
 
+  /* Password changed successfully */
+
+  const handlePasswordChanged = () => {
+    setAuthNotice(
+      'Your password was changed successfully. Sign in using your new password.'
+    );
+
+    setAccounts([]);
+    setEntitlement(null);
+    setLicenseUnlocked(false);
+    setSelectedId(null);
+    setNotice('');
+    setError('');
+    setPage('activation');
+    setAuthenticated(false);
+  };
+
   /* Manual refresh */
 
   const refresh = () =>
@@ -1189,7 +1287,9 @@ export default function App() {
     return (
       <div className="app-frame">
         <Auth
+          initialNotice={authNotice}
           onAuthed={() => {
+            setAuthNotice('');
             setAuthenticated(true);
             setPage('activation');
           }}
@@ -1843,6 +1943,10 @@ export default function App() {
                 value={formatTime(entitlement?.expires_at)}
               />
             </div>
+
+            <PasswordChangeForm
+              onChanged={handlePasswordChanged}
+            />
 
             <div className="panel stack">
               <h3>MT5 ACCOUNT</h3>
