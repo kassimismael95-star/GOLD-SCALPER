@@ -1382,6 +1382,11 @@ export default function App() {
                           String(selected?.id) === String(account.id)
                             ? 'selected'
                             : ''
+                        } ${
+                          account.telemetry?.connected_to_broker &&
+                          account.actual_state !== 'STALE'
+                            ? 'connected'
+                            : ''
                         }`}
                         onClick={() => setSelectedId(account.id)}
                       >
