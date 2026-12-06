@@ -8,68 +8,135 @@ export interface AuthTokens {
   refresh_token: string;
 }
 
-const API_BASE_URL =
+export type ApiMethod =
+  | 'GET'
+  | 'POST'
+  | 'PUT'
+  | 'PATCH'
+  | 'DELETE';
+
+const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL ||
-  'https://gold-trading-bot-1-15n5.onrender.com';
+  'https://gold-trading-bot-1-15n5.onrender.com'
+).replace(/\/+$/, '');
 
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
 const REFRESH_TOKEN_KEY = 'gold_mobile_refresh_token';
+
 const REQUEST_TIMEOUT_MS = 20000;
 
+const activeRequests = new Set<AbortController>();
+
+let refreshPromise: Promise<boolean> | null = null;
+
+/* =========================================================
+   AUTHENTICATION STORAGE
+========================================================= */
+
+function isBrowser(): boolean {
+  return typeof window !== 'undefined' &&
+    typeof localStorage !== 'undefined';
+}
+
 export function getAccessToken(): string | null {
+  if (!isBrowser()) return null;
+
   return localStorage.getItem(ACCESS_TOKEN_KEY);
 }
 
 export function getRefreshToken(): string | null {
+  if (!isBrowser()) return null;
+
   return localStorage.getItem(REFRESH_TOKEN_KEY);
+}
+
+function notifyAuthChanged(): void {
+  if (isBrowser()) {
+    window.dispatchEvent(
+      new Event('gold-auth-changed')
+    );
+  }
 }
 
 export function saveTokens(
   accessToken: string,
   refreshToken: string
 ): void {
-  localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
-  localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+  if (!isBrowser()) {
+    throw new Error('Authentication storage is unavailable.');
+  }
 
-  window.dispatchEvent(new Event('gold-auth-changed'));
+  if (!accessToken || !refreshToken) {
+    throw new Error('The server returned invalid authentication tokens.');
+  }
+
+  localStorage.setItem(
+    ACCESS_TOKEN_KEY,
+    accessToken
+  );
+
+  localStorage.setItem(
+    REFRESH_TOKEN_KEY,
+    refreshToken
+  );
+
+  notifyAuthChanged();
 }
 
-export function setAuthTokens(tokens: AuthTokens): void {
-  saveTokens(tokens.access_token, tokens.refresh_token);
+export function setAuthTokens(
+  tokens: AuthTokens
+): void {
+  saveTokens(
+    tokens.access_token,
+    tokens.refresh_token
+  );
 }
 
 export function clearAuthTokens(): void {
+  if (!isBrowser()) return;
+
   localStorage.removeItem(ACCESS_TOKEN_KEY);
   localStorage.removeItem(REFRESH_TOKEN_KEY);
 
-  window.dispatchEvent(new Event('gold-auth-changed'));
+  notifyAuthChanged();
 }
+
+/* =========================================================
+   RESPONSE HANDLING
+========================================================= */
 
 function getErrorMessage(
   payload: unknown,
   fallback: string
 ): string {
-  if (typeof payload === 'object' && payload !== null) {
-    if (
-      'msg' in payload &&
-      typeof payload.msg === 'string'
-    ) {
-      return payload.msg;
-    }
+  if (
+    typeof payload !== 'object' ||
+    payload === null
+  ) {
+    return fallback;
+  }
 
-    if (
-      'error' in payload &&
-      typeof payload.error === 'string'
-    ) {
-      return payload.error.replaceAll('_', ' ');
-    }
+  const data = payload as Record<string, unknown>;
 
-    if (
-      'message' in payload &&
-      typeof payload.message === 'string'
-    ) {
-      return payload.message;
-    }
+  if (
+    typeof data.message === 'string' &&
+    data.message.trim()
+  ) {
+    return data.message;
+  }
+
+  if (
+    typeof data.msg === 'string' &&
+    data.msg.trim()
+  ) {
+    return data.msg;
+  }
+
+  if (
+    typeof data.error === 'string' &&
+    data.error.trim()
+  ) {
+    return data.error.replaceAll('_', ' ');
   }
 
   return fallback;
@@ -84,25 +151,57 @@ async function readResponse(
 
   const responseText = await response.text();
 
-  if (!responseText) {
+  if (!responseText.trim()) {
     return {};
   }
 
   try {
     return JSON.parse(responseText);
   } catch {
-    return { message: responseText };
+    return {
+      message: responseText,
+    };
   }
 }
 
-async function refreshAccessToken(): Promise<boolean> {
+/* =========================================================
+   REQUEST MANAGEMENT
+========================================================= */
+
+function createRequestController(): AbortController {
+  const controller = new AbortController();
+
+  activeRequests.add(controller);
+
+  return controller;
+}
+
+function releaseRequestController(
+  controller: AbortController
+): void {
+  activeRequests.delete(controller);
+}
+
+export function abortAllRequests(): void {
+  for (const controller of activeRequests) {
+    controller.abort();
+  }
+
+  activeRequests.clear();
+}
+
+/* =========================================================
+   TOKEN REFRESH
+========================================================= */
+
+async function performTokenRefresh(): Promise<boolean> {
   const refreshToken = getRefreshToken();
 
   if (!refreshToken) {
     return false;
   }
 
-  const controller = new AbortController();
+  const controller = createRequestController();
 
   const timeout = window.setTimeout(
     () => controller.abort(),
@@ -114,57 +213,158 @@ async function refreshAccessToken(): Promise<boolean> {
       `${API_BASE_URL}/api/auth/refresh`,
       {
         method: 'POST',
+
         headers: {
           Accept: 'application/json',
           Authorization: `Bearer ${refreshToken}`,
         },
+
         signal: controller.signal,
       }
     );
 
     const payload = await readResponse(response);
 
-    if (
-      !response.ok ||
-      typeof payload !== 'object' ||
-      payload === null ||
-      !('access_token' in payload) ||
-      typeof payload.access_token !== 'string' ||
-      !payload.access_token
-    ) {
-      clearAuthTokens();
-      return false;
+    if (!response.ok) {
+      /*
+       * A rejected refresh token means the session
+       * cannot be refreshed.
+       *
+       * A server error is not automatically treated
+       * as proof that the refresh token is invalid.
+       */
+      if (
+        response.status === 401 ||
+        response.status === 422
+      ) {
+        clearAuthTokens();
+        return false;
+      }
+
+      throw new Error(
+        getErrorMessage(
+          payload,
+          `Session refresh failed (${response.status}).`
+        )
+      );
     }
 
-    localStorage.setItem(
-      ACCESS_TOKEN_KEY,
-      payload.access_token
+    if (
+      typeof payload !== 'object' ||
+      payload === null
+    ) {
+      throw new Error(
+        'The server returned an invalid refresh response.'
+      );
+    }
+
+    const data = payload as Record<string, unknown>;
+
+    if (
+      typeof data.access_token !== 'string' ||
+      !data.access_token
+    ) {
+      throw new Error(
+        'The server did not return a valid access token.'
+      );
+    }
+
+    /*
+     * Support token rotation when the backend returns
+     * a new refresh token.
+     */
+    const nextRefreshToken =
+      typeof data.refresh_token === 'string' &&
+      data.refresh_token
+        ? data.refresh_token
+        : refreshToken;
+
+    saveTokens(
+      data.access_token,
+      nextRefreshToken
     );
 
-    window.dispatchEvent(new Event('gold-auth-changed'));
-
     return true;
-  } catch {
-    return false;
   } finally {
     window.clearTimeout(timeout);
+    releaseRequestController(controller);
   }
 }
 
-/**
- * Main API function.
- *
- * Public authentication endpoints should use authenticated=false.
- * Protected endpoints should use authenticated=true.
- */
+async function refreshAccessToken(): Promise<boolean> {
+  if (!getRefreshToken()) {
+    return false;
+  }
+
+  /*
+   * All simultaneous expired-token requests share
+   * one refresh operation.
+   */
+  if (!refreshPromise) {
+    refreshPromise = performTokenRefresh()
+      .catch(() => false)
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+
+  return refreshPromise;
+}
+
+/* =========================================================
+   API URL VALIDATION
+========================================================= */
+
+function normalizeApiPath(path: string): string {
+  if (
+    typeof path !== 'string' ||
+    !path.trim()
+  ) {
+    throw new Error('An API endpoint is required.');
+  }
+
+  const normalized = path.trim();
+
+  /*
+   * This client accepts application-relative API paths.
+   * It does not allow arbitrary external URLs.
+   */
+  if (
+    normalized.startsWith('//') ||
+    /^[a-z][a-z0-9+.-]*:/i.test(normalized)
+  ) {
+    throw new Error('Invalid API endpoint.');
+  }
+
+  if (!normalized.startsWith('/')) {
+    throw new Error(
+      'API endpoints must begin with /.'
+    );
+  }
+
+  return normalized;
+}
+
+/* =========================================================
+   MAIN API REQUEST
+========================================================= */
+
 export async function api<T = any>(
   path: string,
-  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' = 'GET',
+  method: ApiMethod = 'GET',
   body?: unknown,
   authenticated = true,
   retryAfterRefresh = true
 ): Promise<T> {
-  const controller = new AbortController();
+  const endpoint = normalizeApiPath(path);
+
+  if (!isBrowser()) {
+    throw new Error(
+      'API requests are unavailable outside the browser.'
+    );
+  }
+
+  const controller = createRequestController();
 
   const timeout = window.setTimeout(
     () => controller.abort(),
@@ -193,18 +393,24 @@ export async function api<T = any>(
     }
 
     const response = await fetch(
-      `${API_BASE_URL}${path}`,
+      `${API_BASE_URL}${endpoint}`,
       {
         method,
         headers,
+
         body:
           body === undefined
             ? undefined
             : JSON.stringify(body),
+
         signal: controller.signal,
       }
     );
 
+    /*
+     * Attempt one refresh after an authenticated
+     * request receives HTTP 401.
+     */
     if (
       response.status === 401 &&
       authenticated &&
@@ -215,7 +421,7 @@ export async function api<T = any>(
 
       if (refreshed) {
         return await api<T>(
-          path,
+          endpoint,
           method,
           body,
           authenticated,
@@ -246,7 +452,7 @@ export async function api<T = any>(
     if (error instanceof Error) {
       if (error.name === 'AbortError') {
         throw new Error(
-          'The server took too long to respond.'
+          'The request timed out or was cancelled.'
         );
       }
 
@@ -258,12 +464,14 @@ export async function api<T = any>(
     );
   } finally {
     window.clearTimeout(timeout);
+    releaseRequestController(controller);
   }
 }
 
-/**
- * Restores the customer's session when the app opens.
- */
+/* =========================================================
+   SESSION RESTORATION
+========================================================= */
+
 export async function restoreSession(): Promise<boolean> {
   const accessToken = getAccessToken();
   const refreshToken = getRefreshToken();
@@ -273,6 +481,11 @@ export async function restoreSession(): Promise<boolean> {
   }
 
   if (!refreshToken) {
+    /*
+     * Without a refresh token, the application can
+     * attempt the existing access token. Protected
+     * API requests will handle an expired session.
+     */
     return Boolean(accessToken);
   }
 
@@ -286,9 +499,10 @@ export async function restoreSession(): Promise<boolean> {
   return true;
 }
 
-/**
- * Signs out and clears local authentication credentials.
- */
+/* =========================================================
+   LOGOUT
+========================================================= */
+
 export async function logout(): Promise<void> {
   const refreshToken = getRefreshToken();
 
@@ -297,8 +511,11 @@ export async function logout(): Promise<void> {
       await api(
         '/api/auth/logout',
         'POST',
-        { refresh_token: refreshToken },
-        true
+        {
+          refresh_token: refreshToken,
+        },
+        true,
+        false
       );
     }
   } finally {
@@ -306,9 +523,10 @@ export async function logout(): Promise<void> {
   }
 }
 
-/**
- * Compatibility helpers for files using ApiResult.
- */
+/* =========================================================
+   API RESULT COMPATIBILITY
+========================================================= */
+
 async function resultRequest<T>(
   method: 'GET' | 'POST' | 'PUT',
   path: string,
@@ -382,8 +600,4 @@ export function apiPut<T>(
     body,
     isExpected
   );
-}
-
-export function abortAllRequests(): void {
-  // Kept for compatibility with existing frontend imports.
 }
