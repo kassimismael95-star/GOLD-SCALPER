@@ -30,6 +30,7 @@ export function saveTokens(
 ): void {
   localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
   localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+
   window.dispatchEvent(new Event('gold-auth-changed'));
 }
 
@@ -40,6 +41,7 @@ export function setAuthTokens(tokens: AuthTokens): void {
 export function clearAuthTokens(): void {
   localStorage.removeItem(ACCESS_TOKEN_KEY);
   localStorage.removeItem(REFRESH_TOKEN_KEY);
+
   window.dispatchEvent(new Event('gold-auth-changed'));
 }
 
@@ -47,42 +49,49 @@ function getErrorMessage(
   payload: unknown,
   fallback: string
 ): string {
-  if (
-    typeof payload === 'object' &&
-    payload !== null &&
-    'error' in payload &&
-    typeof payload.error === 'string'
-  ) {
-    return payload.error.replaceAll('_', ' ');
-  }
+  if (typeof payload === 'object' && payload !== null) {
+    if (
+      'msg' in payload &&
+      typeof payload.msg === 'string'
+    ) {
+      return payload.msg;
+    }
 
-  if (
-    typeof payload === 'object' &&
-    payload !== null &&
-    'message' in payload &&
-    typeof payload.message === 'string'
-  ) {
-    return payload.message;
+    if (
+      'error' in payload &&
+      typeof payload.error === 'string'
+    ) {
+      return payload.error.replaceAll('_', ' ');
+    }
+
+    if (
+      'message' in payload &&
+      typeof payload.message === 'string'
+    ) {
+      return payload.message;
+    }
   }
 
   return fallback;
 }
 
-async function readResponse(response: Response): Promise<unknown> {
+async function readResponse(
+  response: Response
+): Promise<unknown> {
   if (response.status === 204) {
     return {};
   }
 
-  const text = await response.text();
+  const responseText = await response.text();
 
-  if (!text) {
+  if (!responseText) {
     return {};
   }
 
   try {
-    return JSON.parse(text);
+    return JSON.parse(responseText);
   } catch {
-    return { message: text };
+    return { message: responseText };
   }
 }
 
@@ -94,6 +103,7 @@ async function refreshAccessToken(): Promise<boolean> {
   }
 
   const controller = new AbortController();
+
   const timeout = window.setTimeout(
     () => controller.abort(),
     REQUEST_TIMEOUT_MS
@@ -119,7 +129,8 @@ async function refreshAccessToken(): Promise<boolean> {
       typeof payload !== 'object' ||
       payload === null ||
       !('access_token' in payload) ||
-      typeof payload.access_token !== 'string'
+      typeof payload.access_token !== 'string' ||
+      !payload.access_token
     ) {
       clearAuthTokens();
       return false;
@@ -130,6 +141,8 @@ async function refreshAccessToken(): Promise<boolean> {
       payload.access_token
     );
 
+    window.dispatchEvent(new Event('gold-auth-changed'));
+
     return true;
   } catch {
     return false;
@@ -139,10 +152,10 @@ async function refreshAccessToken(): Promise<boolean> {
 }
 
 /**
- * Main API function used by App.tsx.
+ * Main API function.
  *
- * authenticated = false is used for public authentication
- * endpoints such as login, registration and email verification.
+ * Public authentication endpoints should use authenticated=false.
+ * Protected endpoints should use authenticated=true.
  */
 export async function api<T = any>(
   path: string,
@@ -169,16 +182,28 @@ export async function api<T = any>(
 
     const accessToken = getAccessToken();
 
-    if (authenticated && accessToken) {
+    if (authenticated) {
+      if (!accessToken) {
+        throw new Error(
+          'No access token found. Please sign in again.'
+        );
+      }
+
       headers.Authorization = `Bearer ${accessToken}`;
     }
 
-    const response = await fetch(`${API_BASE_URL}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: controller.signal,
-    });
+    const response = await fetch(
+      `${API_BASE_URL}${path}`,
+      {
+        method,
+        headers,
+        body:
+          body === undefined
+            ? undefined
+            : JSON.stringify(body),
+        signal: controller.signal,
+      }
+    );
 
     if (
       response.status === 401 &&
@@ -200,7 +225,9 @@ export async function api<T = any>(
 
       clearAuthTokens();
 
-      throw new Error('Your session has expired. Please sign in again.');
+      throw new Error(
+        'Your session has expired. Please sign in again.'
+      );
     }
 
     const payload = await readResponse(response);
@@ -218,13 +245,17 @@ export async function api<T = any>(
   } catch (error) {
     if (error instanceof Error) {
       if (error.name === 'AbortError') {
-        throw new Error('The server took too long to respond.');
+        throw new Error(
+          'The server took too long to respond.'
+        );
       }
 
       throw error;
     }
 
-    throw new Error('Cannot reach the server. Please try again.');
+    throw new Error(
+      'Cannot reach the server. Please try again.'
+    );
   } finally {
     window.clearTimeout(timeout);
   }
@@ -295,11 +326,15 @@ async function resultRequest<T>(
     if (!isExpected(payload)) {
       return {
         ok: false,
-        message: 'The server returned an unexpected response.',
+        message:
+          'The server returned an unexpected response.',
       };
     }
 
-    return { ok: true, data: payload };
+    return {
+      ok: true,
+      data: payload,
+    };
   } catch (error) {
     return {
       ok: false,
@@ -315,7 +350,12 @@ export function apiGet<T>(
   path: string,
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
-  return resultRequest('GET', path, undefined, isExpected);
+  return resultRequest(
+    'GET',
+    path,
+    undefined,
+    isExpected
+  );
 }
 
 export function apiPost<T>(
@@ -323,7 +363,12 @@ export function apiPost<T>(
   body: unknown,
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
-  return resultRequest('POST', path, body, isExpected);
+  return resultRequest(
+    'POST',
+    path,
+    body,
+    isExpected
+  );
 }
 
 export function apiPut<T>(
@@ -331,7 +376,12 @@ export function apiPut<T>(
   body: unknown,
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
-  return resultRequest('PUT', path, body, isExpected);
+  return resultRequest(
+    'PUT',
+    path,
+    body,
+    isExpected
+  );
 }
 
 export function abortAllRequests(): void {
