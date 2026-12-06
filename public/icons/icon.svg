@@ -1,29 +1,36 @@
 
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="100" fill="#101116"/>
-  <rect
-    x="48"
-    y="48"
-    width="416"
-    height="416"
-    rx="76"
-    fill="none"
-    stroke="#DCAE3F"
-    stroke-width="18"
-  />
-  <path
-    d="M130 350V270H190V350Z
-       M220 350V210H280V350Z
-       M310 350V150H370V350Z"
-    fill="#EABC4D"
-  />
-  <path
-    d="M120 235L215 170L285 190L390 105"
-    fill="none"
-    stroke="#FFE09A"
-    stroke-width="22"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-  />
-  <circle cx="390" cy="105" r="18" fill="#FFE09A"/>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f7fbff"/>
+      <stop offset="100%" stop-color="#dceeff"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffe6a3"/>
+      <stop offset="50%" stop-color="#d6a437"/>
+      <stop offset="100%" stop-color="#a87518"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="url(#background)"/>
+  <rect x="30" y="30" width="452" height="452" rx="88"
+        fill="none" stroke="url(#gold)" stroke-width="18"/>
+
+  <path d="M112 370V285H174V370Z
+           M205 370V225H267V370Z
+           M298 370V155H360V370Z"
+        fill="url(#gold)"/>
+
+  <path d="M105 245L202 176L275 195L398 105"
+        fill="none"
+        stroke="#173f67"
+        stroke-width="23"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
+
+  <circle cx="398" cy="105" r="20" fill="#d6a437"/>
+  <path d="M95 397H417"
+        stroke="#173f67"
+        stroke-width="12"
+        stroke-linecap="round"/>
 </svg>
