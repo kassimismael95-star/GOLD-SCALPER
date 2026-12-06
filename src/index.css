@@ -63,7 +63,8 @@ body {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
 }
 
@@ -78,7 +79,8 @@ button:disabled {
 
 button:focus-visible,
 input:focus-visible,
-select:focus-visible {
+select:focus-visible,
+textarea:focus-visible {
   outline: 3px solid rgba(65,174,245,.55);
   outline-offset: 3px;
 }
@@ -428,7 +430,8 @@ p {
 
 .field input,
 .field select,
-.field-wrap input {
+.field-wrap input,
+.field textarea {
   width: 100%;
   min-height: 51px;
   padding: 13px 15px;
@@ -440,14 +443,21 @@ p {
   transition: border-color .2s,box-shadow .2s,background .2s;
 }
 
+.field textarea {
+  min-height: 110px;
+  resize: vertical;
+}
+
 .field input::placeholder,
-.field-wrap input::placeholder {
+.field-wrap input::placeholder,
+.field textarea::placeholder {
   color: #a8c3da;
 }
 
 .field input:focus,
 .field select:focus,
-.field-wrap input:focus {
+.field-wrap input:focus,
+.field textarea:focus {
   background: #174d75;
   border-color: #249be5;
   box-shadow: 0 0 0 3px rgba(36,155,229,.2);
@@ -744,7 +754,7 @@ p {
   background: linear-gradient(90deg,transparent,rgba(164,207,239,.42),transparent);
 }
 
-/* One-time EA token: shown only after successful token creation */
+/* Legacy token panel styling retained for compatibility */
 
 .token-panel {
   border-color: #328d6b;
@@ -934,6 +944,26 @@ p {
   line-height: 1.45;
 }
 
+/* Additional status styles */
+
+.status-connected {
+  color: #e0fff0;
+  background: linear-gradient(145deg,#0e6546,#08432f);
+  border: 1px solid #35bd83;
+}
+
+.status-disconnected {
+  color: #d9efff;
+  background: #103c65;
+  border: 1px solid rgba(105,185,238,.4);
+}
+
+.status-error {
+  color: #ffe0e4;
+  background: linear-gradient(145deg,#713344,#542536);
+  border: 1px solid rgba(255,120,135,.45);
+}
+
 /* Responsive layout */
 
 @media (min-width:600px) {
@@ -986,5 +1016,16 @@ p {
     max-width: 100%;
     font-size: 10px;
     padding-inline: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
   }
 }
