@@ -2,14 +2,14 @@
 {
   "id": "/",
   "name": "GOLD MOBILE EA",
-  "short_name": "Gold Scalper",
+  "short_name": "GOLD MOBILE EA",
   "description": "GOLD MOBILE EA — secure MT5 account connection and Gold Scalper control.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#101116",
-  "theme_color": "#101116",
+  "background_color": "#edf6ff",
+  "theme_color": "#edf6ff",
   "icons": [
     {
       "src": "/icons/icon.svg",
