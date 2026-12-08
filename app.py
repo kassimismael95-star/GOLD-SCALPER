@@ -34,7 +34,7 @@ from flask import Flask, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from web_bot_bridge import BotBridgeError, create_blueprint
+from web_bot_bridge import create_blueprint
 
 
 APP_NAME = "Gold Scalper WEB API"
@@ -325,6 +325,7 @@ def create_app():
             "DATABASE_URL must contain the WEB Neon PostgreSQL connection string."
         )
 
+    # Verify database access and create required tables at startup.
     init_db()
 
     app = Flask(__name__)
@@ -377,8 +378,9 @@ def create_app():
                         ),
                     )
                 except pg_errors.UniqueViolation:
-                    # Another worker may have created this account.
-                    pass
+                    app.logger.warning(
+                        "Bootstrap administrator already exists."
+                    )
             else:
                 con.execute(
                     """
@@ -428,7 +430,10 @@ def create_app():
         if request.method == "OPTIONS":
             return ("", 204)
 
-        public_auth_paths = {
+        # These endpoints must work without a signed-in user.
+        public_paths = {
+            "/",
+            "/api/health",
             "/api/auth/register",
             "/api/auth/login",
             "/api/auth/verify-email",
@@ -438,7 +443,7 @@ def create_app():
 
         if (
             not request.path.startswith("/api/")
-            or request.path in public_auth_paths
+            or request.path in public_paths
         ):
             return None
 
@@ -517,12 +522,36 @@ def create_app():
 
         return wrapped
 
+    # Public homepage.
+    @app.get("/")
+    def index():
+        return jsonify({
+            "service": APP_NAME,
+            "status": "running",
+            "health": "/api/health",
+        })
+
+    # Public health endpoint that also checks PostgreSQL.
     @app.get("/api/health")
     def health():
-        return jsonify({
-            "status": "ok",
-            "service": APP_NAME,
-        })
+        try:
+            with db() as con:
+                con.execute("SELECT 1").fetchone()
+
+            return jsonify({
+                "status": "ok",
+                "service": APP_NAME,
+                "database": "connected",
+            }), 200
+
+        except Exception:
+            app.logger.exception("Health check database failure")
+
+            return jsonify({
+                "status": "degraded",
+                "service": APP_NAME,
+                "database": "unavailable",
+            }), 503
 
     @app.post("/api/auth/register")
     @public_endpoint
