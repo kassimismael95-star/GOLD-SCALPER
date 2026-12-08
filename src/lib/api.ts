@@ -15,33 +15,19 @@ export type ApiMethod =
   | 'PATCH'
   | 'DELETE';
 
-type RefreshResult =
-  | 'refreshed'
-  | 'invalid'
-  | 'unavailable';
+type RefreshResult = 'refreshed' | 'invalid' | 'unavailable';
 
-/*
- * Use the WEB backend, not the BOT backend.
- *
- * Leave VITE_API_BASE_URL empty when the WEB frontend
- * and WEB API are served from the same origin.
- */
 const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL || ''
 ).replace(/\/+$/, '');
 
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
 const REFRESH_TOKEN_KEY = 'gold_mobile_refresh_token';
-
 const REQUEST_TIMEOUT_MS = 20000;
 
 const activeRequests = new Set<AbortController>();
 
 let refreshPromise: Promise<RefreshResult> | null = null;
-
-/* =========================================================
-   BROWSER AND AUTHENTICATION STORAGE
-========================================================= */
 
 function isBrowser(): boolean {
   return typeof window !== 'undefined';
@@ -66,42 +52,42 @@ export function getRefreshToken(): string | null {
 }
 
 function notifyAuthChanged(): void {
-  if (!isBrowser()) return;
-
-  window.dispatchEvent(new Event('gold-auth-changed'));
+  if (isBrowser()) {
+    window.dispatchEvent(new Event('gold-auth-changed'));
+  }
 }
 
 export function saveTokens(
   accessToken: string,
   refreshToken: string
 ): void {
-  const storage = getStorage();
-
-  if (!storage) {
-    throw new Error('Authentication storage is unavailable.');
-  }
-
   if (
     typeof accessToken !== 'string' ||
     !accessToken.trim() ||
     typeof refreshToken !== 'string' ||
     !refreshToken.trim()
   ) {
-    throw new Error(
-      'The server returned invalid authentication tokens.'
-    );
+    throw new Error('The server returned invalid authentication tokens.');
+  }
+
+  const storage = getStorage();
+
+  if (!storage) {
+    throw new Error('Authentication storage is unavailable.');
   }
 
   try {
     storage.setItem(ACCESS_TOKEN_KEY, accessToken);
     storage.setItem(REFRESH_TOKEN_KEY, refreshToken);
   } catch {
-    storage.removeItem(ACCESS_TOKEN_KEY);
-    storage.removeItem(REFRESH_TOKEN_KEY);
+    try {
+      storage.removeItem(ACCESS_TOKEN_KEY);
+      storage.removeItem(REFRESH_TOKEN_KEY);
+    } catch {
+      // Storage may be unavailable.
+    }
 
-    throw new Error(
-      'Unable to save authentication tokens on this device.'
-    );
+    throw new Error('Unable to save authentication tokens on this device.');
   }
 
   notifyAuthChanged();
@@ -114,88 +100,16 @@ export function setAuthTokens(tokens: AuthTokens): void {
 export function clearAuthTokens(): void {
   const storage = getStorage();
 
-  if (!storage) return;
-
-  storage.removeItem(ACCESS_TOKEN_KEY);
-  storage.removeItem(REFRESH_TOKEN_KEY);
+  if (storage) {
+    try {
+      storage.removeItem(ACCESS_TOKEN_KEY);
+      storage.removeItem(REFRESH_TOKEN_KEY);
+    } catch {
+      // Storage may be unavailable.
+    }
+  }
 
   notifyAuthChanged();
-}
-
-/* =========================================================
-   RESPONSE HANDLING
-========================================================= */
-
-function getErrorMessage(
-  payload: unknown,
-  fallback: string
-): string {
-  if (typeof payload !== 'object' || payload === null) {
-    return fallback;
-  }
-
-  const data = payload as Record<string, unknown>;
-
-  if (
-    typeof data.message === 'string' &&
-    data.message.trim()
-  ) {
-    return data.message;
-  }
-
-  if (
-    typeof data.msg === 'string' &&
-    data.msg.trim()
-  ) {
-    return data.msg;
-  }
-
-  if (
-    typeof data.error === 'string' &&
-    data.error.trim()
-  ) {
-    return data.error.replace(/_/g, ' ');
-  }
-
-  return fallback;
-}
-
-async function readResponse(
-  response: Response
-): Promise<unknown> {
-  if (response.status === 204) {
-    return {};
-  }
-
-  const responseText = await response.text();
-
-  if (!responseText.trim()) {
-    return {};
-  }
-
-  try {
-    return JSON.parse(responseText);
-  } catch {
-    return { message: responseText };
-  }
-}
-
-/* =========================================================
-   REQUEST MANAGEMENT
-========================================================= */
-
-function createRequestController(): AbortController {
-  const controller = new AbortController();
-
-  activeRequests.add(controller);
-
-  return controller;
-}
-
-function releaseRequestController(
-  controller: AbortController
-): void {
-  activeRequests.delete(controller);
 }
 
 export function abortAllRequests(): void {
@@ -206,22 +120,133 @@ export function abortAllRequests(): void {
   activeRequests.clear();
 }
 
+function createController(): AbortController {
+  const controller = new AbortController();
+  activeRequests.add(controller);
+  return controller;
+}
+
+function releaseController(controller: AbortController): void {
+  activeRequests.delete(controller);
+}
+
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+
+    const normalized = parts[1]
+      .replace(/-/g, '+')
+      .replace(/_/g, '/');
+
+    const decoded = atob(
+      normalized.padEnd(
+        Math.ceil(normalized.length / 4) * 4,
+        '='
+      )
+    );
+
+    const payload: unknown = JSON.parse(decoded);
+
+    if (
+      typeof payload !== 'object' ||
+      payload === null ||
+      Array.isArray(payload)
+    ) {
+      return null;
+    }
+
+    return payload as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function getCsrfToken(accessToken: string): string {
+  const payload = decodeJwtPayload(accessToken);
+  const csrf = payload?.csrf;
+
+  return typeof csrf === 'string' ? csrf : '';
+}
+
+function normalizeApiPath(path: string): string {
+  if (typeof path !== 'string' || !path.trim()) {
+    throw new Error('An API endpoint is required.');
+  }
+
+  const normalized = path.trim();
+
+  if (
+    normalized.startsWith('//') ||
+    /^[a-z][a-z0-9+.-]*:/i.test(normalized) ||
+    /[\r\n]/.test(normalized) ||
+    !normalized.startsWith('/')
+  ) {
+    throw new Error('Invalid API endpoint.');
+  }
+
+  return normalized;
+}
+
+function getErrorMessage(payload: unknown, fallback: string): string {
+  if (
+    typeof payload !== 'object' ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
+    return fallback;
+  }
+
+  const data = payload as Record<string, unknown>;
+
+  for (const key of ['error', 'message', 'msg']) {
+    const value = data[key];
+
+    if (typeof value === 'string' && value.trim()) {
+      return value;
+    }
+  }
+
+  return fallback;
+}
+
+async function readResponse(response: Response): Promise<unknown> {
+  if (response.status === 204) return {};
+
+  const text = await response.text();
+
+  if (!text.trim()) return {};
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { message: text };
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
 /* =========================================================
    TOKEN REFRESH
+
+   The WEB backend expects refresh_token in JSON.
+   It does not expect the refresh token as a Bearer token.
 ========================================================= */
 
 async function performTokenRefresh(): Promise<RefreshResult> {
-  if (!isBrowser()) {
-    return 'unavailable';
-  }
+  if (!isBrowser()) return 'unavailable';
 
   const refreshToken = getRefreshToken();
 
-  if (!refreshToken) {
-    return 'invalid';
-  }
+  if (!refreshToken) return 'invalid';
 
-  const controller = createRequestController();
+  const controller = createController();
 
   const timeout = window.setTimeout(
     () => controller.abort(),
@@ -235,8 +260,11 @@ async function performTokenRefresh(): Promise<RefreshResult> {
         method: 'POST',
         headers: {
           Accept: 'application/json',
-          Authorization: `Bearer ${refreshToken}`,
+          'Content-Type': 'application/json',
         },
+        body: JSON.stringify({
+          refresh_token: refreshToken,
+        }),
         signal: controller.signal,
         cache: 'no-store',
       }
@@ -245,10 +273,7 @@ async function performTokenRefresh(): Promise<RefreshResult> {
     const payload = await readResponse(response);
 
     if (!response.ok) {
-      if (
-        response.status === 401 ||
-        response.status === 422
-      ) {
+      if (response.status === 401 || response.status === 422) {
         return 'invalid';
       }
 
@@ -256,54 +281,30 @@ async function performTokenRefresh(): Promise<RefreshResult> {
     }
 
     if (
-      typeof payload !== 'object' ||
-      payload === null
+      !isRecord(payload) ||
+      typeof payload.access_token !== 'string' ||
+      typeof payload.refresh_token !== 'string'
     ) {
       return 'unavailable';
     }
-
-    const data = payload as Record<string, unknown>;
-
-    if (
-      typeof data.access_token !== 'string' ||
-      !data.access_token.trim()
-    ) {
-      return 'unavailable';
-    }
-
-    const nextRefreshToken =
-      typeof data.refresh_token === 'string' &&
-      data.refresh_token.trim()
-        ? data.refresh_token
-        : refreshToken;
 
     saveTokens(
-      data.access_token,
-      nextRefreshToken
+      payload.access_token,
+      payload.refresh_token
     );
 
     return 'refreshed';
   } catch {
-    /*
-     * Network failures and timeouts do not prove
-     * that the user's refresh token is invalid.
-     */
     return 'unavailable';
   } finally {
     window.clearTimeout(timeout);
-    releaseRequestController(controller);
+    releaseController(controller);
   }
 }
 
 async function refreshAccessToken(): Promise<RefreshResult> {
-  if (!getRefreshToken()) {
-    return 'invalid';
-  }
+  if (!getRefreshToken()) return 'invalid';
 
-  /*
-   * Prevent simultaneous requests from refreshing
-   * the same session multiple times.
-   */
   if (!refreshPromise) {
     refreshPromise = performTokenRefresh().finally(() => {
       refreshPromise = null;
@@ -311,32 +312,6 @@ async function refreshAccessToken(): Promise<RefreshResult> {
   }
 
   return refreshPromise;
-}
-
-/* =========================================================
-   API URL VALIDATION
-========================================================= */
-
-function normalizeApiPath(path: string): string {
-  if (typeof path !== 'string' || !path.trim()) {
-    throw new Error('An API endpoint is required.');
-  }
-
-  const normalized = path.trim();
-
-  if (
-    normalized.startsWith('//') ||
-    /^[a-z][a-z0-9+.-]*:/i.test(normalized) ||
-    /[\r\n]/.test(normalized)
-  ) {
-    throw new Error('Invalid API endpoint.');
-  }
-
-  if (!normalized.startsWith('/')) {
-    throw new Error('API endpoints must begin with /.');
-  }
-
-  return normalized;
 }
 
 /* =========================================================
@@ -353,12 +328,10 @@ export async function api<T = any>(
   const endpoint = normalizeApiPath(path);
 
   if (!isBrowser()) {
-    throw new Error(
-      'API requests are unavailable outside the browser.'
-    );
+    throw new Error('API requests are unavailable outside the browser.');
   }
 
-  const controller = createRequestController();
+  const controller = createController();
 
   const timeout = window.setTimeout(
     () => controller.abort(),
@@ -374,16 +347,26 @@ export async function api<T = any>(
       headers['Content-Type'] = 'application/json';
     }
 
-    const accessToken = getAccessToken();
-
     if (authenticated) {
+      const accessToken = getAccessToken();
+
       if (!accessToken) {
-        throw new Error(
-          'No access token found. Please sign in again.'
-        );
+        throw new Error('Please sign in again.');
       }
 
       headers.Authorization = `Bearer ${accessToken}`;
+
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+        const csrf = getCsrfToken(accessToken);
+
+        if (!csrf) {
+          throw new Error(
+            'Your session security token is missing. Please sign in again.'
+          );
+        }
+
+        headers['X-CSRF-Token'] = csrf;
+      }
     }
 
     const response = await fetch(
@@ -400,14 +383,11 @@ export async function api<T = any>(
       }
     );
 
-    /*
-     * Retry an authenticated request once after
-     * a successful access-token refresh.
-     */
     if (
       response.status === 401 &&
       authenticated &&
-      retryAfterRefresh
+      retryAfterRefresh &&
+      endpoint !== '/api/auth/refresh'
     ) {
       const refreshResult = await refreshAccessToken();
 
@@ -423,18 +403,11 @@ export async function api<T = any>(
 
       if (refreshResult === 'invalid') {
         clearAuthTokens();
-
-        throw new Error(
-          'Your session has expired. Please sign in again.'
-        );
+        throw new Error('Your session has expired. Please sign in again.');
       }
 
-      /*
-       * Preserve existing tokens when the server
-       * is temporarily unavailable.
-       */
       throw new Error(
-        'Unable to verify your session because the server is temporarily unavailable. Please try again.'
+        'The authentication server is temporarily unavailable. Please try again.'
       );
     }
 
@@ -453,20 +426,16 @@ export async function api<T = any>(
   } catch (error) {
     if (error instanceof Error) {
       if (error.name === 'AbortError') {
-        throw new Error(
-          'The request timed out or was cancelled.'
-        );
+        throw new Error('The request timed out or was cancelled.');
       }
 
       throw error;
     }
 
-    throw new Error(
-      'Cannot reach the server. Please try again.'
-    );
+    throw new Error('Cannot reach the WEB server. Please try again.');
   } finally {
     window.clearTimeout(timeout);
-    releaseRequestController(controller);
+    releaseController(controller);
   }
 }
 
@@ -475,37 +444,40 @@ export async function api<T = any>(
 ========================================================= */
 
 export async function restoreSession(): Promise<boolean> {
-  if (!isBrowser()) {
-    return false;
-  }
+  if (!isBrowser()) return false;
 
   const accessToken = getAccessToken();
   const refreshToken = getRefreshToken();
 
-  if (!accessToken && !refreshToken) {
-    return false;
+  if (!accessToken && !refreshToken) return false;
+
+  if (refreshToken) {
+    const result = await refreshAccessToken();
+
+    if (result === 'invalid') {
+      clearAuthTokens();
+      return false;
+    }
+
+    if (result === 'unavailable') {
+      return Boolean(accessToken);
+    }
   }
 
-  if (!refreshToken) {
-    return Boolean(accessToken);
-  }
-
-  const result = await refreshAccessToken();
-
-  if (result === 'refreshed') {
+  try {
+    await api('/api/auth/me', 'GET', undefined, true, false);
     return true;
-  }
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message.includes('temporarily unavailable')
+    ) {
+      return Boolean(getAccessToken());
+    }
 
-  if (result === 'invalid') {
     clearAuthTokens();
     return false;
   }
-
-  /*
-   * Temporary server/network failure:
-   * preserve tokens and allow the application to retry.
-   */
-  return Boolean(accessToken);
 }
 
 /* =========================================================
@@ -574,12 +546,7 @@ export function apiGet<T>(
   path: string,
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
-  return resultRequest(
-    'GET',
-    path,
-    undefined,
-    isExpected
-  );
+  return resultRequest('GET', path, undefined, isExpected);
 }
 
 export function apiPost<T>(
@@ -587,12 +554,7 @@ export function apiPost<T>(
   body: unknown,
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
-  return resultRequest(
-    'POST',
-    path,
-    body,
-    isExpected
-  );
+  return resultRequest('POST', path, body, isExpected);
 }
 
 export function apiPut<T>(
@@ -600,10 +562,5 @@ export function apiPut<T>(
   body: unknown,
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
-  return resultRequest(
-    'PUT',
-    path,
-    body,
-    isExpected
-  );
+  return resultRequest('PUT', path, body, isExpected);
 }
