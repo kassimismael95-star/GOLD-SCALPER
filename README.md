@@ -1,6 +1,7 @@
-# GOLD MOBILE EA — New Frontend
 
-This project preserves the original Bolt React/TypeScript/Vite mobile interface and integrates it with the Flask API in `kassimismael95-star/Gold-trading-bot`.
+# GOLD MOBILE EA — Frontend
+
+This project preserves the original Bolt React/TypeScript/Vite mobile interface and connects it to the GOLD SCALPER BOT through the WEB backend and `web_bot_bridge.py`.
 
 ## Run locally
 
@@ -26,23 +27,72 @@ Vite output: `dist/`.
 - Framework preset: Vite.
 - Build command: `npm run build`.
 - Build output directory: `dist`.
-- Environment variable: `VITE_API_BASE_URL=https://gold-trading-bot-1-15n5.onrender.com`.
+- Configure `VITE_API_BASE_URL` only with the public WEB API origin if it is hosted separately.
+- Leave `VITE_API_BASE_URL` empty when the WEB frontend and WEB backend share the same domain.
 
-## Backend integration requirements
+**Do not point the frontend directly at the BOT Render service.** The WEB backend handles browser authentication and communicates with the BOT through the signed bridge.
 
-The frontend calls the existing Flask API. Before publishing, add the final Cloudflare Pages origin to the backend's `CORS_ORIGINS` Render environment variable. The backend currently owns authentication, entitlement decisions, payment verification, account credential encryption and command authorization.
+## Backend integration
 
-The API uses JWT access and refresh tokens. Tokens are kept in `sessionStorage` for the active browser session; MT5 passwords are never stored in browser storage. The backend stores encrypted credentials.
+The WEB backend must provide the frontend authentication endpoints and mount `web_bot_bridge.py` for BOT operations.
 
-### Important existing API constraints
+The backend is responsible for:
 
-- VIP keys are `BOSSMODE98` and `BOSSMODE99`; the trial is `BOSSMODE01D`; paid entitlements are activated after verified payment using `BOSSMODE30D` internally.
-- Paid subscription plans are loaded from `GET /api/plans`; the UI does not hardcode amounts.
-- Existing account creation accepts login, server, symbol, broker, mode and MT5 password. Existing account credential update only changes the MT5 password; login/server/symbol are not editable on an existing account through the current API.
-- The API returns a one-time EA token on account creation. The UI displays it once; follow the backend's instructions for securely configuring the EA/agent.
-- Emergency Stop is sent as `EMERGENCY_STOP`. It stops new entries; it does not close broker positions. Existing positions remain under EA management. It is not a close-all command.
-- Real account creation is subject to the backend `ALLOW_LIVE_TRADING` setting and can be rejected while disabled.
+- User registration, login, email verification and password management.
+- JWT access and refresh token handling.
+- User and administrator authorization.
+- Licence activation and entitlement checks.
+- MT5 account registration and encrypted credential storage.
+- Account commands and command-status polling.
+- Secure communication with the BOT using the shared bridge secret.
+
+Configure the deployed WEB origin in the backend's `CORS_ORIGINS` environment variable when cross-origin requests are required.
+
+## Licence codes
+
+The supported licence codes are:
+
+- `BOSSMODE98`
+- `BOSSMODE99`
+- `BOSSMODE01D` — 24-hour trial, subject to the activation cooldown and activation limit.
+
+There are no paid subscription plans, payment processing routes or Flutterwave activation flows in this project.
+
+Expired or revoked licences must prevent new entries while allowing the BOT to continue managing existing broker-confirmed positions.
+
+## MT5 account behaviour
+
+- Account creation requires the MT5 login, server, password and account mode.
+- MT5 passwords must be encrypted by the backend and must never be stored in browser storage.
+- Existing account credential updates support password changes only.
+- Login, server and symbol changes require registering a new account rather than editing those identity fields in place.
+- The frontend must not assume that account creation returns an EA token unless the backend actually provides one.
+- Command success must only be displayed after the BOT/connector confirms the action. A command being created or delivered is not proof of broker execution.
+
+## Trading controls
+
+The supported account commands are:
+
+- `START`
+- `STOP`
+- `CLOSE_ALL`
+- `EMERGENCY_STOP`
+- `RESET`
+
+`EMERGENCY_STOP` stops new entries. It is not the same as `CLOSE_ALL`.
+
+The broker remains the source of truth for open positions and execution results.
+
+Demo and live account permissions must be enforced by the backend and BOT. The frontend must never claim that live trading is enabled based only on a hardcoded response.
 
 ## Security
 
-Do not commit `.env`, API secrets, MT5 passwords, payment secrets, or private tokens. `VITE_*` variables are public in a browser bundle. Only the API base URL belongs here.
+Never commit:
+
+- `.env` files containing secrets.
+- BOT shared secrets or API signing keys.
+- MT5 passwords.
+- JWT secrets or private tokens.
+- Database credentials.
+
+`VITE_*` variables are public because they are included in the browser bundle. Only public configuration, such as the WEB API base URL, belongs there.
