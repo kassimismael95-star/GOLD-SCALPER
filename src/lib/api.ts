@@ -17,9 +17,13 @@ export type ApiMethod =
 
 type RefreshResult = 'refreshed' | 'invalid' | 'unavailable';
 
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || ''
-).replace(/\/+$/, '');
+/*
+ * GOLD-SCALPER WEB API
+ *
+ * This is the Render WEB backend.
+ * Do not replace it with the BOT service URL.
+ */
+const API_BASE_URL = 'https://gold-scalper-ymvb.onrender.com';
 
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
 const REFRESH_TOKEN_KEY = 'gold_mobile_refresh_token';
@@ -234,9 +238,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /* =========================================================
    TOKEN REFRESH
-
-   The WEB backend expects refresh_token in JSON.
-   It does not expect the refresh token as a Bearer token.
 ========================================================= */
 
 async function performTokenRefresh(): Promise<RefreshResult> {
