@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
 } from 'react';
@@ -23,11 +24,11 @@ import {
   Power,
   RotateCcw,
   Settings,
+  ShieldAlert,
   Square,
   TrendingUp,
   Wallet,
   Zap,
-  ShieldAlert,
 } from 'lucide-react';
 
 import {
@@ -91,7 +92,16 @@ type Credentials = {
   password: string;
 };
 
-const money = (value: unknown) => {
+const DEFAULT_CREDENTIALS: Credentials = {
+  label: 'My MT5 Account',
+  login: '',
+  server: '',
+  broker: 'Exness',
+  symbol: 'XAUUSD',
+  password: '',
+};
+
+const money = (value: unknown): string => {
   if (value === null || value === undefined || value === '') {
     return '—';
   }
@@ -106,7 +116,7 @@ const money = (value: unknown) => {
     : '—';
 };
 
-const formatTime = (value?: string | null) => {
+const formatTime = (value?: string | null): string => {
   if (!value) return '—';
 
   const date = new Date(value);
@@ -116,7 +126,7 @@ const formatTime = (value?: string | null) => {
     : date.toLocaleString();
 };
 
-const getError = (error: unknown) =>
+const getError = (error: unknown): string =>
   error instanceof Error
     ? error.message
     : 'Something went wrong. Please try again.';
@@ -276,12 +286,10 @@ function PasswordChangeForm({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const [success, setSuccess] = useState(false);
 
-  const submit = async (event: FormEvent) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setMessage('');
-    setSuccess(false);
 
     if (!currentPassword || !newPassword) {
       setMessage('Enter your current and new passwords.');
@@ -364,7 +372,7 @@ function PasswordChangeForm({
           autoComplete="new-password"
         />
 
-        {message && <Message text={message} ok={success} />}
+        {message && <Message text={message} />}
 
         <button className="btn primary" type="submit" disabled={busy}>
           {busy && <Loader2 className="spin" size={19} />}
@@ -387,6 +395,7 @@ function Auth({
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [resending, setResending] = useState(false);
   const [message, setMessage] = useState(initialNotice);
   const [success, setSuccess] = useState(Boolean(initialNotice));
 
@@ -411,8 +420,11 @@ function Auth({
     onAuthed();
   };
 
-  const submit = async (event: FormEvent) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+
+    if (busy) return;
+
     setBusy(true);
     clearMessage();
 
@@ -421,6 +433,10 @@ function Auth({
     try {
       if (!normalizedEmail) {
         throw new Error('Enter your email address.');
+      }
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+        throw new Error('Enter a valid email address.');
       }
 
       if (mode === 'login' || mode === 'register') {
@@ -442,13 +458,13 @@ function Auth({
           false
         );
 
-        if (result.access_token && result.refresh_token) {
+        if (result?.access_token && result?.refresh_token) {
           acceptTokens(result);
         } else if (mode === 'register') {
           setMode('verify');
           setMessage(
-            result.message ||
-              'Check your email for the verification code.'
+            result?.message ||
+              'Your account was created. Check your email for the verification code.'
           );
           setSuccess(true);
         } else {
@@ -476,6 +492,38 @@ function Auth({
       setSuccess(false);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const resendCode = async () => {
+    if (resending || busy) return;
+
+    const normalizedEmail = email.trim().toLowerCase();
+
+    if (!normalizedEmail) {
+      setMessage('Enter your email address first.');
+      setSuccess(false);
+      return;
+    }
+
+    setResending(true);
+    clearMessage();
+
+    try {
+      await api(
+        '/api/auth/verification/resend',
+        'POST',
+        { email: normalizedEmail },
+        false
+      );
+
+      setMessage('A new verification code was requested. Check your email.');
+      setSuccess(true);
+    } catch (error) {
+      setMessage(getError(error));
+      setSuccess(false);
+    } finally {
+      setResending(false);
     }
   };
 
@@ -578,24 +626,10 @@ function Auth({
         {mode === 'verify' && (
           <button
             type="button"
-            onClick={async () => {
-              try {
-                await api(
-                  '/api/auth/verification/resend',
-                  'POST',
-                  { email: email.trim().toLowerCase() },
-                  false
-                );
-
-                setMessage('A new verification code was requested.');
-                setSuccess(true);
-              } catch (error) {
-                setMessage(getError(error));
-                setSuccess(false);
-              }
-            }}
+            disabled={resending || busy}
+            onClick={() => void resendCode()}
           >
-            Resend verification code
+            {resending ? 'Requesting new code...' : 'Resend verification code'}
           </button>
         )}
 
@@ -671,14 +705,11 @@ export default function App() {
 
   const [accountMode, setAccountMode] = useState<'demo' | 'live'>('demo');
 
-  const [credentials, setCredentials] = useState<Credentials>({
-    label: 'My MT5 Account',
-    login: '',
-    server: '',
-    broker: 'Exness',
-    symbol: 'XAUUSD',
-    password: '',
-  });
+  const [credentials, setCredentials] =
+    useState<Credentials>(DEFAULT_CREDENTIALS);
+
+  // Prevent polling and manual refreshes from overlapping.
+  const loadingRef = useRef(false);
 
   const selected = useMemo(
     () =>
@@ -699,23 +730,40 @@ export default function App() {
     setNoticeOk(ok);
   }, []);
 
-  const loadData = useCallback(async () => {
-    if (!authenticated) return;
+  /*
+   * Account data and license data are handled separately.
+   * A temporary license-status failure must not erase already loaded
+   * account information, and overlapping refreshes are prevented.
+   */
+  const loadData = useCallback(async (): Promise<boolean> => {
+    if (!authenticated || loadingRef.current) {
+      return false;
+    }
 
+    loadingRef.current = true;
     setLoading(true);
     setError('');
 
     try {
-      const [accountResult, licenceResult] = await Promise.all([
+      const [accountResult, licenceResult] = await Promise.allSettled([
         api<any>('/api/accounts'),
         api<Entitlement>('/api/licences/status'),
       ]);
 
+      if (accountResult.status === 'rejected') {
+        throw accountResult.reason;
+      }
+
+      const accountPayload = accountResult.value;
+
       const rows: Account[] = (
-        Array.isArray(accountResult.accounts)
-          ? accountResult.accounts
+        Array.isArray(accountPayload?.accounts)
+          ? accountPayload.accounts
           : []
-      ).filter((account: Account) => !account.is_deleted);
+      ).filter(
+        (account: Account) =>
+          account && !account.is_deleted && account.id !== undefined
+      );
 
       setAccounts(rows);
 
@@ -732,9 +780,20 @@ export default function App() {
         return rows[0]?.id ?? null;
       });
 
-      setEntitlement(licenceResult);
+      if (licenceResult.status === 'rejected') {
+        setError(
+          `Account information loaded, but license status could not be checked: ${getError(
+            licenceResult.reason
+          )}`
+        );
 
-      if (licenceResult.active === true) {
+        return false;
+      }
+
+      const licence = licenceResult.value;
+      setEntitlement(licence);
+
+      if (licence?.active === true) {
         setLicenseUnlocked(true);
 
         const runningAccount = rows.find(
@@ -749,9 +808,13 @@ export default function App() {
         setLicenseUnlocked(false);
         setPage('activation');
       }
+
+      return true;
     } catch (requestError) {
       setError(getError(requestError));
+      return false;
     } finally {
+      loadingRef.current = false;
       setLoading(false);
     }
   }, [authenticated]);
@@ -767,9 +830,13 @@ export default function App() {
           setAuthenticated(valid);
         }
       } catch {
-        if (alive) setAuthenticated(false);
+        if (alive) {
+          setAuthenticated(false);
+        }
       } finally {
-        if (alive) setChecking(false);
+        if (alive) {
+          setChecking(false);
+        }
       }
     })();
 
@@ -796,14 +863,7 @@ export default function App() {
 
   useEffect(() => {
     if (!selected) {
-      setCredentials({
-        label: 'My MT5 Account',
-        login: '',
-        server: '',
-        broker: 'Exness',
-        symbol: 'XAUUSD',
-        password: '',
-      });
+      setCredentials(DEFAULT_CREDENTIALS);
       return;
     }
 
@@ -816,12 +876,16 @@ export default function App() {
       symbol: selected.symbol || 'XAUUSD',
       password: '',
     }));
+
+    setAccountMode(selected.mode || 'demo');
   }, [selected?.id]);
 
   const run = async (
     key: string,
     action: () => Promise<void>
   ) => {
+    if (busyAction) return;
+
     setBusyAction(key);
     setNotice('');
 
@@ -836,8 +900,11 @@ export default function App() {
 
   const navigateAfterEntitlement = async () => {
     const result = await api<any>('/api/accounts');
-    const rows: Account[] = Array.isArray(result.accounts)
-      ? result.accounts.filter((account: Account) => !account.is_deleted)
+
+    const rows: Account[] = Array.isArray(result?.accounts)
+      ? result.accounts.filter(
+          (account: Account) => account && !account.is_deleted
+        )
       : [];
 
     setAccounts(rows);
@@ -846,6 +913,7 @@ export default function App() {
       setSelectedId(rows[0].id);
       setPage('home');
     } else {
+      setSelectedId(null);
       setPage('activation');
     }
   };
@@ -864,10 +932,10 @@ export default function App() {
         { code }
       );
 
-      if (result.active !== true) {
+      if (result?.active !== true) {
         throw new Error(
-          result.error ||
-            result.message ||
+          result?.error ||
+            result?.message ||
             'The server did not confirm an active license.'
         );
       }
@@ -925,8 +993,8 @@ export default function App() {
       });
 
       if (
-        result.account?.id === undefined &&
-        result.account_id === undefined
+        result?.account?.id === undefined &&
+        result?.account_id === undefined
       ) {
         throw new Error(
           'The server did not return the newly created account ID.'
@@ -941,6 +1009,7 @@ export default function App() {
       }));
 
       setShowCreate(false);
+
       await loadData();
       setSelectedId(accountId);
 
@@ -951,8 +1020,8 @@ export default function App() {
     });
 
   /*
-   * The BOT v5.7.0 API only permits password updates on an existing
-   * account. Login, server, and symbol are immutable for that record.
+   * BOT v5.7.0 permits password updates on an existing account.
+   * Login, server, and symbol remain immutable for that record.
    */
   const saveCredentials = () =>
     run('credentials', async () => {
@@ -984,7 +1053,7 @@ export default function App() {
         }
       );
 
-      if (result.ok === false) {
+      if (result?.ok === false) {
         throw new Error(result.message || 'Password update failed.');
       }
 
@@ -995,15 +1064,11 @@ export default function App() {
 
       await loadData();
 
-      say(
-        'MT5 password update was accepted by the server.',
-        true
-      );
+      say('MT5 password update was accepted by the server.', true);
     });
 
   /*
-   * Command IDs are opaque strings in BOT v5.7.0.
-   * Do not convert them to numbers.
+   * Command IDs are opaque strings. Never convert them to numbers.
    */
   const waitForCommand = async (
     accountId: string | number,
@@ -1011,10 +1076,12 @@ export default function App() {
   ) => {
     for (let attempt = 0; attempt < 45; attempt += 1) {
       const status = await api<any>(
-        `/api/accounts/${encodeURIComponent(String(accountId))}/commands/${encodeURIComponent(commandId)}`
+        `/api/accounts/${encodeURIComponent(
+          String(accountId)
+        )}/commands/${encodeURIComponent(commandId)}`
       );
 
-      if (status.status === 'DONE') {
+      if (status?.status === 'DONE') {
         if (status.broker_confirmed !== true) {
           throw new Error(
             'The command was marked complete without broker confirmation.'
@@ -1032,8 +1099,8 @@ export default function App() {
       }
 
       if (
-        status.status === 'FAILED' ||
-        status.status === 'CANCELLED'
+        status?.status === 'FAILED' ||
+        status?.status === 'CANCELLED'
       ) {
         throw new Error(
           status.result?.message ||
@@ -1041,9 +1108,9 @@ export default function App() {
         );
       }
 
-      await new Promise<void>((resolve) =>
-        window.setTimeout(resolve, 1000)
-      );
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 1000);
+      });
     }
 
     throw new Error(
@@ -1095,7 +1162,7 @@ export default function App() {
         }
       );
 
-      const commandId = result.command_id;
+      const commandId = result?.command_id;
 
       if (
         typeof commandId !== 'string' ||
@@ -1149,6 +1216,8 @@ export default function App() {
       setLicenseUnlocked(false);
       setSelectedId(null);
       setPage('activation');
+      setNotice('');
+      setError('');
     });
 
   const handlePasswordChanged = () => {
@@ -1168,8 +1237,13 @@ export default function App() {
 
   const refresh = () =>
     run('refresh', async () => {
-      await loadData();
-      say('Information refreshed.', true);
+      const refreshed = await loadData();
+
+      if (refreshed) {
+        say('Information refreshed.', true);
+      } else {
+        say('Refresh was not completed. Check the error message.', false);
+      }
     });
 
   if (checking) {
@@ -1219,8 +1293,7 @@ export default function App() {
       : 'STARTING'
     : 'STOPPED';
 
-  const positionsCount =
-    telemetry?.open_positions_count;
+  const positionsCount = telemetry?.open_positions_count;
 
   return (
     <div className="app-frame">
@@ -1236,8 +1309,13 @@ export default function App() {
             onClick={() => void refresh()}
             aria-label="Refresh"
             title="Refresh dashboard"
+            disabled={Boolean(busyAction)}
           >
-            <RotateCcw size={17} />
+            {busyAction === 'refresh' ? (
+              <Loader2 className="spin" size={17} />
+            ) : (
+              <RotateCcw size={17} />
+            )}
           </button>
 
           <span
@@ -1327,6 +1405,7 @@ export default function App() {
 
                   <Button
                     busy={busyAction === 'license'}
+                    disabled={Boolean(busyAction)}
                     onClick={() => void activateLicense()}
                     icon={<KeyRound size={18} />}
                   >
@@ -1500,6 +1579,7 @@ export default function App() {
 
                     <Button
                       busy={busyAction === 'account'}
+                      disabled={Boolean(busyAction)}
                       onClick={() => void createAccount()}
                     >
                       Save MT5 Account
@@ -1548,6 +1628,7 @@ export default function App() {
                     <Button
                       kind="outline"
                       busy={busyAction === 'credentials'}
+                      disabled={Boolean(busyAction)}
                       onClick={() => void saveCredentials()}
                     >
                       Update MT5 Password
@@ -1575,7 +1656,7 @@ export default function App() {
             {notice && <Message text={notice} ok={noticeOk} />}
 
             {!hasEntitlement && (
-              <Message text="Your licence is inactive. New trading cannot be started until an authorized licence is active." />
+              <Message text="Your licence is inactive. New trading cannot be started until an authorized licence is active. Existing positions should continue to be managed by the execution system." />
             )}
 
             <div className="metric-grid">
@@ -1645,7 +1726,12 @@ export default function App() {
 
             <div className="stack controls">
               <Button
-                disabled={!selected || !hasEntitlement || running}
+                disabled={
+                  !selected ||
+                  !hasEntitlement ||
+                  running ||
+                  Boolean(busyAction)
+                }
                 busy={busyAction === 'START'}
                 onClick={() => void command('START')}
                 icon={<Power size={19} />}
@@ -1655,7 +1741,11 @@ export default function App() {
 
               <Button
                 kind="outline"
-                disabled={!selected || !running}
+                disabled={
+                  !selected ||
+                  !running ||
+                  Boolean(busyAction)
+                }
                 busy={busyAction === 'STOP'}
                 onClick={() => void command('STOP')}
                 icon={<Square size={18} />}
@@ -1665,7 +1755,11 @@ export default function App() {
 
               <Button
                 kind="outline"
-                disabled={!selected || !connected}
+                disabled={
+                  !selected ||
+                  !connected ||
+                  Boolean(busyAction)
+                }
                 busy={busyAction === 'CLOSE_ALL'}
                 onClick={() => void command('CLOSE_ALL')}
                 icon={<Layers size={18} />}
@@ -1675,7 +1769,7 @@ export default function App() {
 
               <Button
                 kind="danger"
-                disabled={!selected}
+                disabled={!selected || Boolean(busyAction)}
                 busy={busyAction === 'EMERGENCY_STOP'}
                 onClick={() => void command('EMERGENCY_STOP')}
                 icon={<ShieldAlert size={18} />}
@@ -1685,7 +1779,11 @@ export default function App() {
 
               <Button
                 kind="outline"
-                disabled={!selected || !hasEntitlement}
+                disabled={
+                  !selected ||
+                  !hasEntitlement ||
+                  Boolean(busyAction)
+                }
                 busy={busyAction === 'RESET'}
                 onClick={() => void command('RESET')}
                 icon={<RotateCcw size={18} />}
@@ -1703,8 +1801,10 @@ export default function App() {
                 <button
                   className="text-button"
                   onClick={() => {
-                    void navigator.clipboard?.writeText(newToken);
-                    say('Token copied.', true);
+                    void navigator.clipboard
+                      ?.writeText(newToken)
+                      .then(() => say('Token copied.', true))
+                      .catch(() => say('Could not copy the token.'));
                   }}
                 >
                   Copy token
@@ -1743,7 +1843,8 @@ export default function App() {
 
               {typeof telemetry?.age_seconds === 'number' && (
                 <p className="muted small">
-                  Telemetry age: {Math.max(0, Math.round(telemetry.age_seconds))} seconds
+                  Telemetry age:{' '}
+                  {Math.max(0, Math.round(telemetry.age_seconds))} seconds
                 </p>
               )}
             </div>
@@ -1796,6 +1897,7 @@ export default function App() {
             <Button
               kind="outline"
               busy={busyAction === 'logout'}
+              disabled={Boolean(busyAction)}
               onClick={() => void doLogout()}
               icon={<LogOut size={18} />}
             >
