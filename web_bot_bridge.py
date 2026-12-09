@@ -1,22 +1,14 @@
 
 """Authenticated WEB-to-BOT bridge for Gold Scalper AI.
 
-Mount create_blueprint(get_identity) in the existing WEB Flask application.
+Install as web_bot_bridge.py beside app.py.
 
-The WEB application must:
-1. Authenticate the browser request before this blueprint is reached.
-2. Return a trusted identity from get_identity().
-3. Apply its normal CSRF protection to POST, PUT and DELETE requests.
-4. Set BOT_API_URL and WEB_SHARED_SECRET on the WEB server.
+Required WEB environment variables:
+    BOT_API_URL
+    WEB_SHARED_SECRET
 
-get_identity() must return:
-{
-    "user_id": "internal-user-id",
-    "role": "customer",  # or "admin"
-    "is_active": True
-}
-
-The browser must never receive WEB_SHARED_SECRET or call the BOT directly.
+The WEB application must authenticate browser requests and apply CSRF
+protection before this blueprint handles them.
 """
 
 from __future__ import annotations
@@ -32,13 +24,25 @@ import time
 import uuid
 
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import (
+    HTTPRedirectHandler,
+    Request,
+    build_opener,
+)
 
 
-# ---------------------------------------------------------------------------
-# Errors
-# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------
+# Limits and errors
+# ---------------------------------------------------------------------
+
+MAX_REQUEST_BYTES = 65536
+MAX_RESPONSE_BYTES = 1048576
+MAX_IDENTIFIER_LENGTH = 200
+
+ALLOWED_ROLES = {"customer", "admin"}
+ALLOWED_METHODS = {"GET", "POST", "PUT", "DELETE"}
+
 
 class BotBridgeError(RuntimeError):
     def __init__(self, status: int, message: str):
@@ -46,31 +50,158 @@ class BotBridgeError(RuntimeError):
         self.status = int(status)
 
 
-# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------
+# HTTP redirect protection
+# ---------------------------------------------------------------------
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Never forward signed WEB headers to a redirect destination."""
+
+    def redirect_request(
+        self,
+        req,
+        fp,
+        code,
+        msg,
+        headers,
+        newurl,
+    ):
+        return None
+
+
+# ---------------------------------------------------------------------
 # Signed BOT API client
-# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------
 
 class BotBridge:
-    def __init__(self, base_url=None, secret=None, timeout=15):
-        self.base_url = (
-            base_url or os.environ.get("BOT_API_URL", "")
-        ).rstrip("/")
+    def __init__(
+        self,
+        base_url=None,
+        secret=None,
+        timeout=15,
+    ):
+        raw_url = (
+            base_url
+            if base_url is not None
+            else os.environ.get("BOT_API_URL", "")
+        )
 
-        if not self.base_url.startswith("https://"):
+        self.base_url = str(raw_url).strip().rstrip("/")
+
+        parsed = urlsplit(self.base_url)
+
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
             raise RuntimeError(
-                "BOT_API_URL must be an HTTPS URL."
+                "BOT_API_URL must be a valid HTTPS base URL "
+                "without credentials, query parameters or fragments."
             )
 
-        self.secret = (
-            secret or os.environ.get("WEB_SHARED_SECRET", "")
+        if parsed.port is not None and not (
+            1 <= parsed.port <= 65535
+        ):
+            raise RuntimeError("BOT_API_URL contains an invalid port.")
+
+        raw_secret = (
+            secret
+            if secret is not None
+            else os.environ.get("WEB_SHARED_SECRET", "")
         )
+
+        self.secret = str(raw_secret)
 
         if len(self.secret) < 32:
             raise RuntimeError(
                 "WEB_SHARED_SECRET must contain at least 32 characters."
             )
 
-        self.timeout = max(3, min(int(timeout), 60))
+        try:
+            timeout = int(timeout)
+        except (TypeError, ValueError):
+            timeout = 15
+
+        self.timeout = max(3, min(timeout, 60))
+
+        self._opener = build_opener(_NoRedirectHandler())
+
+    @staticmethod
+    def _validate_path(path):
+        if not isinstance(path, str):
+            raise BotBridgeError(400, "Invalid BOT API path.")
+
+        if (
+            not path.startswith("/api/v1/web/")
+            or path.startswith("//")
+            or "\\" in path
+            or "#" in path
+            or "?" in path
+            or re.search(r"[\x00-\x20\x7f]", path)
+        ):
+            raise BotBridgeError(400, "Invalid BOT API path.")
+
+        # Reject dot segments and encoded path separators.
+        for segment in path.split("/"):
+            lowered = segment.lower()
+
+            if (
+                segment in (".", "..")
+                or "%2f" in lowered
+                or "%5c" in lowered
+            ):
+                raise BotBridgeError(400, "Invalid BOT API path.")
+
+        return path
+
+    @staticmethod
+    def _encode_query(query):
+        if query is None:
+            return ""
+
+        if not isinstance(query, dict):
+            raise BotBridgeError(400, "Invalid BOT query.")
+
+        try:
+            return urlencode(query, doseq=True)
+        except Exception as exc:
+            raise BotBridgeError(
+                400,
+                "Invalid BOT query parameters.",
+            ) from exc
+
+    @staticmethod
+    def _read_json_response(response):
+        body = response.read(MAX_RESPONSE_BYTES + 1)
+
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise BotBridgeError(
+                502,
+                "BOT response exceeded the permitted size.",
+            )
+
+        if not body:
+            return {}
+
+        try:
+            result = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BotBridgeError(
+                502,
+                "BOT returned an invalid response.",
+            ) from exc
+
+        if not isinstance(result, dict):
+            raise BotBridgeError(
+                502,
+                "BOT returned an unexpected response.",
+            )
+
+        return result
 
     def request(
         self,
@@ -83,39 +214,55 @@ class BotBridge:
     ):
         method = str(method).upper()
 
-        if role not in ("customer", "admin") or not actor:
+        if method not in ALLOWED_METHODS:
+            raise BotBridgeError(
+                405,
+                "Unsupported BOT method.",
+            )
+
+        path = self._validate_path(path)
+
+        if (
+            role not in ALLOWED_ROLES
+            or not isinstance(actor, str)
+            or not actor
+            or len(actor) > MAX_IDENTIFIER_LENGTH
+        ):
             raise BotBridgeError(
                 401,
                 "A valid authenticated WEB identity is required.",
             )
 
-        if (
-            not isinstance(path, str)
-            or not path.startswith("/api/v1/web/")
-            or path.startswith("//")
-            or re.search(r"[\r\n]", path)
-        ):
-            raise BotBridgeError(400, "Invalid BOT API path.")
+        query_string = self._encode_query(query)
 
-        if method not in ("GET", "POST", "PUT", "DELETE"):
-            raise BotBridgeError(405, "Unsupported BOT method.")
+        target = path
 
-        query_string = urlencode(query or {})
-        target = path + (
-            ("?" + query_string) if query_string else ""
-        )
+        if query_string:
+            target += "?" + query_string
 
-        raw = (
-            b""
-            if payload is None
-            else json.dumps(
-                payload,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        )
+        if len(target) > 4096:
+            raise BotBridgeError(
+                400,
+                "BOT request URL is too long.",
+            )
 
-        if len(raw) > 65536:
+        if payload is None:
+            raw = b""
+        else:
+            try:
+                raw = json.dumps(
+                    payload,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise BotBridgeError(
+                    400,
+                    "Invalid BOT request payload.",
+                ) from exc
+
+        if len(raw) > MAX_REQUEST_BYTES:
             raise BotBridgeError(
                 413,
                 "Request payload is too large.",
@@ -128,7 +275,7 @@ class BotBridge:
                 timestamp,
                 method,
                 target,
-                str(actor),
+                actor,
                 role,
                 hashlib.sha256(raw).hexdigest(),
             )
@@ -144,12 +291,12 @@ class BotBridge:
             "Accept": "application/json",
             "Content-Type": "application/json",
             "X-Web-Timestamp": timestamp,
-            "X-Web-Actor": str(actor),
+            "X-Web-Actor": actor,
             "X-Web-Role": role,
             "X-Web-Signature": signature,
         }
 
-        request = Request(
+        bot_request = Request(
             self.base_url + target,
             data=raw if method != "GET" else None,
             method=method,
@@ -157,49 +304,41 @@ class BotBridge:
         )
 
         try:
-            with urlopen(
-                request,
+            with self._opener.open(
+                bot_request,
                 timeout=self.timeout,
             ) as response:
-                body = response.read()
-
-                if not body:
-                    return {}
-
-                try:
-                    result = json.loads(body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    raise BotBridgeError(
-                        502,
-                        "BOT returned an invalid response.",
-                    )
-
-                if not isinstance(result, dict):
-                    raise BotBridgeError(
-                        502,
-                        "BOT returned an unexpected response.",
-                    )
-
-                return result
+                return self._read_json_response(response)
 
         except HTTPError as exc:
             try:
-                body = json.loads(
-                    exc.read().decode("utf-8")
-                )
+                body = exc.read(16384)
+                parsed = json.loads(body.decode("utf-8"))
             except Exception:
-                body = {}
+                parsed = {}
+
+            if not isinstance(parsed, dict):
+                parsed = {}
 
             message = (
-                body.get("error")
-                or body.get("message")
+                parsed.get("error")
+                or parsed.get("message")
                 or "BOT request failed."
             )
 
+            # Never pass an arbitrary upstream status outside HTTP range.
+            status = int(exc.code)
+
+            if status < 400 or status > 599:
+                status = 502
+
             raise BotBridgeError(
-                exc.code,
-                str(message),
+                status,
+                str(message)[:500],
             ) from exc
+
+        except BotBridgeError:
+            raise
 
         except (URLError, TimeoutError, OSError) as exc:
             raise BotBridgeError(
@@ -207,10 +346,16 @@ class BotBridge:
                 "BOT service is temporarily unavailable.",
             ) from exc
 
+        except Exception as exc:
+            raise BotBridgeError(
+                502,
+                "BOT communication failed.",
+            ) from exc
 
-# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------
 # Data conversion helpers
-# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------
 
 def _iso_timestamp(value):
     if value in (None, ""):
@@ -243,11 +388,16 @@ def _iso_timestamp(value):
 def _safe_segment(value):
     value = str(value or "").strip()
 
-    if not value or len(value) > 200:
-        raise BotBridgeError(400, "Invalid resource identifier.")
-
-    if re.search(r"[\r\n/\\]", value):
-        raise BotBridgeError(400, "Invalid resource identifier.")
+    if (
+        not value
+        or len(value) > MAX_IDENTIFIER_LENGTH
+        or re.search(r"[\r\n/\\\x00]", value)
+        or value in (".", "..")
+    ):
+        raise BotBridgeError(
+            400,
+            "Invalid resource identifier.",
+        )
 
     return quote(value, safe="")
 
@@ -256,7 +406,9 @@ def _account_shape(account):
     if not isinstance(account, dict):
         account = {}
 
-    telemetry = account.get("telemetry") or {}
+    result = dict(account)
+
+    telemetry = result.get("telemetry") or {}
 
     if not isinstance(telemetry, dict):
         telemetry = {}
@@ -268,52 +420,58 @@ def _account_shape(account):
         telemetry.get("mt5_connected")
     )
 
-    # The BOT account view exposes entries_allowed at account level.
-    if "entries_allowed" in account:
+    if "entries_allowed" in result:
         telemetry["entries_enabled"] = bool(
-            account.get("entries_allowed")
+            result.get("entries_allowed")
         )
 
     telemetry["updated_at"] = _iso_timestamp(
         telemetry.get("updated_at")
     )
 
-    desired_state = account.get(
+    desired_state = result.get(
         "desired_state",
         "STOPPED",
     )
 
-    return {
-        **account,
+    result.update({
         "label": (
-            account.get("label")
+            result.get("label")
             or (
                 "%s %s"
                 % (
-                    account.get("broker") or "MT5",
-                    account.get("login") or "",
+                    result.get("broker") or "MT5",
+                    result.get("login") or "",
                 )
             ).strip()
         ),
-        "symbol": account.get("symbol_hint") or "AUTO",
+        "symbol": result.get("symbol_hint") or "AUTO",
         "is_deleted": not bool(
-            account.get("is_active", True)
+            result.get("is_active", True)
         ),
         "state": desired_state,
         "status": desired_state,
         "desired_state": desired_state,
         "telemetry": telemetry,
-        "connection": account.get(
+        "connection": result.get(
             "connection",
             "offline",
         ),
-    }
+    })
+
+    return result
 
 
 def _command_status(value):
-    status = str(value or "").lower()
+    status = str(value or "").strip().lower()
 
-    if status == "confirmed":
+    if status in (
+        "confirmed",
+        "completed",
+        "complete",
+        "success",
+        "succeeded",
+    ):
         return "DONE"
 
     if status in (
@@ -321,45 +479,69 @@ def _command_status(value):
         "rejected",
         "expired",
         "cancelled",
+        "canceled",
     ):
         return "FAILED"
 
     return "PENDING"
 
 
-# ---------------------------------------------------------------------------
+def _json_object():
+    from flask import request
+
+    data = request.get_json(silent=True)
+
+    if data is None:
+        return {}
+
+    if not isinstance(data, dict):
+        raise BotBridgeError(
+            400,
+            "A JSON object is required.",
+        )
+
+    return data
+
+
+# ---------------------------------------------------------------------
 # Flask blueprint
-# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------
 
 def create_blueprint(get_identity, bridge=None):
     """Create WEB-compatible routes backed by the BOT API.
 
     get_identity() must return a trusted identity dictionary.
-    Do not accept user IDs or roles from browser JSON.
+
+    Browser-supplied user IDs and roles are never trusted.
     """
 
     from flask import Blueprint, current_app, jsonify, request
+
+    if not callable(get_identity):
+        raise RuntimeError(
+            "create_blueprint requires a trusted get_identity function."
+        )
 
     bp = Blueprint(
         "gold_scalper_bot_bridge",
         __name__,
     )
 
-    client = bridge or BotBridge()
+    client = bridge if bridge is not None else BotBridge()
 
-    # -----------------------------------------------------------------------
-    # Request and identity validation
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
+    # Request limits and identity
+    # -----------------------------------------------------------------
 
     @bp.before_request
     def limit_request_body():
         if (
             request.content_length is not None
-            and request.content_length > 65536
+            and request.content_length > MAX_REQUEST_BYTES
         ):
-            return jsonify(
-                {"error": "Request payload is too large."}
-            ), 413
+            return jsonify({
+                "error": "Request payload is too large."
+            }), 413
 
         return None
 
@@ -383,15 +565,24 @@ def create_blueprint(get_identity, bridge=None):
                 "Please sign in again.",
             )
 
+        actor = str(value["user_id"])
         role = value.get("role")
+        active = bool(value.get("is_active", True))
 
-        if role not in ("admin", "customer"):
+        if (
+            not actor
+            or len(actor) > MAX_IDENTIFIER_LENGTH
+        ):
+            raise BotBridgeError(
+                401,
+                "Invalid WEB identity.",
+            )
+
+        if role not in ALLOWED_ROLES:
             raise BotBridgeError(
                 403,
                 "A valid WEB role is required.",
             )
-
-        active = bool(value.get("is_active", True))
 
         if not active:
             raise BotBridgeError(
@@ -399,7 +590,7 @@ def create_blueprint(get_identity, bridge=None):
                 "This WEB account is disabled.",
             )
 
-        return str(value["user_id"]), role, active
+        return actor, role, active
 
     def ensure_user(actor, role, active=True):
         if role == "customer":
@@ -434,7 +625,15 @@ def create_blueprint(get_identity, bridge=None):
 
     def respond(fn):
         try:
-            return jsonify(fn())
+            result = fn()
+
+            if not isinstance(result, dict):
+                raise BotBridgeError(
+                    502,
+                    "Unexpected bridge response.",
+                )
+
+            return jsonify(result)
 
         except BotBridgeError as exc:
             current_app.logger.warning(
@@ -442,35 +641,45 @@ def create_blueprint(get_identity, bridge=None):
                 request.method,
                 request.path,
                 exc.status,
-                str(exc),
+                str(exc)[:300],
             )
-            return jsonify(
-                {"error": str(exc)}
-            ), exc.status
+
+            return jsonify({
+                "error": str(exc)
+            }), exc.status
 
         except Exception:
-            # Keep details in server logs only; never expose secrets to browsers.
             current_app.logger.exception(
                 "WEB_BRIDGE_UNEXPECTED_FAILURE method=%s path=%s",
                 request.method,
                 request.path,
             )
-            return jsonify(
-                {"error": "The WEB-to-BOT request could not be completed."}
-            ), 500
+
+            return jsonify({
+                "error": (
+                    "The WEB-to-BOT request could not be completed."
+                )
+            }), 500
 
     def account_path(account_id, suffix=""):
-        account_id = _safe_segment(account_id)
-
         return (
             "/api/v1/web/accounts/"
-            + account_id
+            + _safe_segment(account_id)
             + suffix
         )
 
-    # -----------------------------------------------------------------------
+    def require_admin():
+        _actor, role, _active = identity()
+
+        if role != "admin":
+            raise BotBridgeError(
+                403,
+                "Administrator access is required.",
+            )
+
+    # -----------------------------------------------------------------
     # Health
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
 
     @bp.get("/api/health/ready")
     def ready():
@@ -483,8 +692,6 @@ def create_blueprint(get_identity, bridge=None):
                 % _safe_segment(actor),
             )
 
-            # Do not claim that live trading is enabled.
-            # The actual live-trading policy belongs to the BOT.
             return {
                 "status": "ok",
                 "licence_service": "ok",
@@ -496,9 +703,9 @@ def create_blueprint(get_identity, bridge=None):
 
         return respond(run)
 
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
     # Licences
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
 
     @bp.get("/api/licences/status")
     def licence_status():
@@ -527,19 +734,9 @@ def create_blueprint(get_identity, bridge=None):
         def run():
             actor, role, active = identity()
 
-            ensure_user(
-                actor,
-                role,
-                active,
-            )
+            ensure_user(actor, role, active)
 
-            data = request.get_json(silent=True) or {}
-
-            if not isinstance(data, dict):
-                raise BotBridgeError(
-                    400,
-                    "Invalid licence request.",
-                )
+            data = _json_object()
 
             code = str(
                 data.get("code") or ""
@@ -562,6 +759,12 @@ def create_blueprint(get_identity, bridge=None):
                 or request.headers.get("Idempotency-Key")
                 or uuid.uuid4().hex
             )
+
+            if len(activation_id) > 200:
+                raise BotBridgeError(
+                    400,
+                    "Invalid activation identifier.",
+                )
 
             result = client.request(
                 "POST",
@@ -586,20 +789,16 @@ def create_blueprint(get_identity, bridge=None):
 
         return respond(run)
 
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
     # Customer accounts
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
 
     @bp.get("/api/accounts")
     def list_accounts():
         def run():
             actor, role, active = identity()
 
-            ensure_user(
-                actor,
-                role,
-                active,
-            )
+            ensure_user(actor, role, active)
 
             result = client.request(
                 "GET",
@@ -626,21 +825,11 @@ def create_blueprint(get_identity, bridge=None):
     @bp.post("/api/accounts")
     def create_account():
         def run():
-            data = request.get_json(silent=True) or {}
-
-            if not isinstance(data, dict):
-                raise BotBridgeError(
-                    400,
-                    "Invalid account request.",
-                )
+            data = _json_object()
 
             actor, role, active = identity()
 
-            ensure_user(
-                actor,
-                role,
-                active,
-            )
+            ensure_user(actor, role, active)
 
             login = str(
                 data.get("login") or ""
@@ -665,16 +854,28 @@ def create_blueprint(get_identity, bridge=None):
                     "A valid numeric MT5 login is required.",
                 )
 
-            if not server:
+            if len(login) > 40:
                 raise BotBridgeError(
                     400,
-                    "MT5 broker server is required.",
+                    "Invalid MT5 login.",
+                )
+
+            if not server or len(server) > 200:
+                raise BotBridgeError(
+                    400,
+                    "A valid MT5 broker server is required.",
                 )
 
             if not isinstance(password, str) or not password:
                 raise BotBridgeError(
                     400,
                     "MT5 password is required.",
+                )
+
+            if len(password) > 512:
+                raise BotBridgeError(
+                    400,
+                    "Invalid MT5 password.",
                 )
 
             if mode not in ("demo", "live"):
@@ -705,6 +906,12 @@ def create_blueprint(get_identity, bridge=None):
 
             account_id = result.get("account_id")
 
+            if account_id is None:
+                raise BotBridgeError(
+                    502,
+                    "BOT did not return an account identifier.",
+                )
+
             account = {
                 "id": account_id,
                 "label": (
@@ -726,7 +933,7 @@ def create_blueprint(get_identity, bridge=None):
                 "status": "STOPPED",
             }
 
-            response = {
+            return {
                 "account": account,
                 "account_id": account_id,
                 "state": result.get("state", "STOPPED"),
@@ -734,11 +941,6 @@ def create_blueprint(get_identity, bridge=None):
                     "live_risk_acknowledged"
                 ),
             }
-
-            # The BOT account-creation endpoint does not return an EA token.
-            # Do not invent one or claim one was issued.
-
-            return response
 
         return respond(run)
 
@@ -757,13 +959,7 @@ def create_blueprint(get_identity, bridge=None):
     @bp.put("/api/accounts/<account_id>/credentials")
     def update_credentials(account_id):
         def run():
-            data = request.get_json(silent=True) or {}
-
-            if not isinstance(data, dict):
-                raise BotBridgeError(
-                    400,
-                    "Invalid credential request.",
-                )
+            data = _json_object()
 
             password = (
                 data.get("mt5_password")
@@ -776,7 +972,12 @@ def create_blueprint(get_identity, bridge=None):
                     "MT5 password is required.",
                 )
 
-            # Verify that the account belongs to the authenticated user.
+            if len(password) > 512:
+                raise BotBridgeError(
+                    400,
+                    "Invalid MT5 password.",
+                )
+
             current = call(
                 "GET",
                 account_path(account_id),
@@ -811,11 +1012,7 @@ def create_blueprint(get_identity, bridge=None):
 
             actor, role, active = identity()
 
-            ensure_user(
-                actor,
-                role,
-                active,
-            )
+            ensure_user(actor, role, active)
 
             return client.request(
                 "PUT",
@@ -843,20 +1040,14 @@ def create_blueprint(get_identity, bridge=None):
 
         return respond(run)
 
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
     # Account commands
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
 
     @bp.post("/api/accounts/<account_id>/commands")
     def create_command(account_id):
         def run():
-            data = request.get_json(silent=True) or {}
-
-            if not isinstance(data, dict):
-                raise BotBridgeError(
-                    400,
-                    "Invalid command request.",
-                )
+            data = _json_object()
 
             command = str(
                 data.get("command")
@@ -880,16 +1071,25 @@ def create_blueprint(get_identity, bridge=None):
 
             actor, role, active = identity()
 
-            ensure_user(
-                actor,
-                role,
-                active,
-            )
+            ensure_user(actor, role, active)
 
             idempotency_key = (
                 request.headers.get("Idempotency-Key")
                 or data.get("idempotency_key")
             )
+
+            if idempotency_key is not None:
+                idempotency_key = str(idempotency_key)
+
+                if (
+                    not idempotency_key
+                    or len(idempotency_key) > 200
+                    or re.search(r"[\r\n]", idempotency_key)
+                ):
+                    raise BotBridgeError(
+                        400,
+                        "Invalid idempotency key.",
+                    )
 
             result = client.request(
                 "POST",
@@ -916,15 +1116,21 @@ def create_blueprint(get_identity, bridge=None):
                 original_status
             )
 
-            result["desired_state"] = (
-                "RUNNING"
-                if command == "START"
-                else "STOPPED"
+            result["broker_confirmed"] = (
+                original_status in (
+                    "confirmed",
+                    "completed",
+                    "complete",
+                    "success",
+                    "succeeded",
+                )
             )
 
-            result["broker_confirmed"] = (
-                original_status == "confirmed"
-            )
+            # Do not invent a new state for CLOSE_ALL or RESET.
+            if command == "START":
+                result["desired_state"] = "RUNNING"
+            elif command in ("STOP", "EMERGENCY_STOP"):
+                result["desired_state"] = "STOPPED"
 
             return result
 
@@ -963,7 +1169,13 @@ def create_blueprint(get_identity, bridge=None):
                 )
 
                 command["broker_confirmed"] = (
-                    original_status == "confirmed"
+                    original_status in (
+                        "confirmed",
+                        "completed",
+                        "complete",
+                        "success",
+                        "succeeded",
+                    )
                 )
 
                 mapped_commands.append(command)
@@ -1027,15 +1239,21 @@ def create_blueprint(get_identity, bridge=None):
                 "status": _command_status(original_status),
                 "result": detail,
                 "broker_confirmed": (
-                    original_status == "confirmed"
+                    original_status in (
+                        "confirmed",
+                        "completed",
+                        "complete",
+                        "success",
+                        "succeeded",
+                    )
                 ),
             }
 
         return respond(run)
 
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
     # Positions and history
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
 
     @bp.get("/api/accounts/<account_id>/positions")
     def positions(account_id):
@@ -1073,18 +1291,9 @@ def create_blueprint(get_identity, bridge=None):
 
         return respond(run)
 
-    # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------
     # Administrator routes
-    # -----------------------------------------------------------------------
-
-    def require_admin():
-        _actor, role, _active = identity()
-
-        if role != "admin":
-            raise BotBridgeError(
-                403,
-                "Administrator access is required.",
-            )
+    # -----------------------------------------------------------------
 
     @bp.get("/api/admin/accounts")
     def admin_accounts():
@@ -1139,13 +1348,7 @@ def create_blueprint(get_identity, bridge=None):
         def run():
             require_admin()
 
-            data = request.get_json(silent=True) or {}
-
-            if not isinstance(data, dict):
-                raise BotBridgeError(
-                    400,
-                    "Invalid administrator command.",
-                )
+            data = _json_object()
 
             command = str(
                 data.get("type") or ""
@@ -1165,7 +1368,7 @@ def create_blueprint(get_identity, bridge=None):
                     "Unsupported account command.",
                 )
 
-            return call(
+            result = call(
                 "POST",
                 (
                     "/api/v1/web/admin/accounts/"
@@ -1175,6 +1378,8 @@ def create_blueprint(get_identity, bridge=None):
                 {"type": command},
             )
 
+            return result
+
         return respond(run)
 
     @bp.post("/api/admin/accounts/<account_id>/release-lease")
@@ -1182,13 +1387,7 @@ def create_blueprint(get_identity, bridge=None):
         def run():
             require_admin()
 
-            data = request.get_json(silent=True) or {}
-
-            if not isinstance(data, dict):
-                raise BotBridgeError(
-                    400,
-                    "Invalid lease-release request.",
-                )
+            data = _json_object()
 
             return call(
                 "POST",
@@ -1228,13 +1427,7 @@ def create_blueprint(get_identity, bridge=None):
         def run():
             require_admin()
 
-            data = request.get_json(silent=True) or {}
-
-            if not isinstance(data, dict):
-                raise BotBridgeError(
-                    400,
-                    "Invalid enrollment-token request.",
-                )
+            data = _json_object()
 
             return call(
                 "POST",
