@@ -1,4 +1,3 @@
-
 export type ApiResult<T> =
   | { ok: true; data: T }
   | { ok: false; message: string };
@@ -20,8 +19,11 @@ type RefreshResult = 'refreshed' | 'invalid' | 'unavailable';
 /*
  * GOLD-SCALPER WEB API
  *
- * This is the Render WEB backend.
- * Do not replace it with the BOT service URL.
+ * Static Cloudflare frontend connects directly to the
+ * Render WEB backend.
+ *
+ * IMPORTANT:
+ * This is NOT the BOT service URL.
  */
 const API_BASE_URL = 'https://gold-scalper-ymvb.onrender.com';
 
@@ -32,6 +34,37 @@ const REQUEST_TIMEOUT_MS = 20000;
 const activeRequests = new Set<AbortController>();
 
 let refreshPromise: Promise<RefreshResult> | null = null;
+
+/* =========================================================
+   SAFE BROWSER DIAGNOSTICS
+========================================================= */
+
+function diagnostic(
+  event: string,
+  details: Record<string, unknown> = {}
+): void {
+  if (!isBrowser()) return;
+
+  // Never log passwords, tokens, request bodies or secrets.
+  console.info('[GOLD-SCALPER API]', {
+    event,
+    timestamp: new Date().toISOString(),
+    ...details,
+  });
+}
+
+function diagnosticError(
+  event: string,
+  details: Record<string, unknown> = {}
+): void {
+  if (!isBrowser()) return;
+
+  console.error('[GOLD-SCALPER API]', {
+    event,
+    timestamp: new Date().toISOString(),
+    ...details,
+  });
+}
 
 function isBrowser(): boolean {
   return typeof window !== 'undefined';
@@ -117,6 +150,10 @@ export function clearAuthTokens(): void {
 }
 
 export function abortAllRequests(): void {
+  diagnostic('ABORT_ALL_REQUESTS', {
+    activeRequestCount: activeRequests.size,
+  });
+
   for (const controller of activeRequests) {
     controller.abort();
   }
@@ -245,8 +282,14 @@ async function performTokenRefresh(): Promise<RefreshResult> {
 
   const refreshToken = getRefreshToken();
 
-  if (!refreshToken) return 'invalid';
+  if (!refreshToken) {
+    diagnostic('TOKEN_REFRESH_SKIPPED', {
+      reason: 'NO_REFRESH_TOKEN',
+    });
+    return 'invalid';
+  }
 
+  const endpoint = '/api/auth/refresh';
   const controller = createController();
 
   const timeout = window.setTimeout(
@@ -254,9 +297,16 @@ async function performTokenRefresh(): Promise<RefreshResult> {
     REQUEST_TIMEOUT_MS
   );
 
+  diagnostic('REQUEST_START', {
+    endpoint,
+    method: 'POST',
+    requestType: 'TOKEN_REFRESH',
+    apiBase: API_BASE_URL,
+  });
+
   try {
     const response = await fetch(
-      `${API_BASE_URL}/api/auth/refresh`,
+      `${API_BASE_URL}${endpoint}`,
       {
         method: 'POST',
         headers: {
@@ -270,6 +320,13 @@ async function performTokenRefresh(): Promise<RefreshResult> {
         cache: 'no-store',
       }
     );
+
+    diagnostic('RESPONSE_RECEIVED', {
+      endpoint,
+      method: 'POST',
+      status: response.status,
+      ok: response.ok,
+    });
 
     const payload = await readResponse(response);
 
@@ -286,6 +343,11 @@ async function performTokenRefresh(): Promise<RefreshResult> {
       typeof payload.access_token !== 'string' ||
       typeof payload.refresh_token !== 'string'
     ) {
+      diagnosticError('INVALID_REFRESH_RESPONSE', {
+        endpoint,
+        status: response.status,
+      });
+
       return 'unavailable';
     }
 
@@ -294,8 +356,19 @@ async function performTokenRefresh(): Promise<RefreshResult> {
       payload.refresh_token
     );
 
+    diagnostic('TOKEN_REFRESH_SUCCESS', { endpoint });
+
     return 'refreshed';
-  } catch {
+  } catch (error) {
+    diagnosticError('TOKEN_REFRESH_NETWORK_FAILURE', {
+      endpoint,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'Unknown network error',
+      possibleCorsOrConnectionFailure: true,
+    });
+
     return 'unavailable';
   } finally {
     window.clearTimeout(timeout);
@@ -339,6 +412,13 @@ export async function api<T = any>(
     REQUEST_TIMEOUT_MS
   );
 
+  diagnostic('REQUEST_START', {
+    endpoint,
+    method,
+    authenticated,
+    apiBase: API_BASE_URL,
+  });
+
   try {
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -352,6 +432,12 @@ export async function api<T = any>(
       const accessToken = getAccessToken();
 
       if (!accessToken) {
+        diagnostic('REQUEST_BLOCKED', {
+          endpoint,
+          method,
+          reason: 'MISSING_ACCESS_TOKEN',
+        });
+
         throw new Error('Please sign in again.');
       }
 
@@ -361,6 +447,12 @@ export async function api<T = any>(
         const csrf = getCsrfToken(accessToken);
 
         if (!csrf) {
+          diagnostic('REQUEST_BLOCKED', {
+            endpoint,
+            method,
+            reason: 'MISSING_CSRF_TOKEN',
+          });
+
           throw new Error(
             'Your session security token is missing. Please sign in again.'
           );
@@ -384,15 +476,32 @@ export async function api<T = any>(
       }
     );
 
+    diagnostic('RESPONSE_RECEIVED', {
+      endpoint,
+      method,
+      status: response.status,
+      ok: response.ok,
+    });
+
     if (
       response.status === 401 &&
       authenticated &&
       retryAfterRefresh &&
       endpoint !== '/api/auth/refresh'
     ) {
+      diagnostic('AUTH_REFRESH_TRIGGERED', {
+        endpoint,
+        method,
+      });
+
       const refreshResult = await refreshAccessToken();
 
       if (refreshResult === 'refreshed') {
+        diagnostic('REQUEST_RETRY_AFTER_REFRESH', {
+          endpoint,
+          method,
+        });
+
         return await api<T>(
           endpoint,
           method,
@@ -404,7 +513,10 @@ export async function api<T = any>(
 
       if (refreshResult === 'invalid') {
         clearAuthTokens();
-        throw new Error('Your session has expired. Please sign in again.');
+
+        throw new Error(
+          'Your session has expired. Please sign in again.'
+        );
       }
 
       throw new Error(
@@ -415,23 +527,64 @@ export async function api<T = any>(
     const payload = await readResponse(response);
 
     if (!response.ok) {
-      throw new Error(
-        getErrorMessage(
-          payload,
-          `Server request failed (${response.status}).`
-        )
+      const message = getErrorMessage(
+        payload,
+        `Server request failed (${response.status}).`
       );
+
+      diagnosticError('HTTP_REQUEST_FAILED', {
+        endpoint,
+        method,
+        status: response.status,
+        message,
+      });
+
+      throw new Error(message);
     }
+
+    diagnostic('REQUEST_SUCCESS', {
+      endpoint,
+      method,
+      status: response.status,
+    });
 
     return payload as T;
   } catch (error) {
     if (error instanceof Error) {
       if (error.name === 'AbortError') {
+        diagnosticError('REQUEST_TIMEOUT_OR_ABORT', {
+          endpoint,
+          method,
+        });
+
         throw new Error('The request timed out or was cancelled.');
+      }
+
+      if (
+        error instanceof TypeError ||
+        /fetch|network|cors/i.test(error.message)
+      ) {
+        diagnosticError('REQUEST_NETWORK_FAILURE', {
+          endpoint,
+          method,
+          error: error.message,
+          possibleCauses: [
+            'CORS rejection',
+            'Incorrect API address',
+            'Server unavailable',
+            'Network connection failure',
+            'Browser blocked the request',
+          ],
+        });
       }
 
       throw error;
     }
+
+    diagnosticError('UNKNOWN_REQUEST_FAILURE', {
+      endpoint,
+      method,
+    });
 
     throw new Error('Cannot reach the WEB server. Please try again.');
   } finally {
@@ -450,23 +603,36 @@ export async function restoreSession(): Promise<boolean> {
   const accessToken = getAccessToken();
   const refreshToken = getRefreshToken();
 
-  if (!accessToken && !refreshToken) return false;
+  diagnostic('SESSION_RESTORE_START', {
+    hasAccessToken: Boolean(accessToken),
+    hasRefreshToken: Boolean(refreshToken),
+  });
+
+  if (!accessToken && !refreshToken) {
+    diagnostic('SESSION_RESTORE_NO_SESSION');
+    return false;
+  }
 
   if (refreshToken) {
     const result = await refreshAccessToken();
 
     if (result === 'invalid') {
       clearAuthTokens();
+      diagnostic('SESSION_RESTORE_INVALID');
       return false;
     }
 
     if (result === 'unavailable') {
+      diagnostic('SESSION_RESTORE_SERVER_UNAVAILABLE');
       return Boolean(accessToken);
     }
   }
 
   try {
     await api('/api/auth/me', 'GET', undefined, true, false);
+
+    diagnostic('SESSION_RESTORE_SUCCESS');
+
     return true;
   } catch (error) {
     if (
@@ -477,6 +643,14 @@ export async function restoreSession(): Promise<boolean> {
     }
 
     clearAuthTokens();
+
+    diagnosticError('SESSION_RESTORE_FAILED', {
+      error:
+        error instanceof Error
+          ? error.message
+          : 'Unknown error',
+    });
+
     return false;
   }
 }
@@ -487,6 +661,8 @@ export async function restoreSession(): Promise<boolean> {
 
 export async function logout(): Promise<void> {
   const refreshToken = getRefreshToken();
+
+  diagnostic('LOGOUT_START');
 
   try {
     if (getAccessToken()) {
@@ -500,6 +676,7 @@ export async function logout(): Promise<void> {
     }
   } finally {
     clearAuthTokens();
+    diagnostic('LOGOUT_LOCAL_SESSION_CLEARED');
   }
 }
 
@@ -522,6 +699,11 @@ async function resultRequest<T>(
     );
 
     if (!isExpected(payload)) {
+      diagnosticError('UNEXPECTED_API_RESPONSE', {
+        endpoint: path,
+        method,
+      });
+
       return {
         ok: false,
         message: 'The server returned an unexpected response.',
@@ -564,4 +746,4 @@ export function apiPut<T>(
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
   return resultRequest('PUT', path, body, isExpected);
-}
+           }
