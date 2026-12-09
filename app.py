@@ -330,6 +330,21 @@ def create_app():
 
     app = Flask(__name__)
 
+    configured_cors_origins = [
+        value.strip().rstrip("/")
+        for value in os.environ.get("CORS_ORIGINS", "").split(",")
+        if value.strip()
+    ]
+    if not configured_cors_origins:
+        app.logger.warning(
+            "WEB_CORS_CONFIG_MISSING: CORS_ORIGINS is empty; browser calls from a separate frontend will be blocked."
+        )
+    else:
+        app.logger.info(
+            "WEB_CORS_CONFIG_LOADED count=%s",
+            len(configured_cors_origins),
+        )
+
     app.wsgi_app = ProxyFix(
         app.wsgi_app,
         x_for=1,
@@ -393,6 +408,23 @@ def create_app():
                     (admin_email,),
                 )
 
+    @app.before_request
+    def log_incoming_request():
+        # Safe request diagnostics: never log request bodies, credentials,
+        # Authorization headers, cookies, or query-string values.
+        if request.path.startswith("/api/") or request.path == "/":
+            g.web_request_id = secrets.token_hex(8)
+            g.web_request_started = time.monotonic()
+            origin = request.headers.get("Origin", "-")
+            app.logger.info(
+                "WEB_HTTP_IN request_id=%s method=%s path=%s origin=%s content_length=%s",
+                g.web_request_id,
+                request.method,
+                request.path,
+                origin,
+                request.content_length if request.content_length is not None else 0,
+            )
+
     @app.after_request
     def security_headers(response):
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -420,7 +452,22 @@ def create_app():
             )
 
             response.headers["Access-Control-Allow-Methods"] = (
-                "GET, POST, PUT, DELETE, OPTIONS"
+                "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+            )
+
+        request_id = getattr(g, "web_request_id", None)
+        if request_id:
+            started = getattr(g, "web_request_started", time.monotonic())
+            elapsed_ms = round((time.monotonic() - started) * 1000, 2)
+            response.headers["X-Request-ID"] = request_id
+            app.logger.info(
+                "WEB_HTTP_OUT request_id=%s method=%s path=%s status=%s elapsed_ms=%s origin=%s",
+                request_id,
+                request.method,
+                request.path,
+                response.status_code,
+                elapsed_ms,
+                request.headers.get("Origin", "-"),
             )
 
         return response
@@ -486,7 +533,7 @@ def create_app():
 
         g.token_claims = claims
 
-        if request.method in ("POST", "PUT", "DELETE"):
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             supplied = request.headers.get("X-CSRF-Token", "")
 
             if not supplied or not hmac.compare_digest(
