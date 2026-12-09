@@ -338,7 +338,7 @@ def create_blueprint(get_identity, bridge=None):
     Do not accept user IDs or roles from browser JSON.
     """
 
-    from flask import Blueprint, jsonify, request
+    from flask import Blueprint, current_app, jsonify, request
 
     bp = Blueprint(
         "gold_scalper_bot_bridge",
@@ -437,12 +437,24 @@ def create_blueprint(get_identity, bridge=None):
             return jsonify(fn())
 
         except BotBridgeError as exc:
+            current_app.logger.warning(
+                "WEB_BRIDGE_REJECTED method=%s path=%s status=%s reason=%s",
+                request.method,
+                request.path,
+                exc.status,
+                str(exc),
+            )
             return jsonify(
                 {"error": str(exc)}
             ), exc.status
 
         except Exception:
-            # Do not expose internal exceptions or secrets to browsers.
+            # Keep details in server logs only; never expose secrets to browsers.
+            current_app.logger.exception(
+                "WEB_BRIDGE_UNEXPECTED_FAILURE method=%s path=%s",
+                request.method,
+                request.path,
+            )
             return jsonify(
                 {"error": "The WEB-to-BOT request could not be completed."}
             ), 500
