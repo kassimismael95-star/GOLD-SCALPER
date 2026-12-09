@@ -1,6 +1,9 @@
 
 """Gold Scalper WEB API: PostgreSQL authentication + signed BOT bridge.
 
+Customer registration and sign-in do not require email verification.
+Optional email verification and resend endpoints remain available.
+
 Deploy separately from the static Vite/Cloudflare frontend.
 
 Required environment variables:
@@ -196,6 +199,7 @@ def decode_token(token: str, expected: str):
 
 
 def send_verification(email: str, code: str):
+    """Send an optional email verification code."""
     host = os.environ.get("SMTP_HOST", "").strip()
 
     if not host:
@@ -233,6 +237,7 @@ def send_verification(email: str, code: str):
 
 
 def issue_session(user):
+    """Issue a signed access token and a persisted refresh token."""
     csrf = secrets.token_urlsafe(24)
 
     access = make_token(
@@ -325,7 +330,6 @@ def create_app():
             "DATABASE_URL must contain the WEB Neon PostgreSQL connection string."
         )
 
-    # Verify database access and create required tables at startup.
     init_db()
 
     app = Flask(__name__)
@@ -335,9 +339,11 @@ def create_app():
         for value in os.environ.get("CORS_ORIGINS", "").split(",")
         if value.strip()
     ]
+
     if not configured_cors_origins:
         app.logger.warning(
-            "WEB_CORS_CONFIG_MISSING: CORS_ORIGINS is empty; browser calls from a separate frontend will be blocked."
+            "WEB_CORS_CONFIG_MISSING: CORS_ORIGINS is empty; "
+            "browser calls from a separate frontend will be blocked."
         )
     else:
         app.logger.info(
@@ -410,12 +416,13 @@ def create_app():
 
     @app.before_request
     def log_incoming_request():
-        # Safe request diagnostics: never log request bodies, credentials,
-        # Authorization headers, cookies, or query-string values.
+        # Never log request bodies, credentials, authorization headers,
+        # cookies, or query-string values.
         if request.path.startswith("/api/") or request.path == "/":
             g.web_request_id = secrets.token_hex(8)
             g.web_request_started = time.monotonic()
             origin = request.headers.get("Origin", "-")
+
             app.logger.info(
                 "WEB_HTTP_IN request_id=%s method=%s path=%s origin=%s content_length=%s",
                 g.web_request_id,
@@ -456,10 +463,21 @@ def create_app():
             )
 
         request_id = getattr(g, "web_request_id", None)
+
         if request_id:
-            started = getattr(g, "web_request_started", time.monotonic())
-            elapsed_ms = round((time.monotonic() - started) * 1000, 2)
+            started = getattr(
+                g,
+                "web_request_started",
+                time.monotonic(),
+            )
+
+            elapsed_ms = round(
+                (time.monotonic() - started) * 1000,
+                2,
+            )
+
             response.headers["X-Request-ID"] = request_id
+
             app.logger.info(
                 "WEB_HTTP_OUT request_id=%s method=%s path=%s status=%s elapsed_ms=%s origin=%s",
                 request_id,
@@ -477,7 +495,6 @@ def create_app():
         if request.method == "OPTIONS":
             return ("", 204)
 
-        # These endpoints must work without a signed-in user.
         public_paths = {
             "/",
             "/api/health",
@@ -497,7 +514,9 @@ def create_app():
         auth = request.headers.get("Authorization", "")
 
         if not auth.startswith("Bearer "):
-            return jsonify({"error": "Sign in is required."}), 401
+            return jsonify({
+                "error": "Sign in is required."
+            }), 401
 
         try:
             claims = decode_token(
@@ -524,6 +543,8 @@ def create_app():
                 "error": "Your account or session is no longer active."
             }), 401
 
+        # The database is authoritative for identity and role.
+        # Never trust role or user ID supplied in a request body.
         g.current_user = SimpleNamespace(
             id=row["id"],
             email=row["email"],
@@ -569,7 +590,6 @@ def create_app():
 
         return wrapped
 
-    # Public homepage.
     @app.get("/")
     def index():
         return jsonify({
@@ -578,7 +598,6 @@ def create_app():
             "health": "/api/health",
         })
 
-    # Public health endpoint that also checks PostgreSQL.
     @app.get("/api/health")
     def health():
         try:
@@ -600,6 +619,8 @@ def create_app():
                 "database": "unavailable",
             }), 503
 
+    # CUSTOMER REGISTRATION
+    # No SMTP or email verification prerequisite.
     @app.post("/api/auth/register")
     @public_endpoint
     def register():
@@ -635,7 +656,6 @@ def create_app():
             }), 429
 
         uid = secrets.token_hex(16)
-        code = f"{secrets.randbelow(1000000):06d}"
 
         try:
             with db() as con:
@@ -656,14 +676,12 @@ def create_app():
                          is_active, email_verified,
                          verify_hash, verify_expires, created_at)
                     VALUES (%s, %s, %s, 'customer',
-                            TRUE, FALSE, %s, %s, %s)
+                            TRUE, FALSE, NULL, NULL, %s)
                     """,
                     (
                         uid,
                         email,
                         generate_password_hash(password),
-                        token_hash(code),
-                        time.time() + VERIFY_TTL,
                         time.time(),
                     ),
                 )
@@ -673,22 +691,30 @@ def create_app():
                 "error": "An account with this email already exists."
             }), 409
 
-        try:
-            send_verification(email, code)
+        # Do not send email here.
+        # Do not delete the account because SMTP is unavailable.
+        with db() as con:
+            user = con.execute(
+                "SELECT * FROM users WHERE id = %s",
+                (uid,),
+            ).fetchone()
 
-        except Exception:
-            with db() as con:
-                con.execute(
-                    "DELETE FROM users WHERE id = %s",
-                    (uid,),
-                )
-            raise
+        if not user:
+            raise RuntimeError(
+                "The new customer account could not be loaded."
+            )
+
+        session = issue_session(user)
 
         return jsonify({
-            "verification_required": True,
-            "message": "A verification code has been sent to your email.",
+            **session,
+            "registered": True,
+            "verification_required": False,
+            "email_verification_available": True,
+            "message": "Your account has been created successfully.",
         }), 201
 
+    # OPTIONAL EMAIL VERIFICATION
     @app.post("/api/auth/verify-email")
     @public_endpoint
     def verify_email():
@@ -740,6 +766,7 @@ def create_app():
 
         return jsonify(issue_session(user))
 
+    # OPTIONAL VERIFICATION RESEND
     @app.post("/api/auth/verification/resend")
     @public_endpoint
     def resend_verification():
@@ -785,6 +812,8 @@ def create_app():
 
         return jsonify({"ok": True})
 
+    # CUSTOMER AND ADMIN LOGIN
+    # email_verified is deliberately not a login requirement.
     @app.post("/api/auth/login")
     @public_endpoint
     def login():
@@ -831,13 +860,11 @@ def create_app():
                 "error": "This account is disabled."
             }), 403
 
-        if not row["email_verified"]:
-            return jsonify({
-                "error": "Please verify your email before signing in."
-            }), 403
-
+        # No email_verified check here.
         return jsonify(issue_session(row))
 
+    # REFRESH TOKEN
+    # Email verification is not required.
     @app.post("/api/auth/refresh")
     @public_endpoint
     def refresh():
@@ -852,13 +879,16 @@ def create_app():
                 "error": "A valid refresh token is required."
             }), 401
 
+        old_hash = token_hash(old)
+
         with db() as con:
             token = con.execute(
                 """
                 SELECT * FROM refresh_tokens
                 WHERE token_hash = %s AND expires_at > %s
+                FOR UPDATE
                 """,
-                (token_hash(old), time.time()),
+                (old_hash, time.time()),
             ).fetchone()
 
             if not token:
@@ -871,19 +901,21 @@ def create_app():
                 (token["user_id"],),
             ).fetchone()
 
+            if not user or not user["is_active"]:
+                con.execute(
+                    "DELETE FROM refresh_tokens WHERE token_hash = %s",
+                    (old_hash,),
+                )
+
+                return jsonify({
+                    "error": "Account is not active."
+                }), 401
+
+            # Rotate only after validating the account.
             con.execute(
                 "DELETE FROM refresh_tokens WHERE token_hash = %s",
-                (token_hash(old),),
+                (old_hash,),
             )
-
-        if (
-            not user
-            or not user["is_active"]
-            or not user["email_verified"]
-        ):
-            return jsonify({
-                "error": "Account is not active."
-            }), 401
 
         return jsonify(issue_session(user))
 
