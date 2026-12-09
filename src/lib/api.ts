@@ -1,3 +1,4 @@
+
 export type ApiResult<T> =
   | { ok: true; data: T }
   | { ok: false; message: string };
@@ -19,17 +20,18 @@ type RefreshResult = 'refreshed' | 'invalid' | 'unavailable';
 /*
  * GOLD-SCALPER WEB API
  *
- * Static Cloudflare frontend connects directly to the
+ * Cloudflare frontend connects directly to the
  * Render WEB backend.
  *
- * IMPORTANT:
  * This is NOT the BOT service URL.
  */
 const API_BASE_URL = 'https://gold-scalper-ymvb.onrender.com';
 
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
 const REFRESH_TOKEN_KEY = 'gold_mobile_refresh_token';
+
 const REQUEST_TIMEOUT_MS = 20000;
+const TOKEN_EXPIRY_MARGIN_SECONDS = 30;
 
 const activeRequests = new Set<AbortController>();
 
@@ -39,13 +41,16 @@ let refreshPromise: Promise<RefreshResult> | null = null;
    SAFE BROWSER DIAGNOSTICS
 ========================================================= */
 
+function isBrowser(): boolean {
+  return typeof window !== 'undefined';
+}
+
 function diagnostic(
   event: string,
   details: Record<string, unknown> = {}
 ): void {
   if (!isBrowser()) return;
 
-  // Never log passwords, tokens, request bodies or secrets.
   console.info('[GOLD-SCALPER API]', {
     event,
     timestamp: new Date().toISOString(),
@@ -66,9 +71,9 @@ function diagnosticError(
   });
 }
 
-function isBrowser(): boolean {
-  return typeof window !== 'undefined';
-}
+/* =========================================================
+   STORAGE
+========================================================= */
 
 function getStorage(): Storage | null {
   if (!isBrowser()) return null;
@@ -104,13 +109,17 @@ export function saveTokens(
     typeof refreshToken !== 'string' ||
     !refreshToken.trim()
   ) {
-    throw new Error('The server returned invalid authentication tokens.');
+    throw new Error(
+      'The server returned invalid authentication tokens.'
+    );
   }
 
   const storage = getStorage();
 
   if (!storage) {
-    throw new Error('Authentication storage is unavailable.');
+    throw new Error(
+      'Authentication storage is unavailable.'
+    );
   }
 
   try {
@@ -124,14 +133,19 @@ export function saveTokens(
       // Storage may be unavailable.
     }
 
-    throw new Error('Unable to save authentication tokens on this device.');
+    throw new Error(
+      'Unable to save authentication tokens on this device.'
+    );
   }
 
   notifyAuthChanged();
 }
 
 export function setAuthTokens(tokens: AuthTokens): void {
-  saveTokens(tokens.access_token, tokens.refresh_token);
+  saveTokens(
+    tokens.access_token,
+    tokens.refresh_token
+  );
 }
 
 export function clearAuthTokens(): void {
@@ -149,6 +163,10 @@ export function clearAuthTokens(): void {
   notifyAuthChanged();
 }
 
+/* =========================================================
+   REQUEST CONTROLLERS
+========================================================= */
+
 export function abortAllRequests(): void {
   diagnostic('ABORT_ALL_REQUESTS', {
     activeRequestCount: activeRequests.size,
@@ -163,18 +181,31 @@ export function abortAllRequests(): void {
 
 function createController(): AbortController {
   const controller = new AbortController();
+
   activeRequests.add(controller);
+
   return controller;
 }
 
-function releaseController(controller: AbortController): void {
+function releaseController(
+  controller: AbortController
+): void {
   activeRequests.delete(controller);
 }
 
-function decodeJwtPayload(token: string): Record<string, unknown> | null {
+/* =========================================================
+   JWT AND CSRF HELPERS
+========================================================= */
+
+function decodeJwtPayload(
+  token: string
+): Record<string, unknown> | null {
   try {
     const parts = token.split('.');
-    if (parts.length !== 3) return null;
+
+    if (parts.length !== 3) {
+      return null;
+    }
 
     const normalized = parts[1]
       .replace(/-/g, '+')
@@ -210,6 +241,27 @@ function getCsrfToken(accessToken: string): string {
   return typeof csrf === 'string' ? csrf : '';
 }
 
+function isAccessTokenExpiring(
+  token: string
+): boolean {
+  const payload = decodeJwtPayload(token);
+  const expiry = payload?.exp;
+
+  if (typeof expiry !== 'number' || !Number.isFinite(expiry)) {
+    // Let the backend validate tokens whose expiry cannot
+    // be read locally.
+    return false;
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+
+  return expiry <= now + TOKEN_EXPIRY_MARGIN_SECONDS;
+}
+
+/* =========================================================
+   RESPONSE HELPERS
+========================================================= */
+
 function normalizeApiPath(path: string): string {
   if (typeof path !== 'string' || !path.trim()) {
     throw new Error('An API endpoint is required.');
@@ -229,21 +281,31 @@ function normalizeApiPath(path: string): string {
   return normalized;
 }
 
-function getErrorMessage(payload: unknown, fallback: string): string {
-  if (
-    typeof payload !== 'object' ||
-    payload === null ||
-    Array.isArray(payload)
-  ) {
+function isRecord(
+  value: unknown
+): value is Record<string, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
+function getErrorMessage(
+  payload: unknown,
+  fallback: string
+): string {
+  if (!isRecord(payload)) {
     return fallback;
   }
 
-  const data = payload as Record<string, unknown>;
-
   for (const key of ['error', 'message', 'msg']) {
-    const value = data[key];
+    const value = payload[key];
 
-    if (typeof value === 'string' && value.trim()) {
+    if (
+      typeof value === 'string' &&
+      value.trim()
+    ) {
       return value;
     }
   }
@@ -251,25 +313,49 @@ function getErrorMessage(payload: unknown, fallback: string): string {
   return fallback;
 }
 
-async function readResponse(response: Response): Promise<unknown> {
-  if (response.status === 204) return {};
+async function readResponse(
+  response: Response
+): Promise<unknown> {
+  if (response.status === 204) {
+    return {};
+  }
 
-  const text = await response.text();
+  const responseText = await response.text();
 
-  if (!text.trim()) return {};
+  if (!responseText.trim()) {
+    return {};
+  }
 
   try {
-    return JSON.parse(text);
+    return JSON.parse(responseText);
   } catch {
-    return { message: text };
+    return {
+      message: responseText,
+    };
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+class ApiRequestError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+
+    this.name = 'ApiRequestError';
+    this.status = status;
+  }
+}
+
+function isNetworkFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+
   return (
-    typeof value === 'object' &&
-    value !== null &&
-    !Array.isArray(value)
+    error instanceof TypeError ||
+    /fetch|network|cors|connection|temporarily unavailable/i.test(
+      error.message
+    )
   );
 }
 
@@ -278,7 +364,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 ========================================================= */
 
 async function performTokenRefresh(): Promise<RefreshResult> {
-  if (!isBrowser()) return 'unavailable';
+  if (!isBrowser()) {
+    return 'unavailable';
+  }
 
   const refreshToken = getRefreshToken();
 
@@ -286,10 +374,12 @@ async function performTokenRefresh(): Promise<RefreshResult> {
     diagnostic('TOKEN_REFRESH_SKIPPED', {
       reason: 'NO_REFRESH_TOKEN',
     });
+
     return 'invalid';
   }
 
   const endpoint = '/api/auth/refresh';
+
   const controller = createController();
 
   const timeout = window.setTimeout(
@@ -309,13 +399,16 @@ async function performTokenRefresh(): Promise<RefreshResult> {
       `${API_BASE_URL}${endpoint}`,
       {
         method: 'POST',
+
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/json',
         },
+
         body: JSON.stringify({
           refresh_token: refreshToken,
         }),
+
         signal: controller.signal,
         cache: 'no-store',
       }
@@ -331,7 +424,14 @@ async function performTokenRefresh(): Promise<RefreshResult> {
     const payload = await readResponse(response);
 
     if (!response.ok) {
-      if (response.status === 401 || response.status === 422) {
+      if (
+        response.status === 401 ||
+        response.status === 422
+      ) {
+        diagnostic('TOKEN_REFRESH_REJECTED', {
+          status: response.status,
+        });
+
         return 'invalid';
       }
 
@@ -341,7 +441,9 @@ async function performTokenRefresh(): Promise<RefreshResult> {
     if (
       !isRecord(payload) ||
       typeof payload.access_token !== 'string' ||
-      typeof payload.refresh_token !== 'string'
+      !payload.access_token.trim() ||
+      typeof payload.refresh_token !== 'string' ||
+      !payload.refresh_token.trim()
     ) {
       diagnosticError('INVALID_REFRESH_RESPONSE', {
         endpoint,
@@ -356,17 +458,18 @@ async function performTokenRefresh(): Promise<RefreshResult> {
       payload.refresh_token
     );
 
-    diagnostic('TOKEN_REFRESH_SUCCESS', { endpoint });
+    diagnostic('TOKEN_REFRESH_SUCCESS', {
+      endpoint,
+    });
 
     return 'refreshed';
   } catch (error) {
-    diagnosticError('TOKEN_REFRESH_NETWORK_FAILURE', {
+    diagnosticError('TOKEN_REFRESH_FAILURE', {
       endpoint,
       error:
         error instanceof Error
           ? error.message
-          : 'Unknown network error',
-      possibleCorsOrConnectionFailure: true,
+          : 'Unknown error',
     });
 
     return 'unavailable';
@@ -377,8 +480,12 @@ async function performTokenRefresh(): Promise<RefreshResult> {
 }
 
 async function refreshAccessToken(): Promise<RefreshResult> {
-  if (!getRefreshToken()) return 'invalid';
+  if (!getRefreshToken()) {
+    return 'invalid';
+  }
 
+  // Prevent simultaneous API requests from rotating the same
+  // refresh token more than once.
   if (!refreshPromise) {
     refreshPromise = performTokenRefresh().finally(() => {
       refreshPromise = null;
@@ -402,7 +509,9 @@ export async function api<T = any>(
   const endpoint = normalizeApiPath(path);
 
   if (!isBrowser()) {
-    throw new Error('API requests are unavailable outside the browser.');
+    throw new Error(
+      'API requests are unavailable outside the browser.'
+    );
   }
 
   const controller = createController();
@@ -438,12 +547,16 @@ export async function api<T = any>(
           reason: 'MISSING_ACCESS_TOKEN',
         });
 
-        throw new Error('Please sign in again.');
+        throw new Error(
+          'Please sign in again.'
+        );
       }
 
       headers.Authorization = `Bearer ${accessToken}`;
 
-      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      if (
+        ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)
+      ) {
         const csrf = getCsrfToken(accessToken);
 
         if (!csrf) {
@@ -467,10 +580,12 @@ export async function api<T = any>(
       {
         method,
         headers,
+
         body:
           body === undefined
             ? undefined
             : JSON.stringify(body),
+
         signal: controller.signal,
         cache: 'no-store',
       }
@@ -483,6 +598,10 @@ export async function api<T = any>(
       ok: response.ok,
     });
 
+    /*
+     * If the access token has expired, refresh it and retry
+     * the original request once.
+     */
     if (
       response.status === 401 &&
       authenticated &&
@@ -539,7 +658,10 @@ export async function api<T = any>(
         message,
       });
 
-      throw new Error(message);
+      throw new ApiRequestError(
+        message,
+        response.status
+      );
     }
 
     diagnostic('REQUEST_SUCCESS', {
@@ -557,21 +679,21 @@ export async function api<T = any>(
           method,
         });
 
-        throw new Error('The request timed out or was cancelled.');
+        throw new Error(
+          'The request timed out or was cancelled.'
+        );
       }
 
-      if (
-        error instanceof TypeError ||
-        /fetch|network|cors/i.test(error.message)
-      ) {
+      if (isNetworkFailure(error)) {
         diagnosticError('REQUEST_NETWORK_FAILURE', {
           endpoint,
           method,
           error: error.message,
+
           possibleCauses: [
             'CORS rejection',
             'Incorrect API address',
-            'Server unavailable',
+            'WEB server unavailable',
             'Network connection failure',
             'Browser blocked the request',
           ],
@@ -586,7 +708,9 @@ export async function api<T = any>(
       method,
     });
 
-    throw new Error('Cannot reach the WEB server. Please try again.');
+    throw new Error(
+      'Cannot reach the WEB server. Please try again.'
+    );
   } finally {
     window.clearTimeout(timeout);
     releaseController(controller);
@@ -598,7 +722,9 @@ export async function api<T = any>(
 ========================================================= */
 
 export async function restoreSession(): Promise<boolean> {
-  if (!isBrowser()) return false;
+  if (!isBrowser()) {
+    return false;
+  }
 
   const accessToken = getAccessToken();
   const refreshToken = getRefreshToken();
@@ -610,40 +736,125 @@ export async function restoreSession(): Promise<boolean> {
 
   if (!accessToken && !refreshToken) {
     diagnostic('SESSION_RESTORE_NO_SESSION');
+
     return false;
   }
 
-  if (refreshToken) {
-    const result = await refreshAccessToken();
+  /*
+   * If there is no access token, use the refresh token
+   * to obtain a new session.
+   */
+  if (!accessToken && refreshToken) {
+    const refreshResult = await refreshAccessToken();
 
-    if (result === 'invalid') {
+    if (refreshResult === 'invalid') {
       clearAuthTokens();
-      diagnostic('SESSION_RESTORE_INVALID');
+
+      diagnostic('SESSION_RESTORE_INVALID_REFRESH');
+
       return false;
     }
 
-    if (result === 'unavailable') {
-      diagnostic('SESSION_RESTORE_SERVER_UNAVAILABLE');
-      return Boolean(accessToken);
+    if (refreshResult === 'unavailable') {
+      diagnostic('SESSION_RESTORE_REFRESH_UNAVAILABLE');
+
+      return false;
     }
   }
 
+  /*
+   * Only refresh immediately when the existing JWT says
+   * it is expired or about to expire.
+   */
+  const currentAccessToken = getAccessToken();
+
+  if (
+    currentAccessToken &&
+    isAccessTokenExpiring(currentAccessToken)
+  ) {
+    diagnostic('SESSION_RESTORE_TOKEN_EXPIRING');
+
+    const refreshResult = await refreshAccessToken();
+
+    if (refreshResult === 'invalid') {
+      clearAuthTokens();
+
+      diagnostic('SESSION_RESTORE_INVALID_REFRESH');
+
+      return false;
+    }
+
+    if (refreshResult === 'unavailable') {
+      diagnostic('SESSION_RESTORE_REFRESH_UNAVAILABLE');
+
+      // Preserve the local session during temporary outages.
+      return Boolean(getAccessToken());
+    }
+  }
+
+  /*
+   * Validate the current session with the backend.
+   * If the access token is rejected, api() automatically
+   * attempts one refresh and retries /me.
+   */
   try {
-    await api('/api/auth/me', 'GET', undefined, true, false);
+    await api(
+      '/api/auth/me',
+      'GET',
+      undefined,
+      true,
+      true
+    );
 
     diagnostic('SESSION_RESTORE_SUCCESS');
 
     return true;
   } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message.includes('temporarily unavailable')
-    ) {
+    /*
+     * A network outage must not automatically erase
+     * the customer's saved local tokens.
+     */
+    if (isNetworkFailure(error)) {
+      diagnostic('SESSION_RESTORE_NETWORK_UNAVAILABLE');
+
       return Boolean(getAccessToken());
     }
 
-    clearAuthTokens();
+    if (
+      error instanceof Error &&
+      /temporarily unavailable|cannot reach/i.test(
+        error.message
+      )
+    ) {
+      diagnostic('SESSION_RESTORE_SERVER_UNAVAILABLE');
 
+      return Boolean(getAccessToken());
+    }
+
+    /*
+     * A rejected session or forbidden account should not
+     * be treated as an authenticated session.
+     */
+    if (
+      error instanceof ApiRequestError &&
+      (
+        error.status === 401 ||
+        error.status === 403
+      )
+    ) {
+      clearAuthTokens();
+
+      diagnostic('SESSION_RESTORE_AUTH_REJECTED', {
+        status: error.status,
+      });
+
+      return false;
+    }
+
+    /*
+     * Other unexpected failures are logged.
+     * Preserve tokens rather than deleting them blindly.
+     */
     diagnosticError('SESSION_RESTORE_FAILED', {
       error:
         error instanceof Error
@@ -651,7 +862,7 @@ export async function restoreSession(): Promise<boolean> {
           : 'Unknown error',
     });
 
-    return false;
+    return Boolean(getAccessToken());
   }
 }
 
@@ -669,13 +880,27 @@ export async function logout(): Promise<void> {
       await api(
         '/api/auth/logout',
         'POST',
-        { refresh_token: refreshToken },
+        {
+          refresh_token: refreshToken,
+        },
         true,
         false
       );
     }
+  } catch (error) {
+    diagnosticError('SERVER_LOGOUT_FAILED', {
+      error:
+        error instanceof Error
+          ? error.message
+          : 'Unknown error',
+    });
   } finally {
+    /*
+     * Always clear the local session, even when the
+     * server cannot be reached.
+     */
     clearAuthTokens();
+
     diagnostic('LOGOUT_LOCAL_SESSION_CLEARED');
   }
 }
@@ -706,7 +931,8 @@ async function resultRequest<T>(
 
       return {
         ok: false,
-        message: 'The server returned an unexpected response.',
+        message:
+          'The server returned an unexpected response.',
       };
     }
 
@@ -717,6 +943,7 @@ async function resultRequest<T>(
   } catch (error) {
     return {
       ok: false,
+
       message:
         error instanceof Error
           ? error.message
@@ -729,7 +956,12 @@ export function apiGet<T>(
   path: string,
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
-  return resultRequest('GET', path, undefined, isExpected);
+  return resultRequest(
+    'GET',
+    path,
+    undefined,
+    isExpected
+  );
 }
 
 export function apiPost<T>(
@@ -737,7 +969,12 @@ export function apiPost<T>(
   body: unknown,
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
-  return resultRequest('POST', path, body, isExpected);
+  return resultRequest(
+    'POST',
+    path,
+    body,
+    isExpected
+  );
 }
 
 export function apiPut<T>(
@@ -745,5 +982,10 @@ export function apiPut<T>(
   body: unknown,
   isExpected: (value: unknown) => value is T
 ): Promise<ApiResult<T>> {
-  return resultRequest('PUT', path, body, isExpected);
-           }
+  return resultRequest(
+    'PUT',
+    path,
+    body,
+    isExpected
+  );
+}
