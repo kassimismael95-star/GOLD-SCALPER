@@ -14,6 +14,7 @@ type Account = {
     symbol: string;
     desired_state?: string;
     actual_state?: string;
+    runtime_confirmed?: boolean;
     entries_allowed?: boolean;
     is_deleted?: boolean;
     last_seen?: string | null;
@@ -24,6 +25,8 @@ type Account = {
         equity?: number;
         open_positions_count?: number;
         entries_enabled?: boolean;
+        engine_state?: string;
+        broker_reconciled?: boolean;
         updated_at?: string;
         age_seconds?: number;
     };
@@ -34,6 +37,12 @@ type Entitlement = {
     expires_at: string | null;
     trial_uses?: number;
     trial_uses_remaining?: number;
+    trial_last_activated_at?: number | null;
+    trial_last_expires_at?: number | null;
+    trial_cooldown_until?: number | null;
+    trial_cooldown_remaining_seconds?: number;
+    trial_activation_allowed?: boolean;
+    trial_activation_block_reason?: string | null;
 };
 type Credentials = {
     label: string;
@@ -57,16 +66,12 @@ const formatTime = (value?: string | null): string => {
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
 };
 const getError = (e: unknown): string => e instanceof Error ? e.message : 'Something went wrong. Please try again.';
-const isAccountRunning = (a: Account): boolean => {
-    const actual = String(a.actual_state || '').toUpperCase();
-    if (actual === 'RUNNING' || actual === 'STARTING') return true;
-    if (actual === 'MANAGING' || actual === 'MANAGEMENT_WAITING' || actual === 'STOPPED') return false;
-    return a.desired_state === 'RUNNING' || a.telemetry?.entries_enabled === true;
-};
-const hasManagedPositions = (a: Account): boolean =>
-    Number(a.telemetry?.open_positions_count || 0) > 0 ||
-    ['MANAGING', 'MANAGEMENT_WAITING'].includes(String(a.actual_state || '').toUpperCase());
-const isAccountOperational = (a: Account): boolean => isAccountRunning(a) || hasManagedPositions(a);
+// Automatic entry routing requires an independently confirmed live engine state.
+// Desired state, saved credentials, MT5 connection, STARTING and management-only
+// supervision are deliberately NOT treated as a running trading engine.
+const isAccountRunning = (a: Account): boolean =>
+    String(a.actual_state || '').toUpperCase() === 'RUNNING' &&
+    a.runtime_confirmed === true;
 function BrandMark() {
     return <span className="brand-icon" aria-label="GOLD MOBILE EA logo"><svg viewBox="0 0 48 48" role="img" aria-hidden="true" width="30" height="30" fill="none"><path d="M24 3.5 43 14.25v19.5L24 44.5 5 33.75v-19.5L24 3.5Z" fill="#123F68" stroke="#E6BD62" strokeWidth="2"/><path d="m13 29 7-10 5 6 4-5 6 9" stroke="#FFE3A0" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/><path d="M13 34h22" stroke="#FFE3A0" strokeWidth="2.5" strokeLinecap="round"/><path d="m20 19 4-5 4 5" stroke="#E6BD62" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/></svg></span>;
 }
@@ -259,7 +264,7 @@ export default function App() {
     const hasEntitlement = Boolean(entitlement?.active && licenseUnlocked);
     const say = useCallback((text: string, ok = false) => { setNotice(text); setNoticeOk(ok); }, []);
     const routeFromAccounts = useCallback((rows: Account[]) => {
-        const runningAccount = rows.find(isAccountOperational);
+        const runningAccount = rows.find(isAccountRunning);
         if (runningAccount) {
             setSelectedId(runningAccount.id);
             setPage('home');
@@ -287,16 +292,35 @@ export default function App() {
                 setError(`Account information loaded, but license status could not be checked: ${getError(licenceResult.reason)}`);
                 if (initialRoutePendingRef.current) {
                     initialRoutePendingRef.current = false;
-                    routeFromAccounts(rows);
+                    setLicenseUnlocked(false);
+                    setLicense('');
+                    const runningAccount = rows.find(isAccountRunning);
+                    if (runningAccount) {
+                        setSelectedId(runningAccount.id);
+                        setPage('home');
+                    } else {
+                        setSelectedId(rows[0]?.id ?? null);
+                        setPage('activation');
+                    }
                 }
                 return false;
             }
             const status = licenceResult.value;
-            setEntitlement(status);
-            setLicenseUnlocked(status?.active === true);
+            setEntitlement(status); // retains authoritative licence/trial metadata in memory only
             if (initialRoutePendingRef.current) {
                 initialRoutePendingRef.current = false;
-                routeFromAccounts(rows);
+                const runningAccount = rows.find(isAccountRunning);
+                if (runningAccount) {
+                    setSelectedId(runningAccount.id);
+                    setLicenseUnlocked(status?.active === true);
+                    setPage('home');
+                } else {
+                    // Fresh gateway presentation only: never expose or prefill the old key/details.
+                    setLicenseUnlocked(false);
+                    setLicense('');
+                    setSelectedId(rows[0]?.id ?? null);
+                    setPage('activation');
+                }
             }
             return true;
         }
@@ -450,28 +474,9 @@ export default function App() {
         await waitForCommand(accountId, commandId);
         await loadData();
         if (name === 'STOP') {
-            // Re-fetch authoritative account state after confirmed STOP. If another account
-            // is still running, keep the dashboard on that account; otherwise return to activation.
-            const fresh = await api<any>('/api/accounts');
-            const rows: Account[] = Array.isArray(fresh?.accounts) ? fresh.accounts.filter((a: Account) => a && !a.is_deleted) : [];
-            setAccounts(rows);
-            const otherRunning = rows.find(a => String(a.id) !== String(accountId) && isAccountOperational(a));
-            const stoppedAccount = rows.find(a => String(a.id) === String(accountId));
-            if (otherRunning) {
-                setSelectedId(otherRunning.id);
-                setPage('home');
-            }
-            else if (stoppedAccount && hasManagedPositions(stoppedAccount)) {
-                // STOP disables entries but must not hide the dashboard while this
-                // account still has broker positions under active supervision.
-                setSelectedId(stoppedAccount.id);
-                setPage('home');
-            }
-            else {
-                setSelectedId(stoppedAccount?.id ?? rows[0]?.id ?? null);
-                setPage('activation');
-            }
-            say('STOP was confirmed. New entries are disabled; existing positions remain under position management.', true);
+            // Stay on the current page and keep the user's selected account unchanged.
+            // STOP pauses entries; the connector continues supervising existing positions.
+            say('STOP was confirmed. New entries are disabled; existing positions remain under position management. You remain in control of account selection.', true);
         }
         else if (name === 'START')
             say('START was confirmed by the BOT command service and connector.', true);
