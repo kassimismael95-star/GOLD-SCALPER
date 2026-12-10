@@ -72,6 +72,12 @@ const getError = (e: unknown): string => e instanceof Error ? e.message : 'Somet
 const isAccountRunning = (a: Account): boolean =>
     String(a.actual_state || '').toUpperCase() === 'RUNNING' &&
     a.runtime_confirmed === true;
+const hasManagedPositions = (a: Account): boolean => {
+    const count = Number(a.telemetry?.open_positions_count ?? 0);
+    return Number.isFinite(count) && count > 0;
+};
+const isAccountOperational = (a: Account): boolean =>
+    isAccountRunning(a) || hasManagedPositions(a);
 function BrandMark() {
     return <span className="brand-icon" aria-label="GOLD MOBILE EA logo"><svg viewBox="0 0 48 48" role="img" aria-hidden="true" width="30" height="30" fill="none"><path d="M24 3.5 43 14.25v19.5L24 44.5 5 33.75v-19.5L24 3.5Z" fill="#123F68" stroke="#E6BD62" strokeWidth="2"/><path d="m13 29 7-10 5 6 4-5 6 9" stroke="#FFE3A0" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/><path d="M13 34h22" stroke="#FFE3A0" strokeWidth="2.5" strokeLinecap="round"/><path d="m20 19 4-5 4 5" stroke="#E6BD62" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/></svg></span>;
 }
@@ -87,7 +93,26 @@ function Field({ label, value, onChange, type = 'text', placeholder = '', secret
     disabled?: boolean;
 }) {
     const [visible, setVisible] = useState(false);
-    return <label className="field"><span>{label}</span><div className="field-wrap"><input value={value} onChange={e => onChange(e.target.value)} type={secret ? (visible ? 'text' : 'password') : type} placeholder={placeholder} inputMode={inputMode} autoComplete={autoComplete || (secret ? 'new-password' : 'off')} disabled={disabled}/>{secret && <button type="button" className="eye" onClick={() => setVisible(v => !v)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? <EyeOff size={19}/> : <Eye size={19}/>}</button>}</div></label>;
+    const inputType = secret ? (visible ? 'text' : 'password') : type;
+    return <label className="field">
+      <span>{label}</span>
+      <div className="field-wrap">
+        <input
+          type={inputType}
+          value={value ?? ''}
+          onChange={event => onChange(event.currentTarget.value)}
+          placeholder={placeholder}
+          inputMode={inputMode}
+          autoComplete={autoComplete || (secret ? 'current-password' : 'off')}
+          autoCapitalize={label.toUpperCase().includes('LICENSE') ? 'characters' : 'off'}
+          autoCorrect="off"
+          spellCheck={false}
+          enterKeyHint="done"
+          disabled={disabled}
+        />
+        {secret && <button type="button" className="eye" onClick={() => setVisible(current => !current)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? <EyeOff size={19}/> : <Eye size={19}/>}</button>}
+      </div>
+    </label>;
 }
 function Message({ text, ok = false }: {
     text: string;
@@ -239,7 +264,25 @@ function Info({ label, value }: {
     label: string;
     value: string;
 }) { return <div className="info-row"><span>{label}</span><b>{value}</b></div>; }
-export default function App() {
+class AppRenderBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
+    state = { failed: false };
+    static getDerivedStateFromError() { return { failed: true }; }
+    componentDidCatch(error: Error) {
+        // Keep the diagnostic in the browser console without exposing account data.
+        console.error('GOLD MOBILE EA render failure:', error);
+    }
+    render() {
+        if (this.state.failed) {
+            return <main className="app-frame" role="alert" style={{ minHeight: '100dvh', padding: 24, color: '#f4f7fb', background: '#071c2b' }}>
+                <h1>GOLD MOBILE EA could not display this screen</h1>
+                <p>Please reload the app. Your licence and account records have not been changed by this display error.</p>
+            </main>;
+        }
+        return this.props.children;
+    }
+}
+
+function AppContent() {
     const [authenticated, setAuthenticated] = useState(false);
     const [checking, setChecking] = useState(true);
     const [page, setPage] = useState<Page>('activation');
@@ -582,4 +625,9 @@ export default function App() {
     else
         setPage('activation'); }}><House /><span>Home</span></button><button className={page === 'activation' ? 'active' : ''} onClick={() => setPage('activation')}><Plug /><span>Activation</span></button><button className={page === 'settings' ? 'active' : ''} onClick={() => setPage('settings')}><Settings /><span>Settings</span></button><div className="nav-brand">GOLD MOBILE EA</div></nav>
   </div>;
+}
+
+
+export default function App() {
+    return <AppRenderBoundary><AppContent /></AppRenderBoundary>;
 }
