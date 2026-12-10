@@ -1,3 +1,4 @@
+
 import React, {
   useCallback,
   useEffect,
@@ -99,18 +100,6 @@ const DEFAULT_CREDENTIALS: Credentials = {
   symbol: 'XAUUSD',
   password: '',
 };
-
-/*
- * A bot is considered running only when the account's actual execution
- * state or its live entries telemetry confirms it.
- *
- * entries_allowed is deliberately excluded because permission to trade
- * does not prove that the bot is currently running.
- */
-const isAccountRunning = (account: Account): boolean =>
-  account.desired_state === 'RUNNING' ||
-  account.actual_state === 'RUNNING' ||
-  account.telemetry?.entries_enabled === true;
 
 const money = (value: unknown): string => {
   if (value === null || value === undefined || value === '') {
@@ -722,10 +711,6 @@ export default function App() {
   // Prevent polling and manual refreshes from overlapping.
   const loadingRef = useRef(false);
 
-  // Only the first successful login/session restoration controls the
-  // initial route. Background polling must never redirect the user.
-  const initialRoutePendingRef = useRef(false);
-
   const selected = useMemo(
     () =>
       accounts.find(
@@ -746,13 +731,9 @@ export default function App() {
   }, []);
 
   /*
-   * Load account and licence information independently.
-   *
-   * On initial login only:
-   * - A running account takes the user to the dashboard.
-   * - No running account takes the user to activation.
-   *
-   * Normal polling and manual refresh do not change the current page.
+   * Account data and license data are handled separately.
+   * A temporary license-status failure must not erase already loaded
+   * account information, and overlapping refreshes are prevented.
    */
   const loadData = useCallback(async (): Promise<boolean> => {
     if (!authenticated || loadingRef.current) {
@@ -799,11 +780,6 @@ export default function App() {
         return rows[0]?.id ?? null;
       });
 
-      /*
-       * If the licence-status request fails, account information can
-       * still determine the initial route. We do not assume that a
-       * licence is active when the server cannot confirm its status.
-       */
       if (licenceResult.status === 'rejected') {
         setError(
           `Account information loaded, but license status could not be checked: ${getError(
@@ -811,59 +787,31 @@ export default function App() {
           )}`
         );
 
-        if (initialRoutePendingRef.current) {
-          initialRoutePendingRef.current = false;
-
-          const runningAccount = rows.find(isAccountRunning);
-
-          if (runningAccount) {
-            setSelectedId(runningAccount.id);
-            setPage('home');
-          } else {
-            setPage('activation');
-          }
-        }
-
         return false;
       }
 
       const licence = licenceResult.value;
-
       setEntitlement(licence);
 
       if (licence?.active === true) {
         setLicenseUnlocked(true);
-      } else {
-        setLicenseUnlocked(false);
-      }
 
-      if (initialRoutePendingRef.current) {
-        initialRoutePendingRef.current = false;
-
-        const runningAccount = rows.find(isAccountRunning);
+        const runningAccount = rows.find(
+          (account) => account.desired_state === 'RUNNING'
+        );
 
         if (runningAccount) {
           setSelectedId(runningAccount.id);
           setPage('home');
-        } else {
-          setPage('activation');
         }
+      } else {
+        setLicenseUnlocked(false);
+        setPage('activation');
       }
 
       return true;
     } catch (requestError) {
       setError(getError(requestError));
-
-      /*
-       * If account loading itself fails, there is no reliable account
-       * state on which to base a dashboard redirect. Keep the user on
-       * activation and let them refresh.
-       */
-      if (initialRoutePendingRef.current) {
-        initialRoutePendingRef.current = false;
-        setPage('activation');
-      }
-
       return false;
     } finally {
       loadingRef.current = false;
@@ -871,10 +819,6 @@ export default function App() {
     }
   }, [authenticated]);
 
-  /*
-   * Restore an existing login session.
-   * Mark the first account/licence load as responsible for routing.
-   */
   useEffect(() => {
     let alive = true;
 
@@ -883,10 +827,6 @@ export default function App() {
         const valid = await restoreSession();
 
         if (alive) {
-          if (valid) {
-            initialRoutePendingRef.current = true;
-          }
-
           setAuthenticated(valid);
         }
       } catch {
@@ -911,10 +851,6 @@ export default function App() {
     }
   }, [authenticated, loadData]);
 
-  /*
-   * Background polling updates information but does not decide which
-   * page the user should see.
-   */
   useEffect(() => {
     if (!authenticated) return;
 
@@ -962,36 +898,22 @@ export default function App() {
     }
   };
 
-  /*
-   * After a licence activation, inspect the real account states again.
-   *
-   * A running account opens the dashboard.
-   * If no account is running, activation remains visible so the user
-   * can use the same key or enter a different authorized key.
-   *
-   * The MT5 setup section remains available when the licence is active.
-   */
   const navigateAfterEntitlement = async () => {
     const result = await api<any>('/api/accounts');
 
     const rows: Account[] = Array.isArray(result?.accounts)
       ? result.accounts.filter(
-          (account: Account) =>
-            account &&
-            !account.is_deleted &&
-            account.id !== undefined
+          (account: Account) => account && !account.is_deleted
         )
       : [];
 
     setAccounts(rows);
 
-    const runningAccount = rows.find(isAccountRunning);
-
-    if (runningAccount) {
-      setSelectedId(runningAccount.id);
+    if (rows.length > 0) {
+      setSelectedId(rows[0].id);
       setPage('home');
     } else {
-      setSelectedId(rows[0]?.id ?? null);
+      setSelectedId(null);
       setPage('activation');
     }
   };
@@ -1257,59 +1179,6 @@ export default function App() {
       );
 
       await waitForCommand(accountId, commandId);
-
-      /*
-       * Reload the accounts after the broker/connector confirms the
-       * command. Do not assume the command itself proves the new state.
-       */
-      const refreshed = await api<any>('/api/accounts');
-
-      const rows: Account[] = Array.isArray(refreshed?.accounts)
-        ? refreshed.accounts.filter(
-            (account: Account) =>
-              account &&
-              !account.is_deleted &&
-              account.id !== undefined
-          )
-        : [];
-
-      setAccounts(rows);
-
-      const runningAccounts = rows.filter(isAccountRunning);
-
-      if (name === 'STOP') {
-        if (runningAccounts.length > 0) {
-          const nextAccount =
-            runningAccounts.find(
-              (account) =>
-                String(account.id) !== String(accountId)
-            ) || runningAccounts[0];
-
-          setSelectedId(nextAccount.id);
-          setPage('home');
-        } else {
-          setSelectedId(
-            rows.find(
-              (account) => String(account.id) === String(accountId)
-            )?.id ?? rows[0]?.id ?? null
-          );
-
-          setPage('activation');
-        }
-      } else {
-        const refreshedSelected = rows.find(
-          (account) => String(account.id) === String(accountId)
-        );
-
-        if (refreshedSelected) {
-          setSelectedId(refreshedSelected.id);
-        }
-      }
-
-      /*
-       * Refresh licence and account telemetry after the command.
-       * This refresh does not perform initial-login routing.
-       */
       await loadData();
 
       if (name === 'START') {
@@ -1318,17 +1187,10 @@ export default function App() {
           true
         );
       } else if (name === 'STOP') {
-        if (runningAccounts.length > 0) {
-          say(
-            'STOP was confirmed. Another running MT5 account is now selected.',
-            true
-          );
-        } else {
-          say(
-            'STOP was confirmed. No running MT5 account was found. The licence panel is now available.',
-            true
-          );
-        }
+        say(
+          'STOP was confirmed. New entries are disabled; existing positions remain under position management.',
+          true
+        );
       } else if (name === 'CLOSE_ALL') {
         say(
           'CLOSE ALL was confirmed by the execution service. Check the latest broker position report.',
@@ -1348,8 +1210,6 @@ export default function App() {
     run('logout', async () => {
       await logout();
 
-      initialRoutePendingRef.current = false;
-
       setAuthenticated(false);
       setAccounts([]);
       setEntitlement(null);
@@ -1358,12 +1218,9 @@ export default function App() {
       setPage('activation');
       setNotice('');
       setError('');
-      setLicense('');
     });
 
   const handlePasswordChanged = () => {
-    initialRoutePendingRef.current = false;
-
     setAuthNotice(
       'Your password was changed successfully. Sign in using your new password.'
     );
@@ -1405,10 +1262,6 @@ export default function App() {
           initialNotice={authNotice}
           onAuthed={() => {
             setAuthNotice('');
-
-            // The first account check after this login decides the page.
-            initialRoutePendingRef.current = true;
-
             setAuthenticated(true);
             setPage('activation');
           }}
@@ -1429,10 +1282,10 @@ export default function App() {
       selected?.entries_allowed
   );
 
-  /*
-   * Permission to trade is not proof of a running bot.
-   */
-  const running = selected ? isAccountRunning(selected) : false;
+  const running = Boolean(
+    selected?.desired_state === 'RUNNING' ||
+      entriesEnabled
+  );
 
   const botStatus = running
     ? entriesEnabled
@@ -1514,7 +1367,7 @@ export default function App() {
                 </div>
               </div>
 
-              {hasEntitlement && (
+              {hasEntitlement ? (
                 <>
                   <div className="license-meta">
                     <span>STATUS</span>
@@ -1534,43 +1387,37 @@ export default function App() {
                     </div>
                   )}
 
+                  <Button
+                    onClick={() => setPage('home')}
+                    icon={<CheckCircle2 size={18} />}
+                  >
+                    Continue to MT5 Setup
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Field
+                    label="LICENSE KEY"
+                    value={license}
+                    onChange={setLicense}
+                    placeholder="Enter your license key"
+                  />
+
+                  <Button
+                    busy={busyAction === 'license'}
+                    disabled={Boolean(busyAction)}
+                    onClick={() => void activateLicense()}
+                    icon={<KeyRound size={18} />}
+                  >
+                    Activate / Continue
+                  </Button>
+
                   <p className="muted small">
-                    You can use your current licence again or enter another
-                    authorized licence key below.
+                    Your licence is verified by the server. Only authorized
+                    licence codes can be activated.
                   </p>
                 </>
               )}
-
-              <Field
-                label={
-                  hasEntitlement
-                    ? 'ENTER ANOTHER LICENSE KEY'
-                    : 'LICENSE KEY'
-                }
-                value={license}
-                onChange={setLicense}
-                placeholder={
-                  hasEntitlement
-                    ? 'Enter the same or another authorized license key'
-                    : 'Enter your license key'
-                }
-              />
-
-              <Button
-                busy={busyAction === 'license'}
-                disabled={Boolean(busyAction)}
-                onClick={() => void activateLicense()}
-                icon={<KeyRound size={18} />}
-              >
-                {hasEntitlement
-                  ? 'Activate Another Licence'
-                  : 'Activate / Continue'}
-              </Button>
-
-              <p className="muted small">
-                Your licence is verified by the server. Only authorized
-                licence codes can be activated.
-              </p>
             </div>
 
             {hasEntitlement && (
@@ -2091,4 +1938,4 @@ export default function App() {
       </nav>
     </div>
   );
-            }
+  }
