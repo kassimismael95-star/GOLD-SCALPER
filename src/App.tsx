@@ -595,7 +595,7 @@ function AppContent() {
         <div className={`panel license-panel ${hasEntitlement ? 'active' : ''}`}>
           <div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h2>{hasEntitlement ? 'License Active' : 'Enter License Key'}</h2><p className="muted">{hasEntitlement ? `Your ${entitlement?.code || 'license'} is active.` : 'Enter your VIP key or trial key.'}</p></div></div>
           {hasEntitlement && <div className="license-meta"><span>STATUS</span><b>ACTIVE</b><span>LICENSE</span><b>{entitlement?.code || 'ACTIVE'}</b><span>EXPIRES</span><b>{formatTime(entitlement?.expires_at)}</b></div>}
-          {hasEntitlement && entitlement?.trial_uses_remaining !== undefined && <div className="license-meta"><span>TRIAL USES REMAINING</span><b>{entitlement.trial_uses_remaining}</b></div>}
+          {hasEntitlement && String(entitlement?.code || '').trim().toUpperCase() === 'BOSSMODE01D' && entitlement?.trial_uses_remaining !== undefined && <div className="license-meta"><span>TRIAL USES REMAINING</span><b>{entitlement.trial_uses_remaining}</b></div>}
           {/* Always show the code field, including when another licence is active. */}
           <Field label={hasEntitlement ? 'ENTER ANOTHER LICENSE KEY' : 'LICENSE KEY'} value={license} onChange={setLicense} placeholder="Enter your license key"/>
           <Button busy={busyAction === 'license'} disabled={Boolean(busyAction)} onClick={() => void activateLicense()} icon={<KeyRound size={18}/>}>{hasEntitlement ? 'Activate Another Licence' : 'Activate / Continue'}</Button>
