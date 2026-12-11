@@ -463,8 +463,9 @@ def create_blueprint(get_identity, bridge=None):
         def run():
             actor, _role, _active = identity()
             result = dict(call("GET", "/api/v1/web/users/%s/entitlement" % _safe_segment(actor)))
-            if "expires_at" in result:
-                result["expires_at"] = _iso_timestamp(result.get("expires_at"))
+            for key in ("expires_at", "trial_last_activated_at", "trial_last_expires_at", "trial_cooldown_until"):
+                if key in result:
+                    result[key] = _iso_timestamp(result.get(key))
             return result
         return respond(run)
 
@@ -484,12 +485,29 @@ def create_blueprint(get_identity, bridge=None):
             )
             if len(activation_id) > 200 or re.search(r"[\r\n]", activation_id):
                 raise BotBridgeError(400, "Invalid activation identifier.")
-            result = dict(client.request(
-                "POST", "/api/v1/web/users/%s/licence/activate" % _safe_segment(actor),
-                actor, role, {"code": code, "activation_id": activation_id},
-            ))
-            if "expires_at" in result:
-                result["expires_at"] = _iso_timestamp(result.get("expires_at"))
+            # Reuse the exact same activation_id for every attempt. The BOT persists
+            # activation_requests under (user_id, activation_id), making a lost
+            # response safe to retry without consuming another licence/trial use.
+            payload = {"code": code, "activation_id": activation_id}
+            last_error = None
+            for attempt in range(3):
+                try:
+                    result = dict(client.request(
+                        "POST", "/api/v1/web/users/%s/licence/activate" % _safe_segment(actor),
+                        actor, role, payload,
+                    ))
+                    last_error = None
+                    break
+                except BotBridgeError as exc:
+                    last_error = exc
+                    if exc.status not in (429, 500, 502, 503, 504) or attempt >= 2:
+                        raise
+                    time.sleep(0.20 * (2 ** attempt))
+            if last_error is not None:
+                raise last_error
+            for key in ("expires_at", "trial_last_activated_at", "trial_last_expires_at", "trial_cooldown_until"):
+                if key in result:
+                    result[key] = _iso_timestamp(result.get(key))
             return result
         return respond(run)
 
@@ -714,6 +732,15 @@ def create_blueprint(get_identity, bridge=None):
         def run():
             require_admin()
             return call("GET", "/api/v1/web/admin/workers")
+        return respond(run)
+
+    @bp.get("/api/admin/connectors")
+    def admin_connectors():
+        def run():
+            # Server-side role check uses the trusted identity returned by app.py;
+            # no browser-supplied email or role is accepted.
+            require_admin()
+            return call("GET", "/api/v1/web/admin/connectors")
         return respond(run)
 
     @bp.get("/api/admin/audit")
