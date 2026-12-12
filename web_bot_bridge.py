@@ -22,7 +22,6 @@ import datetime as _dt
 import hashlib
 import hmac
 import json
-import logging
 import math
 import os
 import re
@@ -231,7 +230,7 @@ class BotBridge:
         except (URLError, TimeoutError, OSError) as exc:
             # Keep the customer-facing response generic, but preserve the concrete
             # upstream failure in the WEB server logs for operator diagnosis.
-            logging.getLogger("gold_scalper.web_bot_bridge").warning(
+            current_app.logger.warning(
                 "BOT_UPSTREAM_UNAVAILABLE method=%s path=%s error_type=%s error=%s",
                 method, path, type(exc).__name__, str(exc)[:300],
             )
@@ -522,7 +521,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             # deduplication and provider credentials. It is invoked only after BOT
             # confirms successful activation; repeated idempotent activations are
             # safe because the callback must enforce a unique user/activation key.
-            if result.get("active") is True and callable(on_licence_activated):
+            if callable(on_licence_activated):
                 try:
                     on_licence_activated(actor, code, activation_id, result)
                 except Exception:
@@ -652,7 +651,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
         def run():
             data = _json_object()
             command = str(data.get("command") or data.get("type") or "").strip().upper()
-            allowed = {"START", "STOP", "CLOSE_ALL", "RESET"}
+            allowed = {"START", "STOP", "CLOSE_ALL", "EMERGENCY_STOP", "RESET"}
             if command not in allowed:
                 raise BotBridgeError(400, "Unsupported account command.")
             actor, role, active = identity()
@@ -671,7 +670,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             result["broker_confirmed"] = _command_broker_confirmed(upstream_status)
             if command == "START":
                 result["desired_state"] = "RUNNING"
-            elif command == "STOP":
+            elif command in ("STOP", "EMERGENCY_STOP"):
                 result["desired_state"] = "STOPPED"
             # Deliberately do not set actual_state/runtime_confirmed here.
             return result
@@ -767,24 +766,6 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             return call("GET", "/api/v1/web/admin/connectors")
         return respond(run)
 
-    @bp.get("/api/admin/workers/<worker_id>/logs")
-    def admin_worker_logs(worker_id):
-        def run():
-            require_admin()
-            try:
-                limit = max(1, min(500, int(request.args.get("limit", "200"))))
-            except (TypeError, ValueError):
-                limit = 200
-            query = {"limit": str(limit)}
-            before = request.args.get("before")
-            if before:
-                query["before"] = before[:32]
-            before_id = request.args.get("before_id")
-            if before_id:
-                query["before_id"] = before_id[:64]
-            return call("GET", "/api/v1/web/admin/workers/%s/logs" % _safe_segment(worker_id), query=query)
-        return respond(run)
-
     @bp.get("/api/admin/audit")
     def admin_audit():
         def run():
@@ -820,7 +801,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             require_admin()
             data = _json_object()
             command = str(data.get("type") or "").strip().upper()
-            allowed = {"START", "STOP", "CLOSE_ALL", "RESET"}
+            allowed = {"START", "STOP", "CLOSE_ALL", "EMERGENCY_STOP", "RESET"}
             if command not in allowed:
                 raise BotBridgeError(400, "Unsupported account command.")
             return call(
