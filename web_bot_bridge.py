@@ -369,7 +369,7 @@ def _json_object():
 # Flask blueprint
 # ---------------------------------------------------------------------
 
-def create_blueprint(get_identity, bridge=None):
+def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
     """Create WEB-compatible routes backed by the BOT API.
 
     get_identity() must return a trusted identity dictionary. Browser-supplied
@@ -517,6 +517,13 @@ def create_blueprint(get_identity, bridge=None):
                     time.sleep(0.20 * (2 ** attempt))
             if last_error is not None:
                 raise last_error
+            # Notify only after the BOT has confirmed the licence activation.
+            # The WEB callback owns its durable per-user deduplication/outbox.
+            if callable(on_licence_activated) and result.get("active"):
+                try:
+                    on_licence_activated(actor, code, activation_id, result)
+                except Exception:
+                    current_app.logger.exception("LICENCE_ACTIVATION_NOTIFICATION_ENQUEUE_FAILED user_id=%s", actor)
             for key in ("expires_at", "trial_last_activated_at", "trial_last_expires_at", "trial_cooldown_until"):
                 if key in result:
                     result[key] = _iso_timestamp(result.get(key))
@@ -753,6 +760,20 @@ def create_blueprint(get_identity, bridge=None):
             # no browser-supplied email or role is accepted.
             require_admin()
             return call("GET", "/api/v1/web/admin/connectors")
+        return respond(run)
+
+    @bp.get("/api/admin/connectors/<worker_id>/logs")
+    def admin_connector_logs(worker_id):
+        def run():
+            require_admin()
+            limit = request.args.get("limit", "200")
+            before_ts = request.args.get("before_ts")
+            before_id = request.args.get("before_id")
+            query = {"limit": limit}
+            if before_ts is not None and before_id:
+                query["before_ts"] = before_ts
+                query["before_id"] = before_id
+            return call("GET", "/api/v1/web/admin/workers/%s/logs" % _safe_segment(worker_id), query=query)
         return respond(run)
 
     @bp.get("/api/admin/audit")
