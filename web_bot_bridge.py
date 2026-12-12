@@ -406,9 +406,15 @@ def create_blueprint(get_identity, bridge=None):
 
     def ensure_user(actor, role, active=True):
         if role == "customer":
+            # Email is taken only from the trusted server-side identity provider callback.
+            try:
+                trusted = get_identity() or {}
+                email = str(trusted.get("email") or trusted.get("email_address") or "").strip().lower()[:320] or None
+            except Exception:
+                email = None
             client.request(
                 "POST", "/api/v1/web/users/sync", "web-bridge-service", "admin",
-                {"user_id": actor, "is_active": bool(active)},
+                {"user_id": actor, "is_active": bool(active), "email": email},
             )
 
     def call(method, path, payload=None, query=None):
@@ -755,6 +761,21 @@ def create_blueprint(get_identity, bridge=None):
         def run():
             require_admin()
             return call("GET", "/api/v1/web/admin/entitlements")
+        return respond(run)
+
+    @bp.post("/api/admin/licence-users/<user_id>/<code>/access")
+    def admin_licence_user_access(user_id, code):
+        def run():
+            require_admin()
+            data = _json_object()
+            allowed = data.get("allowed")
+            if not isinstance(allowed, bool):
+                raise BotBridgeError(400, "The allowed field must be true or false.")
+            safe_code = str(code or "").upper()
+            if safe_code not in {"BOSSMODE98", "BOSSMODE99", "BOSSMODE01D"}:
+                raise BotBridgeError(400, "Unknown licence code.")
+            return call("POST", "/api/v1/web/admin/entitlements/%s/%s/access" %
+                        (_safe_segment(user_id), _safe_segment(safe_code)), {"allowed": allowed})
         return respond(run)
 
     @bp.post("/api/admin/accounts/<account_id>/commands")
