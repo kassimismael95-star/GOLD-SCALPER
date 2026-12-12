@@ -228,6 +228,12 @@ class BotBridge:
         except BotBridgeError:
             raise
         except (URLError, TimeoutError, OSError) as exc:
+            # Keep the customer-facing response generic, but preserve the concrete
+            # upstream failure in the WEB server logs for operator diagnosis.
+            current_app.logger.warning(
+                "BOT_UPSTREAM_UNAVAILABLE method=%s path=%s error_type=%s error=%s",
+                method, path, type(exc).__name__, str(exc)[:300],
+            )
             raise BotBridgeError(502, "BOT service is temporarily unavailable.") from exc
         except Exception as exc:
             raise BotBridgeError(502, "BOT communication failed.") from exc
