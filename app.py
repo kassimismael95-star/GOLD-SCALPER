@@ -20,9 +20,13 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import smtplib
+import threading
 import time
+import urllib.error
+import urllib.request
 
 from contextlib import contextmanager
 from email.message import EmailMessage
@@ -48,6 +52,44 @@ JWT_SECRET = os.environ.get("WEB_JWT_SECRET", "")
 ACCESS_TTL = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900"))
 REFRESH_TTL = int(os.environ.get("REFRESH_TOKEN_TTL_SECONDS", "2592000"))
 VERIFY_TTL = int(os.environ.get("EMAIL_CODE_TTL_SECONDS", "900"))
+
+
+# WhatsApp Cloud API notification configuration. Notifications are deliberately
+# asynchronous and never form part of the licence-activation success path.
+WHATSAPP_ENABLED = os.environ.get("WHATSAPP_ENABLED", "false").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+WHATSAPP_ACCESS_TOKEN = os.environ.get("WHATSAPP_ACCESS_TOKEN", "").strip()
+WHATSAPP_PHONE_NUMBER_ID = os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+WHATSAPP_TEMPLATE_NAME = os.environ.get(
+    "WHATSAPP_TEMPLATE_NAME", "gold_scalper_licence_activated"
+).strip()
+WHATSAPP_TEMPLATE_LANGUAGE = os.environ.get(
+    "WHATSAPP_TEMPLATE_LANGUAGE", "en_US"
+).strip()
+WHATSAPP_RECIPIENT = (
+    os.environ.get("WHATSAPP_RECIPIENT")
+    or os.environ.get("WHATSAPP_TO")
+    or "256767088554"
+).strip()
+WHATSAPP_GRAPH_VERSION = os.environ.get(
+    "WHATSAPP_GRAPH_VERSION", "v23.0"
+).strip()
+try:
+    WHATSAPP_POLL_SECONDS = max(
+        2, min(int(os.environ.get("WHATSAPP_POLL_SECONDS", "10")), 300)
+    )
+except (TypeError, ValueError):
+    WHATSAPP_POLL_SECONDS = 10
+try:
+    WHATSAPP_MAX_ATTEMPTS = max(
+        1, min(int(os.environ.get("WHATSAPP_MAX_ATTEMPTS", "8")), 20)
+    )
+except (TypeError, ValueError):
+    WHATSAPP_MAX_ATTEMPTS = 8
+
+_whatsapp_worker_started = False
+_whatsapp_worker_lock = threading.Lock()
 
 
 def b64u(raw: bytes) -> str:
@@ -95,6 +137,44 @@ def init_db():
             )
         """)
 
+        # Additive migration: existing WEB users remain valid and default to
+        # receiving activation notices until an administrator disables eligibility.
+        con.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS notification_eligible BOOLEAN NOT NULL DEFAULT TRUE
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS whatsapp_notification_outbox (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                activation_id TEXT NOT NULL,
+                recipient TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '',
+                licence_code TEXT,
+                template_name TEXT NOT NULL,
+                template_language TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'sending', 'sent', 'failed', 'skipped')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+                locked_at DOUBLE PRECISION,
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL,
+                sent_at DOUBLE PRECISION,
+                last_error TEXT,
+                UNIQUE (user_id, activation_id)
+            )
+        """)
+        con.execute("""
+            CREATE INDEX IF NOT EXISTS ix_whatsapp_outbox_due
+            ON whatsapp_notification_outbox(status, next_attempt_at, created_at)
+        """)
+        con.execute("""
+            CREATE INDEX IF NOT EXISTS ix_whatsapp_outbox_user
+            ON whatsapp_notification_outbox(user_id, created_at DESC)
+        """)
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS refresh_tokens (
                 token_hash TEXT PRIMARY KEY,
@@ -120,6 +200,312 @@ def init_db():
             CREATE INDEX IF NOT EXISTS ix_refresh_tokens_user
             ON refresh_tokens(user_id)
         """)
+
+
+
+def _whatsapp_is_configured() -> bool:
+    return bool(
+        WHATSAPP_ENABLED
+        and WHATSAPP_ACCESS_TOKEN
+        and WHATSAPP_PHONE_NUMBER_ID
+        and WHATSAPP_TEMPLATE_NAME
+        and WHATSAPP_TEMPLATE_LANGUAGE
+        and WHATSAPP_RECIPIENT
+    )
+
+
+def enqueue_licence_activation_notification(
+    user_id: str,
+    code: str,
+    activation_id: str,
+    result: dict,
+) -> None:
+    """Persist one notification after the BOT has confirmed activation.
+
+    This function performs no network request. The unique (user_id,
+    activation_id) key makes retries of the same BOT activation idempotent.
+    """
+    del result  # The BOT response is intentionally not persisted.
+    now = time.time()
+    with db() as con:
+        user = con.execute(
+            """
+            SELECT email, notification_eligible
+            FROM users
+            WHERE id = %s AND is_active = TRUE
+            """,
+            (str(user_id),),
+        ).fetchone()
+
+        if not user or not bool(user["notification_eligible"]):
+            return
+
+        if not WHATSAPP_RECIPIENT:
+            return
+
+        con.execute(
+            """
+            INSERT INTO whatsapp_notification_outbox
+                (user_id, activation_id, recipient, email, licence_code,
+                 template_name, template_language, status,
+                 attempts, next_attempt_at, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending', 0, %s, %s, %s)
+            ON CONFLICT (user_id, activation_id) DO NOTHING
+            """,
+            (
+                str(user_id),
+                str(activation_id),
+                WHATSAPP_RECIPIENT,
+                str(user["email"] or ""),
+                str(code),
+                WHATSAPP_TEMPLATE_NAME,
+                WHATSAPP_TEMPLATE_LANGUAGE,
+                now,
+                now,
+                now,
+            ),
+        )
+
+
+def _send_whatsapp_template(row: dict) -> None:
+    """Send a single approved WhatsApp Cloud API template message."""
+    if not _whatsapp_is_configured():
+        raise RuntimeError(
+            "WhatsApp is not enabled or its Cloud API credentials are incomplete."
+        )
+
+    recipient = re.sub(r"[^0-9]", "", str(row["recipient"] or ""))
+    if not recipient:
+        raise RuntimeError("WhatsApp recipient number is invalid.")
+
+    version = WHATSAPP_GRAPH_VERSION.strip()
+    if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)?", version):
+        raise RuntimeError("WHATSAPP_GRAPH_VERSION is invalid.")
+
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": recipient,
+        "type": "template",
+        "template": {
+            "name": str(row["template_name"]),
+            "language": {"code": str(row["template_language"])},
+            "components": [{
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": str(row["email"] or "-")[:320]},
+                    {"type": "text", "text": str(row["licence_code"] or "-")[:100]},
+                ],
+            }],
+        },
+    }
+    raw = json.dumps(
+        payload, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    url = (
+        f"https://graph.facebook.com/{version}/"
+        f"{WHATSAPP_PHONE_NUMBER_ID}/messages"
+    )
+    req = urllib.request.Request(
+        url,
+        data=raw,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            body = response.read(65536)
+            if response.status < 200 or response.status >= 300:
+                raise RuntimeError(
+                    f"WhatsApp Cloud API returned HTTP {response.status}."
+                )
+            if body:
+                parsed = json.loads(body.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise RuntimeError("WhatsApp returned an invalid response.")
+    except urllib.error.HTTPError as exc:
+        # Do not log or expose the access token or request payload.
+        try:
+            body = exc.read(4096).decode("utf-8", "replace")
+            parsed = json.loads(body)
+            detail = (
+                parsed.get("error", {}).get("message")
+                if isinstance(parsed, dict)
+                and isinstance(parsed.get("error"), dict)
+                else ""
+            )
+        except Exception:
+            detail = ""
+        raise RuntimeError(
+            f"WhatsApp Cloud API HTTP {exc.code}: {str(detail)[:300]}"
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(
+            f"WhatsApp Cloud API connection failed: {type(exc).__name__}"
+        ) from exc
+
+
+def _claim_whatsapp_notification():
+    """Atomically claim one due row; safe when multiple WEB workers are running."""
+    now = time.time()
+    stale_before = now - 300
+    with db() as con:
+        row = con.execute(
+            """
+            SELECT n.*, u.notification_eligible
+            FROM whatsapp_notification_outbox n
+            JOIN users u ON u.id = n.user_id
+            WHERE (
+                (n.status = 'pending' AND n.next_attempt_at <= %s)
+                OR (n.status = 'sending' AND n.locked_at IS NOT NULL AND n.locked_at <= %s)
+            )
+            ORDER BY n.created_at ASC
+            LIMIT 1
+            FOR UPDATE OF n SKIP LOCKED
+            """,
+            (now, stale_before),
+        ).fetchone()
+
+        if not row:
+            return None
+
+        if not bool(row["notification_eligible"]):
+            con.execute(
+                """
+                UPDATE whatsapp_notification_outbox
+                SET status = 'skipped', licence_code = NULL,
+                    locked_at = NULL, updated_at = %s,
+                    last_error = 'Notification eligibility disabled by administrator.'
+                WHERE id = %s
+                """,
+                (now, row["id"]),
+            )
+            return {"_skipped": True}
+
+        con.execute(
+            """
+            UPDATE whatsapp_notification_outbox
+            SET status = 'sending',
+                attempts = attempts + 1,
+                locked_at = %s,
+                updated_at = %s
+            WHERE id = %s
+            """,
+            (now, now, row["id"]),
+        )
+        claimed = dict(row)
+        claimed["attempts"] = int(row["attempts"]) + 1
+        return claimed
+
+
+def _process_whatsapp_notification(app) -> bool:
+    row = _claim_whatsapp_notification()
+    if not row:
+        return False
+    if row.get("_skipped"):
+        app.logger.info(
+            "WHATSAPP_NOTIFICATION_SKIPPED notification_id=%s eligibility_disabled=true",
+            row.get("id"),
+        )
+        return True
+
+    try:
+        _send_whatsapp_template(row)
+    except Exception as exc:
+        attempts = int(row["attempts"])
+        failed = attempts >= WHATSAPP_MAX_ATTEMPTS
+        delay = min(3600, 15 * (2 ** min(max(attempts - 1, 0), 8)))
+        now = time.time()
+        with db() as con:
+            con.execute(
+                """
+                UPDATE whatsapp_notification_outbox
+                SET status = %s,
+                    next_attempt_at = %s,
+                    locked_at = NULL,
+                    updated_at = %s,
+                    last_error = %s,
+                    licence_code = CASE WHEN %s THEN NULL ELSE licence_code END
+                WHERE id = %s
+                """,
+                (
+                    "failed" if failed else "pending",
+                    now + delay,
+                    now,
+                    f"{type(exc).__name__}: {str(exc)[:500]}",
+                    failed,
+                    row["id"],
+                ),
+            )
+        app.logger.warning(
+            "WHATSAPP_NOTIFICATION_FAILED notification_id=%s attempt=%s terminal=%s error_type=%s",
+            row["id"], attempts, failed, type(exc).__name__,
+        )
+        return True
+
+    now = time.time()
+    with db() as con:
+        con.execute(
+            """
+            UPDATE whatsapp_notification_outbox
+            SET status = 'sent',
+                sent_at = %s,
+                updated_at = %s,
+                locked_at = NULL,
+                last_error = NULL,
+                licence_code = NULL
+            WHERE id = %s
+            """,
+            (now, now, row["id"]),
+        )
+    app.logger.info(
+        "WHATSAPP_NOTIFICATION_SENT notification_id=%s user_id=%s",
+        row["id"], row["user_id"],
+    )
+    return True
+
+
+def _whatsapp_worker_loop(app):
+    while True:
+        try:
+            if _whatsapp_is_configured():
+                worked = _process_whatsapp_notification(app)
+            else:
+                worked = False
+        except Exception:
+            app.logger.exception("WHATSAPP_WORKER_CYCLE_FAILED")
+            worked = False
+
+        if not worked:
+            time.sleep(WHATSAPP_POLL_SECONDS)
+
+
+def _start_whatsapp_worker(app):
+    """Start one daemon worker per WEB process; DB row locks prevent duplicates."""
+    global _whatsapp_worker_started
+    if not _whatsapp_is_configured():
+        app.logger.info(
+            "WHATSAPP_WORKER_DISABLED; activation notices will remain queued "
+            "until valid Cloud API settings are supplied."
+        )
+        return
+
+    with _whatsapp_worker_lock:
+        if _whatsapp_worker_started:
+            return
+        worker = threading.Thread(
+            target=_whatsapp_worker_loop,
+            args=(app,),
+            name="gold-scalper-whatsapp-outbox",
+            daemon=True,
+        )
+        worker.start()
+        _whatsapp_worker_started = True
+        app.logger.info("WHATSAPP_WORKER_STARTED")
 
 
 def token_hash(value: str) -> str:
@@ -1023,12 +1409,182 @@ def create_app():
             "user_id": str(user.id),
             "role": user.role,
             "is_active": bool(user.is_active),
+            "email": str(user.email),
         }
 
-    # Preserve the existing signed BOT bridge.
+    # This callback is invoked only after the BOT confirms an active licence.
+    # It only writes an idempotent outbox row; it never calls WhatsApp inline.
+    def on_licence_activated(actor, code, activation_id, result):
+        try:
+            enqueue_licence_activation_notification(
+                actor, code, activation_id, result
+            )
+        except Exception:
+            # Notification persistence must not reverse a successful BOT activation.
+            app.logger.exception(
+                "LICENCE_ACTIVATION_NOTIFICATION_ENQUEUE_FAILED user_id=%s",
+                str(actor)[:128],
+            )
+
+    # Preserve the existing signed BOT bridge and add the post-confirmation hook.
     app.register_blueprint(
-        create_blueprint(get_bridge_identity)
+        create_blueprint(
+            get_bridge_identity,
+            on_licence_activated=on_licence_activated,
+        )
     )
+
+    # Admin-only notification controls. The global auth/CSRF middleware above
+    # protects these routes; authorization is checked against the DB-backed role.
+    def require_admin_user():
+        user = getattr(g, "current_user", None)
+        if not user or user.role != "admin":
+            return jsonify({"error": "Administrator access is required."}), 403
+        return None
+
+    @app.get("/api/admin/whatsapp/users")
+    def admin_whatsapp_users():
+        denied = require_admin_user()
+        if denied:
+            return denied
+
+        with db() as con:
+            rows = con.execute(
+                """
+                SELECT u.id, u.email, u.notification_eligible,
+                       u.created_at,
+                       n.status AS latest_notification_status,
+                       n.created_at AS latest_notification_at,
+                       n.sent_at AS latest_notification_sent_at
+                FROM users u
+                LEFT JOIN LATERAL (
+                    SELECT status, created_at, sent_at
+                    FROM whatsapp_notification_outbox
+                    WHERE user_id = u.id
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                ) n ON TRUE
+                WHERE u.role = 'customer'
+                ORDER BY u.created_at DESC
+                LIMIT 500
+                """
+            ).fetchall()
+
+        return jsonify({
+            "users": [
+                {
+                    "id": row["id"],
+                    "email": row["email"],
+                    "notification_eligible": bool(row["notification_eligible"]),
+                    "created_at": row["created_at"],
+                    "latest_notification_status": row["latest_notification_status"],
+                    "latest_notification_at": row["latest_notification_at"],
+                    "latest_notification_sent_at": row["latest_notification_sent_at"],
+                }
+                for row in rows
+            ]
+        })
+
+    @app.patch("/api/admin/whatsapp/users/<user_id>/eligibility")
+    def admin_set_whatsapp_eligibility(user_id):
+        denied = require_admin_user()
+        if denied:
+            return denied
+
+        data = request.get_json(silent=True) or {}
+        eligible = data.get("eligible")
+        if not isinstance(eligible, bool):
+            return jsonify({"error": "'eligible' must be true or false."}), 400
+
+        with db() as con:
+            row = con.execute(
+                """
+                UPDATE users
+                SET notification_eligible = %s
+                WHERE id = %s AND role = 'customer'
+                RETURNING id, email, notification_eligible
+                """,
+                (eligible, user_id),
+            ).fetchone()
+
+        if not row:
+            return jsonify({"error": "Customer account was not found."}), 404
+
+        return jsonify({
+            "ok": True,
+            "user": {
+                "id": row["id"],
+                "email": row["email"],
+                "notification_eligible": bool(row["notification_eligible"]),
+            },
+        })
+
+    @app.get("/api/admin/whatsapp/notifications")
+    def admin_whatsapp_notifications():
+        denied = require_admin_user()
+        if denied:
+            return denied
+
+        try:
+            limit = int(request.args.get("limit", "100"))
+        except (TypeError, ValueError):
+            limit = 100
+        limit = max(1, min(limit, 500))
+        status = str(request.args.get("status", "")).strip().lower()
+        allowed_statuses = {"pending", "sending", "sent", "failed", "skipped"}
+        if status and status not in allowed_statuses:
+            return jsonify({"error": "Invalid notification status filter."}), 400
+
+        with db() as con:
+            if status:
+                rows = con.execute(
+                    """
+                    SELECT n.id, n.user_id, u.email, n.recipient,
+                           n.activation_id, n.status, n.attempts,
+                           n.created_at, n.updated_at, n.sent_at, n.last_error
+                    FROM whatsapp_notification_outbox n
+                    JOIN users u ON u.id = n.user_id
+                    WHERE n.status = %s
+                    ORDER BY n.created_at DESC
+                    LIMIT %s
+                    """,
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    """
+                    SELECT n.id, n.user_id, u.email, n.recipient,
+                           n.activation_id, n.status, n.attempts,
+                           n.created_at, n.updated_at, n.sent_at, n.last_error
+                    FROM whatsapp_notification_outbox n
+                    JOIN users u ON u.id = n.user_id
+                    ORDER BY n.created_at DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+
+        return jsonify({
+            "notifications": [
+                {
+                    "id": row["id"],
+                    "user_id": row["user_id"],
+                    "email": row["email"],
+                    "recipient": row["recipient"],
+                    "activation_id": row["activation_id"],
+                    "status": row["status"],
+                    "attempts": row["attempts"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "sent_at": row["sent_at"],
+                    "last_error": row["last_error"],
+                }
+                for row in rows
+            ],
+            "whatsapp_configured": _whatsapp_is_configured(),
+        })
+
+    _start_whatsapp_worker(app)
 
     @app.errorhandler(413)
     def too_large(_error):
