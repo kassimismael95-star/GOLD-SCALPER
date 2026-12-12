@@ -22,6 +22,7 @@ import datetime as _dt
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -230,7 +231,7 @@ class BotBridge:
         except (URLError, TimeoutError, OSError) as exc:
             # Keep the customer-facing response generic, but preserve the concrete
             # upstream failure in the WEB server logs for operator diagnosis.
-            current_app.logger.warning(
+            logging.getLogger("gold_scalper.web_bot_bridge").warning(
                 "BOT_UPSTREAM_UNAVAILABLE method=%s path=%s error_type=%s error=%s",
                 method, path, type(exc).__name__, str(exc)[:300],
             )
@@ -517,13 +518,17 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
                     time.sleep(0.20 * (2 ** attempt))
             if last_error is not None:
                 raise last_error
-            # Notify only after the BOT has confirmed the licence activation.
-            # The WEB callback owns its durable per-user deduplication/outbox.
-            if callable(on_licence_activated) and result.get("active"):
+            # Optional server-side callback: the WEB app owns durable notification
+            # deduplication and provider credentials. It is invoked only after BOT
+            # confirms successful activation; repeated idempotent activations are
+            # safe because the callback must enforce a unique user/activation key.
+            if result.get("active") is True and callable(on_licence_activated):
                 try:
                     on_licence_activated(actor, code, activation_id, result)
                 except Exception:
-                    current_app.logger.exception("LICENCE_ACTIVATION_NOTIFICATION_ENQUEUE_FAILED user_id=%s", actor)
+                    current_app.logger.exception(
+                        "LICENCE_ACTIVATION_NOTIFICATION_CALLBACK_FAILED user_id=%s", actor
+                    )
             for key in ("expires_at", "trial_last_activated_at", "trial_last_expires_at", "trial_cooldown_until"):
                 if key in result:
                     result[key] = _iso_timestamp(result.get(key))
@@ -647,7 +652,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
         def run():
             data = _json_object()
             command = str(data.get("command") or data.get("type") or "").strip().upper()
-            allowed = {"START", "STOP", "CLOSE_ALL", "EMERGENCY_STOP", "RESET"}
+            allowed = {"START", "STOP", "CLOSE_ALL", "RESET"}
             if command not in allowed:
                 raise BotBridgeError(400, "Unsupported account command.")
             actor, role, active = identity()
@@ -666,7 +671,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             result["broker_confirmed"] = _command_broker_confirmed(upstream_status)
             if command == "START":
                 result["desired_state"] = "RUNNING"
-            elif command in ("STOP", "EMERGENCY_STOP"):
+            elif command == "STOP":
                 result["desired_state"] = "STOPPED"
             # Deliberately do not set actual_state/runtime_confirmed here.
             return result
@@ -762,17 +767,21 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             return call("GET", "/api/v1/web/admin/connectors")
         return respond(run)
 
-    @bp.get("/api/admin/connectors/<worker_id>/logs")
-    def admin_connector_logs(worker_id):
+    @bp.get("/api/admin/workers/<worker_id>/logs")
+    def admin_worker_logs(worker_id):
         def run():
             require_admin()
-            limit = request.args.get("limit", "200")
-            before_ts = request.args.get("before_ts")
+            try:
+                limit = max(1, min(500, int(request.args.get("limit", "200"))))
+            except (TypeError, ValueError):
+                limit = 200
+            query = {"limit": str(limit)}
+            before = request.args.get("before")
+            if before:
+                query["before"] = before[:32]
             before_id = request.args.get("before_id")
-            query = {"limit": limit}
-            if before_ts is not None and before_id:
-                query["before_ts"] = before_ts
-                query["before_id"] = before_id
+            if before_id:
+                query["before_id"] = before_id[:64]
             return call("GET", "/api/v1/web/admin/workers/%s/logs" % _safe_segment(worker_id), query=query)
         return respond(run)
 
@@ -811,7 +820,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             require_admin()
             data = _json_object()
             command = str(data.get("type") or "").strip().upper()
-            allowed = {"START", "STOP", "CLOSE_ALL", "EMERGENCY_STOP", "RESET"}
+            allowed = {"START", "STOP", "CLOSE_ALL", "RESET"}
             if command not in allowed:
                 raise BotBridgeError(400, "Unsupported account command.")
             return call(
