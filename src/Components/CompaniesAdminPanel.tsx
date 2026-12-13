@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '@/lib/api';
-import CompaniesAdminPanel from './CompaniesAdminPanel';
+import CompanyManagementPanel from './CompanyManagementPanel';
 
 type Section =
   | 'Command Center' | 'Customers & Access' | 'Live Activity' | 'MT5 Accounts'
@@ -22,7 +22,7 @@ const time = (value: unknown) => {
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 const errText = (error: unknown) => error instanceof Error ? error.message : 'The request failed.';
 
-export default function OwnerAdminPanel() {
+export default function CompaniesAdminPanel() {
   const [section, setSection] = useState<Section>('Command Center');
   const [data, setData] = useState<Record<string, any>>({});
   const [loading, setLoading] = useState(false);
@@ -50,7 +50,7 @@ export default function OwnerAdminPanel() {
         case 'BOT Operations': result = await api('/api/admin/accounts'); break;
         case 'Email / Notifications': {
           const [users, notifications] = await Promise.all([
-            api('/api/admin/whatsapp/users'), api('/api/admin/whatsapp/notifications?limit=100'),
+            api<Record<string, any>>('/api/admin/whatsapp/users'), api<Record<string, any>>('/api/admin/whatsapp/notifications?limit=100'),
           ]);
           result = { ...users, ...notifications }; break;
         }
@@ -96,7 +96,7 @@ export default function OwnerAdminPanel() {
   const loadCustomerHistory = async (customerId: string) => {
     setBusy(`history-${customerId}`); setError('');
     try {
-      const result = await api(`/api/admin/customers/${encodeURIComponent(customerId)}/history?limit=100`);
+      const result = await api<{ history?: any[] }>(`/api/admin/customers/${encodeURIComponent(customerId)}/history?limit=100`);
       setCustomerHistory(current => ({ ...current, [customerId]: Array.isArray(result.history) ? result.history : [] }));
     } catch (e) { setError(errText(e)); }
     finally { setBusy(''); }
@@ -105,7 +105,7 @@ export default function OwnerAdminPanel() {
   const loadWorkerLogs = async (workerId: string) => {
     setBusy(`logs-${workerId}`); setError('');
     try {
-      const result = await api(`/api/admin/workers/${encodeURIComponent(workerId)}/logs?limit=200`);
+      const result = await api<{ logs?: any[] }>(`/api/admin/workers/${encodeURIComponent(workerId)}/logs?limit=200`);
       setWorkerLogs(current => ({ ...current, [workerId]: Array.isArray(result.logs) ? result.logs : [] }));
     } catch (e) { setError(errText(e)); }
     finally { setBusy(''); }
@@ -173,7 +173,7 @@ export default function OwnerAdminPanel() {
 
     {section === 'Security Center' && <div className="stack"><h3>SECURITY CENTER</h3><div className="metric-grid">{card('AUTH ATTEMPTS · 15 MIN', data['Security Center']?.auth_attempts_15m)}{card('LIVE REFRESH SESSIONS', data['Security Center']?.live_refresh_sessions)}{card('MFA', data['Security Center']?.mfa_enabled ? 'ENABLED' : 'NOT IMPLEMENTED')}</div><p className="muted small">MFA is explicitly reported as not implemented; it is not represented as enabled. Owner access is enforced by configured owner email plus database admin role.</p>{objectRows(data['Security Center']?.flagged_customers || [], ['email','is_banned','is_suspended','web_blocked','ban_reason','suspension_reason','web_block_reason'])}</div>}
 
-    {section === 'Companies Admin' && <CompaniesAdminPanel />}
+    {section === 'Companies Admin' && <CompanyManagementPanel />}
     {section === 'Analytics' && <div className="stack"><h3>ANALYTICS · DATABASE RECORDS</h3><pre className="subtle-card" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{pretty(data.Analytics || {})}</pre><p className="muted small">Trading analytics are not fabricated here. Live account metrics are displayed under MT5 Accounts from BOT telemetry.</p></div>}
     {section === 'Global Search' && <div className="stack"><h3>GLOBAL SEARCH</h3><label className="field"><span>CUSTOMER EMAIL / ID / AUDIT ACTION</span><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search at least 2 characters"/></label><button className="btn" type="button" disabled={busy === 'search'} onClick={() => void searchNow()}>{busy === 'search' ? 'Searching…' : 'Search'}</button><h4>Customers</h4>{objectRows(searchResults?.customers || [], ['email','id','is_active','created_at'])}<h4>Audit matches</h4>{objectRows(searchResults?.audit || [], ['actor_email','action','target_type','target_id','created_at'])}</div>}
     {section === 'Audit History' && <div className="stack"><h3>AUDIT HISTORY</h3>{objectRows(audit, ['source','actor_email','action','target_type','target_id','target','created_at','details'])}</div>}
