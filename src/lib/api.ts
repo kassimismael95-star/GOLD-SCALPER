@@ -499,7 +499,7 @@ async function refreshAccessToken(): Promise<RefreshResult> {
    MAIN API REQUEST
 ========================================================= */
 
-export async function api<T = any>(
+export async function api<T = unknown>(
   path: string,
   method: ApiMethod = 'GET',
   body?: unknown,
