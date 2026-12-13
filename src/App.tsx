@@ -4,8 +4,20 @@ import { AlertTriangle, Bot, CheckCircle2, Eye, EyeOff, House, KeyRound, Layers,
 import { api, clearAuthTokens, logout, restoreSession, saveTokens } from '@/lib/api';
 import './index.css';
 type ApiRecord = Record<string, unknown>;
-const LICENCE_CODES = ['BOSSMODE98', 'BOSSMODE99', 'BOSSMODE01D'] as const;
 const asRecord = (value: unknown): ApiRecord => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as ApiRecord : {};
+type ConnectorLogRow = { source: string; content: string; event_ts: number; received_at: number };
+type ConnectorLogHistory = { logs: ConnectorLogRow[]; before: number | null; beforeId: string | null; loaded: boolean; loading: boolean };
+const finiteNumberOrNull = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
+const stringOrNull = (value: unknown): string | null => typeof value === 'string' ? value : null;
+const parseConnectorLogRows = (value: unknown): ConnectorLogRow[] => Array.isArray(value) ? value.flatMap((item): ConnectorLogRow[] => {
+    const row = asRecord(item);
+    if (typeof row.source !== 'string' || typeof row.content !== 'string') return [];
+    const eventTs = finiteNumberOrNull(row.event_ts);
+    const receivedAt = finiteNumberOrNull(row.received_at);
+    if (eventTs === null || receivedAt === null) return [];
+    return [{ source: row.source, content: row.content, event_ts: eventTs, received_at: receivedAt }];
+}) : [];
+const LICENCE_CODES = ['BOSSMODE98', 'BOSSMODE99', 'BOSSMODE01D'] as const;
 type Page = 'activation' | 'home' | 'settings';
 type CommandName = 'START' | 'STOP' | 'CLOSE_ALL' | 'RESET';
 type Account = {
@@ -256,7 +268,7 @@ export default function App() {
     const [selectedId, setSelectedId] = useState<string | number | null>(null);
     const [entitlement, setEntitlement] = useState<Entitlement | null>(null);
     const [connectors, setConnectors] = useState<Connector[] | null>(null);
-    const [connectorLogHistory, setConnectorLogHistory] = useState<Record<string, { logs: Array<{ source: string; content: string; event_ts: number; received_at: number }>; before: number | null; beforeId: string | null; loaded: boolean; loading: boolean }>>({});
+    const [connectorLogHistory, setConnectorLogHistory] = useState<Record<string, ConnectorLogHistory>>({});
     const [connectorsOpen, setConnectorsOpen] = useState(false);
     const [adminUserSettingsOpen, setAdminUserSettingsOpen] = useState(false);
     const [adminLicenceUsers, setAdminLicenceUsers] = useState<AdminLicenceUser[] | null>(null);
@@ -382,10 +394,12 @@ export default function App() {
         try {
             const before = current?.loaded && current.before != null ? `&before=${encodeURIComponent(String(current.before))}&before_id=${encodeURIComponent(String(current.beforeId || ''))}` : '';
             const result = await api<ApiRecord>(`/api/admin/workers/${encodeURIComponent(workerId)}/logs?limit=500${before}`);
-            const rows = Array.isArray(result?.logs) ? result.logs : [];
+            const rows = parseConnectorLogRows(result.logs);
+            const nextBefore = finiteNumberOrNull(result.next_before);
+            const nextBeforeId = stringOrNull(result.next_before_id);
             setConnectorLogHistory(prev => {
                 const prior = prev[workerId];
-                return { ...prev, [workerId]: { logs: prior?.loaded ? [...rows, ...(prior.logs || [])] : rows, before: result?.next_before ?? null, beforeId: result?.next_before_id ?? null, loaded: true, loading: false } };
+                return { ...prev, [workerId]: { logs: prior?.loaded ? [...rows, ...prior.logs] : rows, before: nextBefore, beforeId: nextBeforeId, loaded: true, loading: false } };
             });
         } catch (e) {
             setConnectorLogHistory(prev => ({ ...prev, [workerId]: { logs: prev[workerId]?.logs || [], before: prev[workerId]?.before ?? null, beforeId: prev[workerId]?.beforeId ?? null, loaded: prev[workerId]?.loaded || false, loading: false } }));
