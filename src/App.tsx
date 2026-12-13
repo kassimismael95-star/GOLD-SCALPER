@@ -3,6 +3,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState, type FormEven
 import { AlertTriangle, Bot, CheckCircle2, Eye, EyeOff, House, KeyRound, Layers, Loader2, LockKeyhole, LogOut, Plug, Power, RotateCcw, Settings, Square, TrendingUp, Wallet, Zap, Monitor, } from 'lucide-react';
 import { api, clearAuthTokens, logout, restoreSession, saveTokens } from '@/lib/api';
 import './index.css';
+type ApiRecord = Record<string, unknown>;
+const LICENCE_CODES = ['BOSSMODE98', 'BOSSMODE99', 'BOSSMODE01D'] as const;
+const asRecord = (value: unknown): ApiRecord => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as ApiRecord : {};
 type Page = 'activation' | 'home' | 'settings';
 type CommandName = 'START' | 'STOP' | 'CLOSE_ALL' | 'RESET';
 type Account = {
@@ -157,7 +160,7 @@ function Auth({ onAuthed, initialNotice = '' }: {
     const [message, setMessage] = useState(initialNotice);
     const [success, setSuccess] = useState(Boolean(initialNotice));
     const clearMessage = () => { setMessage(''); setSuccess(false); };
-    const acceptTokens = (r: any) => {
+    const acceptTokens = (r: ApiRecord) => {
         if (typeof r?.access_token !== 'string' || !r.access_token.trim() || typeof r?.refresh_token !== 'string' || !r.refresh_token.trim())
             throw new Error('The authentication server did not return a complete login session.');
         saveTokens(r.access_token, r.refresh_token);
@@ -180,12 +183,12 @@ function Auth({ onAuthed, initialNotice = '' }: {
                     throw new Error('Enter your password.');
                 if (mode === 'register' && password.length < 8)
                     throw new Error('Password must contain at least 8 characters.');
-                const r = await api<any>(`/api/auth/${mode}`, 'POST', { email: normalizedEmail, password }, false);
+                const r = await api<ApiRecord>(`/api/auth/${mode}`, 'POST', { email: normalizedEmail, password }, false);
                 if (r?.access_token && r?.refresh_token)
                     acceptTokens(r);
                 else if (mode === 'register') {
                     setMode('verify');
-                    setMessage(r?.message || 'Your account was created. Check your email for the verification code.');
+                    setMessage(typeof r?.message === 'string' ? r.message : 'Your account was created. Check your email for the verification code.');
                     setSuccess(true);
                 }
                 else
@@ -194,7 +197,7 @@ function Auth({ onAuthed, initialNotice = '' }: {
             else {
                 if (!code.trim())
                     throw new Error('Enter the verification code.');
-                acceptTokens(await api<any>('/api/auth/verify-email', 'POST', { email: normalizedEmail, code: code.trim() }, false));
+                acceptTokens(await api<ApiRecord>('/api/auth/verify-email', 'POST', { email: normalizedEmail, code: code.trim() }, false));
             }
         }
         catch (e) {
@@ -281,8 +284,7 @@ export default function App() {
     const secondsUntil = (value?: string | null) => value ? Math.max(0, Math.ceil((new Date(value).getTime() - clockNow) / 1000)) : 0;
     const countdown = (seconds: number) => `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ${seconds % 60}s`;
     const activeConnectorCount = (connectors || []).filter(c => c.active && !c.revoked).length;
-    const licenceCodes = ['BOSSMODE98', 'BOSSMODE99', 'BOSSMODE01D'] as const;
-    const licenceGroups = useMemo(() => licenceCodes.map(code => {
+    const licenceGroups = useMemo(() => LICENCE_CODES.map(code => {
         const rows = (adminLicenceUsers || []).filter(row => row.code === code);
         const byUser = new Map<string, AdminLicenceUser>();
         rows.forEach(row => {
@@ -312,7 +314,7 @@ export default function App() {
         setLoading(true);
         setError('');
         try {
-            const [accountResult, licenceResult] = await Promise.allSettled([api<any>('/api/accounts'), api<Entitlement>('/api/licences/status')]);
+            const [accountResult, licenceResult] = await Promise.allSettled([api<ApiRecord>('/api/accounts'), api<Entitlement>('/api/licences/status')]);
             if (accountResult.status === 'rejected')
                 throw accountResult.reason;
             const payload = accountResult.value;
@@ -379,7 +381,7 @@ export default function App() {
         setConnectorLogHistory(prev => ({ ...prev, [workerId]: { logs: prev[workerId]?.logs || [], before: prev[workerId]?.before ?? null, beforeId: prev[workerId]?.beforeId ?? null, loaded: prev[workerId]?.loaded || false, loading: true } }));
         try {
             const before = current?.loaded && current.before != null ? `&before=${encodeURIComponent(String(current.before))}&before_id=${encodeURIComponent(String(current.beforeId || ''))}` : '';
-            const result = await api<any>(`/api/admin/workers/${encodeURIComponent(workerId)}/logs?limit=500${before}`);
+            const result = await api<ApiRecord>(`/api/admin/workers/${encodeURIComponent(workerId)}/logs?limit=500${before}`);
             const rows = Array.isArray(result?.logs) ? result.logs : [];
             setConnectorLogHistory(prev => {
                 const prior = prev[workerId];
@@ -394,11 +396,11 @@ export default function App() {
         if (!authenticated) return;
         try {
             const [connectorResult, licenceResult] = await Promise.all([
-                api<any>('/api/admin/connectors'), api<any>('/api/admin/entitlements')
+                api<ApiRecord>('/api/admin/connectors'), api<ApiRecord>('/api/admin/entitlements')
             ]);
             setConnectors(Array.isArray(connectorResult?.connectors) ? connectorResult.connectors : []);
             setAdminLicenceUsers(Array.isArray(licenceResult?.entitlements) ? licenceResult.entitlements : []);
-        } catch (e) {
+        } catch {
             // 403 means this authenticated user is not an administrator. Do not
             // expose an admin control or trust a client-side email comparison.
             setConnectors(null);
@@ -419,7 +421,7 @@ export default function App() {
         }
         setCredentials(current => ({ ...current, label: selected.label || 'My MT5 Account', login: String(selected.login || ''), server: selected.server || '', broker: selected.broker || 'Exness', symbol: selected.symbol || 'XAUUSD', password: '' }));
         setAccountMode(selected.mode || 'demo');
-    }, [selected?.id]);
+    }, [selected]);
     const setLicenceUserAccess = (userId: string, code: string, allowed: boolean) => run(`licence-user-${userId}-${code}`, async () => {
         await api(`/api/admin/licence-users/${encodeURIComponent(userId)}/${encodeURIComponent(code)}/access`, 'POST', { allowed });
         await loadConnectors();
@@ -442,7 +444,7 @@ export default function App() {
         }
     };
     const navigateAfterEntitlement = async () => {
-        const result = await api<any>('/api/accounts');
+        const result = await api<ApiRecord>('/api/accounts');
         const rows: Account[] = Array.isArray(result?.accounts) ? result.accounts.filter((a: Account) => a && !a.is_deleted) : [];
         setAccounts(rows);
         routeFromAccounts(rows);
@@ -459,11 +461,11 @@ export default function App() {
             activationAttemptRef.current = { code, id };
         }
         const activationId = activationAttemptRef.current.id;
-        let result: any = null;
+        let result: ApiRecord | null = null;
         let lastError: unknown = null;
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
-                result = await api<any>('/api/licences/activate', 'POST', { code, activation_id: activationId });
+                result = await api<ApiRecord>('/api/licences/activate', 'POST', { code, activation_id: activationId });
                 lastError = null; break;
             } catch (e) {
                 lastError = e;
@@ -475,7 +477,7 @@ export default function App() {
         }
         if (lastError) throw lastError;
         if (result?.active !== true)
-            throw new Error(result?.error || result?.message || 'The server did not confirm an active license.');
+            throw new Error(typeof result?.error === 'string' ? result.error : typeof result?.message === 'string' ? result.message : 'The server did not confirm an active license.');
         setLicense('');
         activationAttemptRef.current = null;
         // Read back the authoritative BOT status so trial expiry/cooldown timestamps
@@ -496,10 +498,14 @@ export default function App() {
             throw new Error('Enter your broker server.');
         if (!password)
             throw new Error('Enter your MT5 trading password.');
-        const result = await api<any>('/api/accounts', 'POST', { label: credentials.label.trim() || 'My MT5 Account', login, server, broker: credentials.broker.trim() || 'MT5', symbol: credentials.symbol.trim() || 'XAUUSD', mt5_password: password, mode: accountMode });
-        if (result?.account?.id === undefined && result?.account_id === undefined)
+        const result = await api<ApiRecord>('/api/accounts', 'POST', { label: credentials.label.trim() || 'My MT5 Account', login, server, broker: credentials.broker.trim() || 'MT5', symbol: credentials.symbol.trim() || 'XAUUSD', mt5_password: password, mode: accountMode });
+        const accountPayload = asRecord(result.account);
+        if (accountPayload.id === undefined && result.account_id === undefined)
             throw new Error('The server did not return the newly created account ID.');
-        const id = result.account?.id ?? result.account_id;
+        const idCandidate = accountPayload.id ?? result.account_id;
+        if (typeof idCandidate !== 'string' && typeof idCandidate !== 'number')
+            throw new Error('The server returned an invalid account ID.');
+        const id = idCandidate;
         setCredentials(c => ({ ...c, password: '' }));
         setShowCreate(false);
         await loadData();
@@ -513,25 +519,28 @@ export default function App() {
             throw new Error('Enter the new MT5 password. The BOT API requires a password for credential updates.');
         if (credentials.login.trim() !== String(selected.login) || credentials.server.trim() !== selected.server || credentials.symbol.trim() !== selected.symbol)
             throw new Error('This account cannot be changed to a different login, server, or symbol. Register the correct MT5 account as a new account instead.');
-        const result = await api<any>(`/api/accounts/${encodeURIComponent(String(selected.id))}/credentials`, 'PUT', { mt5_password: credentials.password });
+        const result = await api<ApiRecord>(`/api/accounts/${encodeURIComponent(String(selected.id))}/credentials`, 'PUT', { mt5_password: credentials.password });
         if (result?.ok === false)
-            throw new Error(result.message || 'Password update failed.');
+            throw new Error(typeof result.message === 'string' ? result.message : 'Password update failed.');
         setCredentials(c => ({ ...c, password: '' }));
         await loadData();
         say('MT5 password update was accepted by the server.', true);
     });
     const waitForCommand = async (accountId: string | number, commandId: string) => {
         for (let attempt = 0; attempt < 45; attempt += 1) {
-            const status = await api<any>(`/api/accounts/${encodeURIComponent(String(accountId))}/commands/${encodeURIComponent(commandId)}`);
+            const status = await api<ApiRecord>(`/api/accounts/${encodeURIComponent(String(accountId))}/commands/${encodeURIComponent(commandId)}`);
             if (status?.status === 'DONE') {
                 if (status.broker_confirmed !== true)
                     throw new Error('The command was marked complete without broker confirmation.');
-                if (status.result?.accepted === false)
-                    throw new Error(status.result.reason || 'The execution server rejected the command.');
+                const commandResult = asRecord(status.result);
+                if (commandResult.accepted === false)
+                    throw new Error(typeof commandResult.reason === 'string' ? commandResult.reason : 'The execution server rejected the command.');
                 return status;
             }
-            if (status?.status === 'FAILED' || status?.status === 'CANCELLED')
-                throw new Error(status.result?.message || 'The execution server failed to complete the command.');
+            if (status?.status === 'FAILED' || status?.status === 'CANCELLED') {
+                const commandResult = asRecord(status.result);
+                throw new Error(typeof commandResult.message === 'string' ? commandResult.message : 'The execution server failed to complete the command.');
+            }
             await new Promise<void>(resolve => window.setTimeout(resolve, 1000));
         }
         throw new Error('The command is still awaiting connector confirmation. Refresh the dashboard to check its latest status.');
@@ -544,7 +553,7 @@ export default function App() {
         if (name === 'CLOSE_ALL' && !window.confirm('Close all open positions on this MT5 account? This action cannot be undone.'))
             return;
         const accountId = selected.id;
-        const result = await api<any>(`/api/accounts/${encodeURIComponent(String(accountId))}/commands`, 'POST', { command: name, payload: {} });
+        const result = await api<ApiRecord>(`/api/accounts/${encodeURIComponent(String(accountId))}/commands`, 'POST', { command: name, payload: {} });
         const commandId = result?.command_id;
         if (typeof commandId !== 'string' || !commandId.trim())
             throw new Error('The server did not return a valid command ID.');
@@ -554,7 +563,7 @@ export default function App() {
         if (name === 'STOP') {
             // Re-fetch authoritative account state after confirmed STOP. If another account
             // is still running, keep the dashboard on that account; otherwise return to activation.
-            const fresh = await api<any>('/api/accounts');
+            const fresh = await api<ApiRecord>('/api/accounts');
             const rows: Account[] = Array.isArray(fresh?.accounts) ? fresh.accounts.filter((a: Account) => a && !a.is_deleted) : [];
             setAccounts(rows);
             const otherRunning = rows.find(a => String(a.id) !== String(accountId) && isAccountRunning(a));
