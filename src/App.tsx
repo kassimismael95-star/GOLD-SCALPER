@@ -1,4 +1,4 @@
-import CompaniesAdminPanel from './components/CompaniesAdminPanel';
+import CompaniesAdminPanel from './Components/CompaniesAdminPanel';
 import AdminPortal from './admin/GOLD_SCALPER_AI_ADMIN_PORTAL';
 import React, { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, Bot, CheckCircle2, Eye, EyeOff, House, KeyRound, Layers, Loader2, LockKeyhole, LogOut, Plug, Power, RotateCcw, Settings, Square, TrendingUp, Wallet, Zap, Monitor, ShieldCheck, } from 'lucide-react';
@@ -253,7 +253,7 @@ export default function App() {
     const [accounts, setAccounts] = useState<Account[]>([]);
     const [selectedId, setSelectedId] = useState<string | number | null>(null);
     const [entitlement, setEntitlement] = useState<Entitlement | null>(null);
-    const [connectors, setConnectors] = useState<Connector[] | null>(null);
+    const [connectors, setConnectors] = useState<Connector[]>([]);
     const [connectorLogHistory, setConnectorLogHistory] = useState<Record<string, { logs: Array<{ source: string; content: string; event_ts: number; received_at: number }>; before: number | null; beforeId: string | null; loaded: boolean; loading: boolean }>>({});
     const [connectorsOpen, setConnectorsOpen] = useState(false);
     const [adminUserSettingsOpen, setAdminUserSettingsOpen] = useState(false);
@@ -403,7 +403,7 @@ export default function App() {
         } catch (e) {
             // 403 means this authenticated user is not an administrator. Do not
             // expose an admin control or trust a client-side email comparison.
-            setConnectors(null);
+            setConnectors([]);
             setAdminLicenceUsers(null);
         }
     }, [authenticated]);
