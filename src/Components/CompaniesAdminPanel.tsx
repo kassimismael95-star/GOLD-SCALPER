@@ -1,182 +1,364 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '@/lib/api';
-import CompanyManagementPanel from './CompanyManagementPanel';
 
-type Section =
-  | 'Command Center' | 'Customers & Access' | 'Live Activity' | 'MT5 Accounts'
-  | 'Licences' | 'Connectors' | 'Workers' | 'BOT Operations'
-  | 'Email / Notifications' | 'Security Center' | 'Companies Admin'
-  | 'Analytics' | 'Global Search' | 'Audit History' | 'System Configuration';
-
-const SECTIONS: Section[] = [
-  'Command Center', 'Customers & Access', 'Live Activity', 'MT5 Accounts',
-  'Licences', 'Connectors', 'Workers', 'BOT Operations',
-  'Email / Notifications', 'Security Center', 'Companies Admin',
-  'Analytics', 'Global Search', 'Audit History', 'System Configuration',
-];
-
-const time = (value: unknown) => {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? new Date(n * 1000).toLocaleString() : '—';
+type Company = {
+  id: string;
+  name: string;
+  code: string;
+  is_active: boolean;
+  member_count: number;
+  created_at?: number;
 };
-const pretty = (value: unknown) => JSON.stringify(value, null, 2);
-const errText = (error: unknown) => error instanceof Error ? error.message : 'The request failed.';
+type Customer = {
+  id: string;
+  email: string;
+  assigned_company_id?: string | null;
+  assigned_company_name?: string | null;
+};
+type Member = { user_id: string; email: string; assigned_at?: number };
+type Telemetry = {
+  balance?: number;
+  equity?: number;
+  profit?: number;
+  open_positions_count?: number;
+  age_seconds?: number;
+  mt5_connected?: boolean;
+  updated_at?: number;
+};
+type Account = {
+  id: string;
+  user_id: string;
+  broker?: string;
+  server?: string;
+  login?: string;
+  mode?: string;
+  is_active?: boolean;
+  desired_state?: string;
+  actual_state?: string;
+  connection?: string;
+  telemetry?: Telemetry | null;
+};
+type Connector = {
+  id: string;
+  hostname?: string;
+  installation_id?: string;
+  version?: string;
+  active?: boolean;
+  revoked?: boolean;
+  last_seen?: number;
+  assigned_accounts?: Array<{
+    account_id: string;
+    user_id: string;
+    login?: string;
+    server?: string;
+    mode?: string;
+    lease_expires_at?: number;
+  }>;
+};
+type Audit = {
+  id?: string;
+  action: string;
+  actor_email?: string;
+  target?: string;
+  created_at?: number;
+  details?: Record<string, unknown>;
+};
+type AccountCommand = 'START' | 'STOP' | 'CLOSE_ALL' | 'EMERGENCY_STOP' | 'RESET';
+
+const TELEMETRY_FRESH_SECONDS = 20;
+const money = (n?: number) =>
+  Number.isFinite(Number(n))
+    ? Number(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : '—';
+const when = (n?: number) => (n ? new Date(n * 1000).toLocaleString() : '—');
+const errorMessage = (e: unknown) =>
+  (e instanceof Error ? e.message : 'The request could not be completed.');
+const idempotencyKey = () =>
+  (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
+    ? crypto.randomUUID()
+    : `company-admin-${Date.now()}-${Math.random().toString(36).slice(2, 14)}`;
 
 export default function CompaniesAdminPanel() {
-  const [section, setSection] = useState<Section>('Command Center');
-  const [data, setData] = useState<Record<string, any>>({});
-  const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState('');
+  const [companies, setCompanies] = useState<Company[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [connectors, setConnectors] = useState<Connector[]>([]);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [audit, setAudit] = useState<Audit[]>([]);
+  const [selected, setSelected] = useState('');
+  const [name, setName] = useState('');
+  const [code, setCode] = useState('');
+  const [userId, setUserId] = useState('');
+  const [rename, setRename] = useState('');
   const [error, setError] = useState('');
+  const [integrationError, setIntegrationError] = useState('');
   const [notice, setNotice] = useState('');
-  const [reason, setReason] = useState('');
-  const [search, setSearch] = useState('');
-  const [searchResults, setSearchResults] = useState<any>(null);
-  const [workerLogs, setWorkerLogs] = useState<Record<string, any[]>>({});
-  const [customerHistory, setCustomerHistory] = useState<Record<string, any[]>>({});
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [integrationLoading, setIntegrationLoading] = useState(true);
 
-  const load = useCallback(async (target: Section = section) => {
-    setLoading(true); setError('');
+  const load = useCallback(async (keepSelection = true) => {
+    setLoading(true);
+    setError('');
     try {
-      let result: any;
-      switch (target) {
-        case 'Command Center': result = await api('/api/admin/owner/overview'); break;
-        case 'Customers & Access': result = await api('/api/admin/customers'); break;
-        case 'Live Activity': { const [web, bot] = await Promise.all([api<any>('/api/admin/live-activity'), api<any>('/api/admin/audit')]); result = { ...web, activity: [...(web.activity || []), ...(bot.audit || []).map((row: any) => ({ ...row, source: 'BOT', created_at: row.ts }))].sort((a: any, b: any) => Number(b.created_at || 0) - Number(a.created_at || 0)).slice(0, 150) }; break; }
-        case 'MT5 Accounts': result = await api('/api/admin/accounts'); break;
-        case 'Licences': result = await api('/api/admin/entitlements'); break;
-        case 'Connectors': result = await api('/api/admin/connectors'); break;
-        case 'Workers': result = await api('/api/admin/workers'); break;
-        case 'BOT Operations': result = await api('/api/admin/accounts'); break;
-        case 'Email / Notifications': {
-          const [users, notifications] = await Promise.all([
-            api<Record<string, any>>('/api/admin/whatsapp/users'), api<Record<string, any>>('/api/admin/whatsapp/notifications?limit=100'),
-          ]);
-          result = { ...users, ...notifications }; break;
-        }
-        case 'Security Center': result = await api('/api/admin/security'); break;
-        case 'Analytics': { const [web, bot] = await Promise.all([api<any>('/api/admin/analytics'), api<any>('/api/admin/accounts')]); const rows = Array.isArray(bot.accounts) ? bot.accounts : []; const fresh = rows.filter((a: any) => typeof a.telemetry?.age_seconds === 'number' && a.telemetry.age_seconds >= 0 && a.telemetry.age_seconds <= 20); result = { ...web, bot_accounts: rows.length, running_accounts: rows.filter((a: any) => a.actual_state === 'RUNNING').length, managing_accounts: rows.filter((a: any) => a.actual_state === 'MANAGING').length, fresh_telemetry_accounts: fresh.length, fresh_floating_profit: fresh.reduce((sum: number, a: any) => sum + Number(a.telemetry?.profit || 0), 0), telemetry_source: 'BOT API, telemetry no older than 20 seconds' }; break; }
-        case 'Audit History': { const [web, bot] = await Promise.all([api<any>('/api/admin/audit-history?limit=500'), api<any>('/api/admin/audit')]); result = { audit: [...(web.audit || []), ...(bot.audit || []).map((row: any) => ({ ...row, source: 'BOT', created_at: row.ts }))].sort((a: any, b: any) => Number(b.created_at || 0) - Number(a.created_at || 0)).slice(0, 750) }; break; }
-        case 'System Configuration': result = await api('/api/admin/system-configuration'); break;
-        case 'Global Search': result = searchResults; break;
-        case 'Companies Admin': result = {}; break;
+      const [companyResult, customerResult] = await Promise.all([
+        api<{ companies?: Company[] }>('/api/admin/companies'),
+        api<{ customers?: Customer[] }>('/api/admin/companies/customers'),
+      ]);
+      const nextCompanies = companyResult.companies || [];
+      setCompanies(nextCompanies);
+      setCustomers(customerResult.customers || []);
+      if (!keepSelection || !nextCompanies.some((item) => item.id === selected)) {
+        setSelected(nextCompanies[0]?.id || '');
       }
-      setData(current => ({ ...current, [target]: result ?? {} }));
-    } catch (e) { setError(errText(e)); }
-    finally { setLoading(false); }
-  }, [section, searchResults]);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setLoading(false);
+    }
 
-  useEffect(() => { void load(section); }, [section, load]);
+    // Company records remain manageable when the BOT is temporarily offline.
+    setIntegrationLoading(true);
+    setIntegrationError('');
+    const [accountResult, connectorResult] = await Promise.allSettled([
+      api<{ accounts?: Account[] }>('/api/admin/accounts'),
+      api<{ connectors?: Connector[] }>('/api/admin/connectors'),
+    ]);
+    if (accountResult.status === 'fulfilled' && connectorResult.status === 'fulfilled') {
+      setAccounts(accountResult.value.accounts || []);
+      setConnectors(connectorResult.value.connectors || []);
+    } else {
+      setIntegrationError(
+        accountResult.status === 'rejected'
+          ? errorMessage(accountResult.reason)
+          : errorMessage((connectorResult as PromiseRejectedResult).reason),
+      );
+    }
+    setIntegrationLoading(false);
+  }, [selected]);
 
-  const act = async (key: string, fn: () => Promise<unknown>) => {
-    if (busy) return;
-    setBusy(key); setError(''); setNotice('');
-    try { await fn(); setNotice('The server accepted the request. Refreshing live records.'); await load(section); }
-    catch (e) { setError(errText(e)); }
-    finally { setBusy(''); }
-  };
-
-  const runCustomerAction = (customer: any, action: string) => {
-    const destructive = ['ban', 'suspend', 'block_web', 'disable_account', 'suspend_bot'].includes(action);
-    if (destructive && reason.trim().length < 4) { setError('Enter a reason of at least four characters before applying this control.'); return; }
-    const prompt = action === 'ban' ? `Permanently ban ${customer.email}?` : `${action.replace(/_/g, ' ')} for ${customer.email}?`;
-    if (!window.confirm(`${prompt}\n\nThis action will be recorded in the owner audit history.`)) return;
-    void act(`customer-${customer.id}-${action}`, () => api(`/api/admin/customers/${encodeURIComponent(customer.id)}/control`, 'POST', { action, reason: reason.trim() }));
-  };
-
-  const customers: any[] = data['Customers & Access']?.customers || [];
-  const accounts: any[] = data['MT5 Accounts']?.accounts || data['BOT Operations']?.accounts || [];
-  const connectors: any[] = data.Connectors?.connectors || [];
-  const workers: any[] = data.Workers?.workers || [];
-  const licences: any[] = data.Licences?.entitlements || [];
-  const audit: any[] = data['Audit History']?.audit || [];
-  const overview = data['Command Center']?.overview || {};
-  const filteredCustomers = useMemo(() => customers, [customers]);
-
-  const loadCustomerHistory = async (customerId: string) => {
-    setBusy(`history-${customerId}`); setError('');
+  const loadSelected = useCallback(async (id: string) => {
+    if (!id) {
+      setMembers([]);
+      setAudit([]);
+      return;
+    }
     try {
-      const result = await api<{ history?: any[] }>(`/api/admin/customers/${encodeURIComponent(customerId)}/history?limit=100`);
-      setCustomerHistory(current => ({ ...current, [customerId]: Array.isArray(result.history) ? result.history : [] }));
-    } catch (e) { setError(errText(e)); }
-    finally { setBusy(''); }
-  };
+      const [memberResult, auditResult] = await Promise.all([
+        api<{ members?: Member[] }>(`/api/admin/companies/${encodeURIComponent(id)}/members`),
+        api<{ audit?: Audit[] }>(`/api/admin/companies/${encodeURIComponent(id)}/audit`),
+      ]);
+      setMembers(memberResult.members || []);
+      setAudit(auditResult.audit || []);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }, []);
 
-  const loadWorkerLogs = async (workerId: string) => {
-    setBusy(`logs-${workerId}`); setError('');
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void loadSelected(selected); }, [selected, loadSelected]);
+
+  const selectedCompany = companies.find((item) => item.id === selected);
+  const memberIds = useMemo(() => new Set(members.map((member) => member.user_id)), [members]);
+  const companyAccounts = useMemo(
+    () => accounts.filter((account) => memberIds.has(account.user_id)),
+    [accounts, memberIds],
+  );
+  const companyAccountIds = useMemo(
+    () => new Set(companyAccounts.map((account) => account.id)),
+    [companyAccounts],
+  );
+  const nowSeconds = Date.now() / 1000;
+  const companyConnectors = useMemo(() => connectors.filter((worker) =>
+    (worker.assigned_accounts || []).some((assignment) =>
+      companyAccountIds.has(assignment.account_id)
+      && Number(assignment.lease_expires_at || 0) > nowSeconds,
+    ),
+  ), [connectors, companyAccountIds, nowSeconds]);
+  const freshAccounts = companyAccounts.filter((account) => {
+    const age = account.telemetry?.age_seconds;
+    return typeof age === 'number' && age >= 0 && age <= TELEMETRY_FRESH_SECONDS;
+  });
+  const staleAccountCount = companyAccounts.length - freshAccounts.length;
+  const activeAccounts = companyAccounts.filter(
+    (account) => account.actual_state === 'RUNNING' || account.actual_state === 'MANAGING',
+  ).length;
+  const floating = freshAccounts.reduce((sum, account) => sum + Number(account.telemetry?.profit || 0), 0);
+  const availableCustomers = customers.filter((customer) =>
+    !customer.assigned_company_id || customer.assigned_company_id === selected,
+  );
+
+  const create = async () => {
+    setBusy(true); setError(''); setNotice('');
     try {
-      const result = await api<{ logs?: any[] }>(`/api/admin/workers/${encodeURIComponent(workerId)}/logs?limit=200`);
-      setWorkerLogs(current => ({ ...current, [workerId]: Array.isArray(result.logs) ? result.logs : [] }));
-    } catch (e) { setError(errText(e)); }
-    finally { setBusy(''); }
+      await api('/api/admin/companies', 'POST', { name: name.trim(), code: code.trim().toUpperCase() });
+      setName(''); setCode(''); setNotice('Company created.'); await load(false);
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(false); }
   };
 
-  const searchNow = async () => {
-    if (search.trim().length < 2) { setError('Enter at least two characters to search.'); return; }
-    setBusy('search'); setError('');
+  const assign = async () => {
+    if (!selected || !userId) return;
+    setBusy(true); setError(''); setNotice('');
     try {
-      const result = await api(`/api/admin/search?q=${encodeURIComponent(search.trim())}`);
-      setSearchResults(result); setData(current => ({ ...current, 'Global Search': result }));
-    } catch (e) { setError(errText(e)); }
-    finally { setBusy(''); }
+      await api(`/api/admin/companies/${encodeURIComponent(selected)}/members`, 'POST', { user_id: userId });
+      setUserId(''); await loadSelected(selected); await load(); setNotice('Customer assigned to company.');
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(false); }
   };
 
-  const card = (label: string, value: unknown) => <div className="subtle-card" key={label}><div className="muted small">{label}</div><b style={{ fontSize: 22 }}>{value === null || value === undefined ? '—' : String(value)}</b></div>;
-  const objectRows = (rows: any[], keys: string[]) => rows.map((row, index) => (
-    <div className="subtle-card" key={String(row.id || row.user_id || row.account_id || index)}>
-      {keys.map(key => <div className="row-between" key={key} style={{ gap: 12, padding: '3px 0' }}><span className="muted small">{key.replace(/_/g, ' ').toUpperCase()}</span><b style={{ textAlign: 'right', overflowWrap: 'anywhere' }}>{row[key] === null || row[key] === undefined ? '—' : typeof row[key] === 'object' ? JSON.stringify(row[key]) : String(row[key])}</b></div>)}
-    </div>
-  ));
+  const remove = async (uid: string) => {
+    if (!selected || !window.confirm('Remove this customer from the company? Their trading accounts and connector records will not be deleted.')) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      await api(`/api/admin/companies/${encodeURIComponent(selected)}/members/${encodeURIComponent(uid)}`, 'DELETE');
+      await loadSelected(selected); await load(); setNotice('Customer removed from company.');
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(false); }
+  };
 
-  return <section className="panel stack" aria-label="Owner administration">
-    <div className="row-between"><div><h2>OWNER ADMINISTRATION</h2><p className="muted small">Owner-only controls. All displayed records are returned by the WEB database or existing BOT admin APIs.</p></div><button type="button" className="btn outline" disabled={loading || Boolean(busy)} onClick={() => void load(section)}>Refresh</button></div>
-    <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-      {SECTIONS.map(item => <button key={item} type="button" className={`btn ${section === item ? '' : 'outline'}`} aria-pressed={section === item} onClick={() => { setSection(item); setError(''); setNotice(''); }}>{item}</button>)}
-    </div>
-    {error && <p role="alert" className="small" style={{ color: '#c43b3b' }}>{error}</p>}
-    {notice && <p role="status" className="small">{notice}</p>}
-    {loading && <p className="muted small">Loading live records…</p>}
+  const updateCompany = async (body: Record<string, unknown>) => {
+    if (!selected) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      await api(`/api/admin/companies/${encodeURIComponent(selected)}`, 'PATCH', body);
+      setNotice('Company details updated.'); await load(); await loadSelected(selected);
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(false); }
+  };
 
-    {section === 'Command Center' && <div className="stack"><h3>COMMAND CENTER</h3><div className="metric-grid">
-      {card('CUSTOMERS', overview.customers)}{card('ACTIVE CUSTOMERS', overview.active_customers)}{card('DISABLED CUSTOMERS', overview.disabled_customers)}{card('PERMANENT BANS', overview.banned)}{card('SUSPENDED', overview.suspended)}{card('WEB BLOCKED', overview.web_blocked)}{card('ACTIVE REFRESH SESSIONS', overview.active_sessions)}{card('COMPANIES', overview.companies)}
-    </div><p className="muted small">Snapshot generated: {time(overview.generated_at)}. Trading account, connector and worker state is available in their dedicated sections.</p>{objectRows(overview.recent_admin_activity || [], ['actor_email','action','target_type','target_id','created_at'])}</div>}
+  const accountCommand = async (account: Account, type: AccountCommand) => {
+    if (type === 'START' && (!selectedCompany?.is_active || account.is_active === false)) return;
+    const warning = type === 'CLOSE_ALL'
+      ? 'Send CLOSE_ALL to this account? This requests closure of its open positions.'
+      : type === 'EMERGENCY_STOP'
+        ? 'Send EMERGENCY_STOP? This pauses new entries; it does not close existing positions.'
+        : `${type} this MT5 account?`;
+    if (!window.confirm(warning)) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const key = idempotencyKey();
+      await api(`/api/admin/accounts/${encodeURIComponent(account.id)}/commands`, 'POST', {
+        type,
+        idempotency_key: key,
+      });
+      setNotice(`${type} request submitted for MT5 ${account.login || account.id}. Submission is not broker confirmation.`);
+      await load();
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(false); }
+  };
 
-    {section === 'Customers & Access' && <div className="stack"><h3>CUSTOMERS & ACCESS</h3><label className="field"><span>REASON FOR ACCESS CHANGE</span><input value={reason} onChange={e => setReason(e.target.value)} placeholder="Required for ban, suspension, block or disable"/></label>
-      {filteredCustomers.length === 0 ? <p className="muted">No customer records returned.</p> : filteredCustomers.map(customer => <div className="subtle-card stack" key={customer.id}>
-        <div className="row-between"><b>{customer.email}</b><span className={`pill ${customer.is_active && !customer.is_banned && !customer.is_suspended && !customer.web_blocked ? 'pill-green' : ''}`}>{customer.is_banned ? 'BANNED' : customer.is_suspended ? 'SUSPENDED' : customer.web_blocked ? 'WEB BLOCKED' : customer.bot_suspended ? 'BOT SUSPENDED' : customer.is_active ? 'ACTIVE' : 'DISABLED'}</span></div>
-        <div className="muted small">ID: {customer.id} · Registered: {time(customer.created_at)} · Company: {customer.company_name || 'Unassigned'} · Sessions: {customer.active_sessions ?? 0}</div>
-        {(customer.ban_reason || customer.suspension_reason || customer.web_block_reason) && <p className="small">{[customer.ban_reason && `Ban: ${customer.ban_reason}`, customer.suspension_reason && `Suspension: ${customer.suspension_reason}`, customer.web_block_reason && `WEB block: ${customer.web_block_reason}`, customer.bot_suspend_reason && `BOT suspension: ${customer.bot_suspend_reason}`].filter(Boolean).join(' · ')}</p>}
-        <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-          <button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => runCustomerAction(customer, customer.is_banned ? 'unban' : 'ban')}>{customer.is_banned ? 'Unban' : 'Permanent Ban'}</button>
-          <button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => runCustomerAction(customer, customer.is_suspended ? 'unsuspend' : 'suspend')}>{customer.is_suspended ? 'Unsuspend' : 'Suspend'}</button>
-          <button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => runCustomerAction(customer, customer.web_blocked ? 'unblock_web' : 'block_web')}>{customer.web_blocked ? 'Unblock WEB' : 'Block WEB'}</button>
-          <button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => runCustomerAction(customer, customer.is_active ? 'disable_account' : 'enable_account')}>{customer.is_active ? 'Disable Account' : 'Enable Account'}</button>
-          <button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => void loadCustomerHistory(String(customer.id))}>View Access History</button>
-          <button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => runCustomerAction(customer, customer.bot_suspended ? 'restore_bot' : 'suspend_bot')}>{customer.bot_suspended ? 'Restore BOT' : 'Suspend BOT'}</button>
-          <button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => runCustomerAction(customer, 'restore')}>Restore All Access</button>
-          <button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => { if (window.confirm(`Revoke every active session for ${customer.email}?`)) void act(`sessions-${customer.id}`, () => api(`/api/admin/customers/${encodeURIComponent(customer.id)}/sessions/revoke`, 'POST', {})); }}>Revoke Sessions</button>
+  return (
+    <section className="panel stack" aria-label="Company administration">
+      <div className="row-between">
+        <div>
+          <h3>COMPANIES</h3>
+          <p className="muted small">Company membership, linked MT5 accounts, current connector leases, commands and company audit history.</p>
         </div>
-        {customerHistory[String(customer.id)] && <div className="stack"><b className="small">ACCESS / ADMIN HISTORY</b>{objectRows(customerHistory[String(customer.id)], ['actor_email','action','created_at','details'])}</div>}
-      </div>)}
-    </div>}
+        <button type="button" className="btn outline" disabled={loading || busy} onClick={() => void load()}>Refresh</button>
+      </div>
+      {error && <p role="alert" className="small">{error}</p>}
+      {notice && <p role="status" className="small">{notice}</p>}
+      {integrationError && <div className="subtle-card"><b>BOT DATA TEMPORARILY UNAVAILABLE</b><p className="small">Company records can still be managed. MT5 account and connector information will appear when the authenticated BOT admin APIs respond. {integrationError}</p></div>}
 
-    {section === 'Live Activity' && <div className="stack"><h3>LIVE ACTIVITY</h3><div className="metric-grid">{card('ACTIVE REFRESH SESSIONS', data['Live Activity']?.active_refresh_sessions)}{card('REGISTRATIONS LAST 24H', data['Live Activity']?.registrations_last_24h)}</div>{objectRows(data['Live Activity']?.activity || [], ['actor_email','action','target_type','target_id','created_at'])}</div>}
+      <div className="subtle-card stack">
+        <b>CREATE COMPANY</b>
+        <label className="field"><span>COMPANY NAME</span><input value={name} onChange={(event) => setName(event.target.value)} maxLength={120} placeholder="Company name" /></label>
+        <label className="field"><span>UNIQUE COMPANY CODE</span><input value={code} onChange={(event) => setCode(event.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))} maxLength={32} placeholder="COMPANY01" /></label>
+        <button type="button" className="btn primary" disabled={busy || !name.trim() || !code.trim()} onClick={() => void create()}>Create company</button>
+      </div>
 
-    {(section === 'MT5 Accounts' || section === 'BOT Operations') && <div className="stack"><h3>{section.toUpperCase()}</h3>{accounts.length === 0 ? <p className="muted">No MT5 accounts returned by the BOT service.</p> : accounts.map(account => <div className="subtle-card stack" key={account.id}><div className="row-between"><b>{account.login || account.id} · {account.server || 'Unknown server'}</b><span className="pill">{account.actual_state || account.connection || 'UNKNOWN'}</span></div><p className="muted small">Customer: {account.user_id || '—'} · {account.mode || '—'} · {account.broker || '—'}</p><p className="small">Telemetry: {account.telemetry ? `Balance ${account.telemetry.balance ?? '—'} · Equity ${account.telemetry.equity ?? '—'} · Floating P/L ${account.telemetry.profit ?? '—'} · Positions ${account.telemetry.open_positions_count ?? '—'}` : 'No telemetry supplied.'}</p><div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>{(['STOP','EMERGENCY_STOP','RESET','CLOSE_ALL'] as const).map(command => <button key={command} className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => { const phrase = command === 'CLOSE_ALL' || command === 'EMERGENCY_STOP'; const accepted = phrase ? window.prompt(`High-impact command for ${account.login || account.id}. Type ${command} exactly to confirm.`) === command : window.confirm(`${command} on account ${account.login || account.id}? Broker confirmation is not implied.`); if (accepted) void act(`${account.id}-${command}`, () => api(`/api/admin/accounts/${encodeURIComponent(String(account.id))}/commands`, 'POST', { type: command, idempotency_key: (typeof crypto !== 'undefined' && 'randomUUID' in crypto) ? crypto.randomUUID() : `owner-${Date.now()}-${Math.random().toString(36).slice(2, 12)}` })); }}>{command}</button>)}<button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => { if (window.confirm(`Remove MT5 assignment ${account.login || account.id}? The BOT will only accept this after STOPPED state, flat positions, expired lease and broker-reconciled safety checks.`)) void act(`remove-account-${account.id}`, () => api(`/api/admin/accounts/${encodeURIComponent(String(account.id))}/remove-assignment`, 'POST', {})); }}>Remove MT5 Assignment</button></div></div>)}</div>}
+      {loading ? <p className="muted">Loading company records…</p> : companies.length === 0 ? <p className="muted">No companies have been created.</p> : (
+        <>
+          <label className="field">
+            <span>SELECT COMPANY</span>
+            <select value={selected} onChange={(event) => setSelected(event.target.value)}>
+              {companies.map((company) => <option key={company.id} value={company.id}>{company.name} · {company.code} · {company.is_active ? 'ACTIVE' : 'INACTIVE'}</option>)}
+            </select>
+          </label>
+          {selectedCompany && (
+            <>
+              <div className="subtle-card stack">
+                <div className="row-between"><b>{selectedCompany.name} · {selectedCompany.code}</b><span className={`pill ${selectedCompany.is_active ? 'pill-green' : ''}`}>{selectedCompany.is_active ? 'ACTIVE' : 'INACTIVE'}</span></div>
+                <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <span className="pill">{members.length} customers</span>
+                  <span className="pill">{companyAccounts.length} MT5 accounts</span>
+                  <span className="pill">{activeAccounts} running/managing</span>
+                  <span className="pill">{companyConnectors.length} currently linked connectors</span>
+                </div>
+                <div className="row-between"><span className="muted small">Combined floating P/L · fresh telemetry only</span><b>{money(floating)}</b></div>
+                {staleAccountCount > 0 && <p className="small" role="status">{staleAccountCount} account(s) have missing or stale telemetry. Their values are excluded from the combined floating P/L.</p>}
+                <label className="field"><span>EDIT COMPANY NAME</span><input value={rename || selectedCompany.name} onChange={(event) => setRename(event.target.value)} maxLength={120} /></label>
+                <div className="row" style={{ flexWrap: 'wrap' }}>
+                  <button className="btn outline" type="button" disabled={busy || !(rename || selectedCompany.name).trim() || (rename || selectedCompany.name) === selectedCompany.name} onClick={() => { void updateCompany({ name: (rename || selectedCompany.name).trim() }); setRename(''); }}>Save name</button>
+                  <button className="btn outline" type="button" disabled={busy} onClick={() => void updateCompany({ is_active: !selectedCompany.is_active })}>{selectedCompany.is_active ? 'Deactivate company' : 'Reactivate company'}</button>
+                </div>
+                {!selectedCompany.is_active && <p className="small">Company deactivation blocks new START requests from this panel. STOP, EMERGENCY_STOP and CLOSE_ALL remain available for existing account management.</p>}
+              </div>
 
-    {section === 'Licences' && <div className="stack"><h3>LICENCES</h3>{licences.length === 0 ? <p className="muted">No entitlement records returned by the BOT service.</p> : licences.map((licence, i) => <div className="subtle-card stack" key={`${licence.user_id || i}-${licence.code || ''}`}><b>{licence.user_email || licence.user_id || 'Licence user'}</b><p className="muted small">{licence.code} · {licence.status || (licence.active ? 'ACTIVE' : 'INACTIVE')} · Expires {time(licence.expires_at)}</p><button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => { const allowed = !(licence.active && !licence.revoked); if (window.confirm(`${allowed ? 'Restore' : 'Revoke'} ${licence.code} access for ${licence.user_email || licence.user_id}?`)) void act(`licence-${i}`, () => api(`/api/admin/licence-users/${encodeURIComponent(licence.user_id)}/${encodeURIComponent(licence.code)}/access`, 'POST', { allowed })); }}>{licence.active && !licence.revoked ? 'Revoke Licence Access' : 'Restore Licence Access'}</button></div>)}</div>}
+              <div className="subtle-card stack">
+                <b>CUSTOMER MEMBERS</b>
+                <label className="field">
+                  <span>ADD ACTIVE CUSTOMER</span>
+                  <select value={userId} onChange={(event) => setUserId(event.target.value)}>
+                    <option value="">Select customer</option>
+                    {availableCustomers.filter((customer) => !members.some((member) => member.user_id === customer.id)).map((customer) => (
+                      <option key={customer.id} value={customer.id}>{customer.email}{customer.assigned_company_name ? ` · already assigned to ${customer.assigned_company_name}` : ''}</option>
+                    ))}
+                  </select>
+                </label>
+                <button type="button" className="btn outline" disabled={busy || !userId || !selectedCompany.is_active} onClick={() => void assign()}>Assign customer</button>
+                {members.map((member) => <div className="row-between" key={member.user_id}><span>{member.email}</span><button type="button" className="btn danger compact" disabled={busy} onClick={() => void remove(member.user_id)}>Remove</button></div>)}
+                {members.length === 0 && <p className="muted small">No customers assigned.</p>}
+              </div>
 
-    {section === 'Connectors' && <div className="stack"><h3>CONNECTORS</h3>{objectRows(connectors, ['id','installation_id','hostname','version','active','revoked','last_seen','assigned_account_count'])}</div>}
-    {section === 'Workers' && <div className="stack"><h3>WORKERS</h3>{workers.length === 0 ? <p className="muted">No workers returned.</p> : workers.map(worker => <div className="subtle-card stack" key={worker.id}><b>{worker.hostname || worker.id}</b><p className="muted small">Worker: {worker.id} · Status: {worker.active ? 'ACTIVE' : 'INACTIVE'} · Version: {worker.version || '—'} · Last heartbeat: {time(worker.last_seen)} · Assigned accounts: {worker.assigned_account_count ?? 0}</p><div className="row" style={{ flexWrap: 'wrap', gap: 6 }}><button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => void loadWorkerLogs(String(worker.id))}>Load Worker Logs</button><button className="btn outline" type="button" disabled={Boolean(busy) || Boolean(worker.revoked)} onClick={() => { if (window.confirm(`Revoke worker ${worker.id}? Existing leases remain until their safe expiry.`)) void act(`revoke-worker-${worker.id}`, () => api(`/api/admin/workers/${encodeURIComponent(worker.id)}/revoke`, 'POST', {})); }}>Revoke Worker</button></div>{workerLogs[String(worker.id)] && <pre className="subtle-card" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 300, overflowY: 'auto' }}>{pretty(workerLogs[String(worker.id)])}</pre>}</div>)}</div>}
+              <div className="subtle-card stack">
+                <b>COMPANY MT5 ACCOUNTS</b>
+                {integrationLoading ? <p className="muted small">Loading BOT account data…</p> : companyAccounts.length === 0 ? <p className="muted small">No MT5 accounts belong to this company’s assigned customers.</p> : companyAccounts.map((account) => {
+                  const telemetryAge = account.telemetry?.age_seconds;
+                  const telemetryFresh = typeof telemetryAge === 'number' && telemetryAge >= 0 && telemetryAge <= TELEMETRY_FRESH_SECONDS;
+                  const accountActive = account.is_active !== false;
+                  return (
+                    <div className="subtle-card stack" key={account.id}>
+                      <div className="row-between"><b>{account.broker || 'MT5'} · {account.login || account.id}</b><span className={`pill ${account.actual_state === 'RUNNING' || account.actual_state === 'MANAGING' ? 'pill-green' : ''}`}>{account.is_active === false ? 'ACCOUNT INACTIVE' : account.actual_state || account.desired_state || 'UNKNOWN'}</span></div>
+                      <p className="muted small">{account.mode?.toUpperCase() || '—'} · {account.server || 'Server unknown'} · {account.connection || 'connection unknown'}</p>
+                      <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                        <span className="small">Balance: {money(account.telemetry?.balance)}</span>
+                        <span className="small">Equity: {money(account.telemetry?.equity)}</span>
+                        <span className="small">Floating: {money(account.telemetry?.profit)}</span>
+                        <span className="small">Open positions: {account.telemetry?.open_positions_count ?? '—'}</span>
+                      </div>
+                      <p className="muted small">Telemetry: {telemetryFresh ? `fresh · ${Math.floor(telemetryAge as number)}s old` : 'STALE / NOT RECEIVED'} · broker connected: {account.telemetry?.mt5_connected === true ? 'yes' : 'no'}</p>
+                      <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                        {(['START', 'STOP', 'EMERGENCY_STOP', 'CLOSE_ALL', 'RESET'] as const).map((command) => (
+                          <button key={command} type="button" className="btn outline compact" disabled={busy || (command === 'START' && (!selectedCompany.is_active || !accountActive))} onClick={() => void accountCommand(account, command)}>{command}</button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
 
-    {section === 'Email / Notifications' && <div className="stack"><h3>EMAIL / NOTIFICATIONS</h3><p className="muted small">This section reports the existing notification outbox and WhatsApp integration. It does not claim delivery when a message is only queued.</p>{(data['Email / Notifications']?.users || []).map((user: any) => <div className="subtle-card row-between" key={user.id}><div><b>{user.email}</b><p className="muted small">Eligible: {String(user.notification_eligible)} · Last: {user.latest_notification_status || 'No notification'}</p></div><button className="btn outline" type="button" disabled={Boolean(busy)} onClick={() => void act(`notice-${user.id}`, () => api(`/api/admin/whatsapp/users/${encodeURIComponent(user.id)}/eligibility`, 'PATCH', { eligible: !user.notification_eligible }))}>{user.notification_eligible ? 'Disable Notices' : 'Enable Notices'}</button></div>)}{objectRows(data['Email / Notifications']?.notifications || [], ['email','recipient','status','attempts','created_at','sent_at','last_error'])}</div>}
+              <div className="subtle-card stack">
+                <b>LINKED CONNECTORS / WINDOWS WORKERS</b>
+                {integrationLoading ? <p className="muted small">Loading connector data…</p> : companyConnectors.length === 0 ? <p className="muted small">No worker currently holds an unexpired lease for an account assigned to this company. A connector may serve accounts from more than one company.</p> : companyConnectors.map((worker) => (
+                  <div className="row-between" key={worker.id}>
+                    <div><b>{worker.hostname || worker.installation_id || worker.id}</b><p className="muted small">{worker.version || 'Version unknown'} · {worker.active && !worker.revoked ? 'ACTIVE' : worker.revoked ? 'REVOKED' : 'OFFLINE'} · {(worker.assigned_accounts || []).filter((assignment) => Number(assignment.lease_expires_at || 0) > Date.now() / 1000).length} active leases in total</p></div>
+                    <span className={`pill ${worker.active && !worker.revoked ? 'pill-green' : ''}`}>{worker.active && !worker.revoked ? 'ACTIVE' : 'INACTIVE'}</span>
+                  </div>
+                ))}
+              </div>
 
-    {section === 'Security Center' && <div className="stack"><h3>SECURITY CENTER</h3><div className="metric-grid">{card('AUTH ATTEMPTS · 15 MIN', data['Security Center']?.auth_attempts_15m)}{card('LIVE REFRESH SESSIONS', data['Security Center']?.live_refresh_sessions)}{card('MFA', data['Security Center']?.mfa_enabled ? 'ENABLED' : 'NOT IMPLEMENTED')}</div><p className="muted small">MFA is explicitly reported as not implemented; it is not represented as enabled. Owner access is enforced by configured owner email plus database admin role.</p>{objectRows(data['Security Center']?.flagged_customers || [], ['email','is_banned','is_suspended','web_blocked','ban_reason','suspension_reason','web_block_reason'])}</div>}
-
-    {section === 'Companies Admin' && <CompanyManagementPanel />}
-    {section === 'Analytics' && <div className="stack"><h3>ANALYTICS · DATABASE RECORDS</h3><pre className="subtle-card" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{pretty(data.Analytics || {})}</pre><p className="muted small">Trading analytics are not fabricated here. Live account metrics are displayed under MT5 Accounts from BOT telemetry.</p></div>}
-    {section === 'Global Search' && <div className="stack"><h3>GLOBAL SEARCH</h3><label className="field"><span>CUSTOMER EMAIL / ID / AUDIT ACTION</span><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search at least 2 characters"/></label><button className="btn" type="button" disabled={busy === 'search'} onClick={() => void searchNow()}>{busy === 'search' ? 'Searching…' : 'Search'}</button><h4>Customers</h4>{objectRows(searchResults?.customers || [], ['email','id','is_active','created_at'])}<h4>Audit matches</h4>{objectRows(searchResults?.audit || [], ['actor_email','action','target_type','target_id','created_at'])}</div>}
-    {section === 'Audit History' && <div className="stack"><h3>AUDIT HISTORY</h3>{objectRows(audit, ['source','actor_email','action','target_type','target_id','target','created_at','details'])}</div>}
-    {section === 'System Configuration' && <div className="stack"><h3>SYSTEM CONFIGURATION · SAFE STATUS ONLY</h3><p className="muted small">Secret values are never returned to the browser. Change actual environment variables in the hosting provider, not from this dashboard.</p>{objectRows(data['System Configuration']?.configuration ? [data['System Configuration'].configuration] : [], ['service','environment','database_configured','bot_api_configured','jwt_secret_configured','web_shared_secret_configured','owner_email_configured','smtp_configured','whatsapp_configured','cors_origins_configured','mfa_enabled','secret_values_exposed'])}</div>}
-  </section>;
+              <div className="subtle-card stack">
+                <b>COMPANY AUDIT HISTORY</b>
+                {audit.length === 0 ? <p className="muted small">No company-specific audit events recorded yet.</p> : audit.map((item, index) => (
+                  <div className="row-between" key={item.id || `${item.action}-${index}`}><div><b>{item.action}</b><p className="muted small">{item.actor_email || 'Administrator'} · {item.target || ''}</p></div><span className="muted small">{when(item.created_at)}</span></div>
+                ))}
+              </div>
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
 }
