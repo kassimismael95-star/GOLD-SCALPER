@@ -1,4 +1,4 @@
-import CompaniesAdminPanel from './components/CompaniesAdminPanel';
+import CompaniesAdminPanel from './Components/CompaniesAdminPanel';
 import React, { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, Bot, CheckCircle2, Eye, EyeOff, House, KeyRound, Layers, Loader2, LockKeyhole, LogOut, Plug, Power, RotateCcw, Settings, Square, TrendingUp, Wallet, Zap, Monitor, } from 'lucide-react';
 import { api, clearAuthTokens, logout, restoreSession, saveTokens } from '@/lib/api';
