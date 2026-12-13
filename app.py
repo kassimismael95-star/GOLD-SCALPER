@@ -202,6 +202,34 @@ def init_db():
         """)
 
 
+        # Multi-company administration: additive, non-destructive migration.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS companies (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, code TEXT NOT NULL UNIQUE,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE, created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS company_members (
+                company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                assigned_at DOUBLE PRECISION NOT NULL, assigned_by TEXT NOT NULL,
+                PRIMARY KEY(company_id, user_id)
+            )
+        """)
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_company_members_user ON company_members(user_id)")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS company_audit (
+                id TEXT PRIMARY KEY, company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+                actor_user_id TEXT NOT NULL, actor_email TEXT, action TEXT NOT NULL,
+                target TEXT, details JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at DOUBLE PRECISION NOT NULL
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS ix_company_audit_company_time ON company_audit(company_id, created_at DESC)")
+
+
 
 def _whatsapp_is_configured() -> bool:
     return bool(
@@ -1583,6 +1611,150 @@ def create_app():
             ],
             "whatsapp_configured": _whatsapp_is_configured(),
         })
+
+    # Admin-only Companies management. All authorization is checked against the
+    # authenticated database-backed user; browser-supplied roles are never trusted.
+    def require_company_admin():
+        user = getattr(g, "current_user", None)
+        if not user or user.role != "admin" or not bool(user.is_active):
+            return None, (jsonify({"error": "Administrator access is required."}), 403)
+        return user, None
+
+    def record_company_audit(con, admin, company_id, action, target=None, details=None):
+        actor_id = str(getattr(admin, "id", ""))
+        actor_email = str(getattr(admin, "email", "") or "")
+        con.execute(
+            "INSERT INTO company_audit(id,company_id,actor_user_id,actor_email,action,target,details,created_at) "
+            "VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s)",
+            (secrets.token_hex(16), company_id, actor_id, actor_email, action,
+             str(target)[:200] if target is not None else None,
+             json.dumps(details or {}, separators=(",", ":")), time.time()),
+        )
+
+    @app.get("/api/admin/companies")
+    def admin_companies_list():
+        admin, denied = require_company_admin()
+        if denied: return denied
+        with db() as con:
+            rows = con.execute("""
+                SELECT c.id, c.name, c.code, c.is_active, c.created_at, c.updated_at,
+                       COUNT(DISTINCT cm.user_id) AS member_count
+                FROM companies c LEFT JOIN company_members cm ON cm.company_id=c.id
+                GROUP BY c.id ORDER BY c.created_at DESC
+            """).fetchall()
+        return jsonify({"companies": [dict(r) for r in rows]})
+
+    @app.post("/api/admin/companies")
+    def admin_companies_create():
+        admin, denied = require_company_admin()
+        if denied: return denied
+        data = request.get_json(silent=True) or {}
+        name = str(data.get("name", "")).strip()[:120]
+        code = re.sub(r"[^A-Z0-9_-]", "", str(data.get("code", "")).strip().upper())[:32]
+        if not name or not code:
+            return jsonify({"error": "Company name and unique code are required."}), 400
+        now = time.time(); cid = secrets.token_hex(16)
+        try:
+            with db() as con:
+                con.execute("INSERT INTO companies(id,name,code,is_active,created_at,updated_at) VALUES(%s,%s,%s,TRUE,%s,%s)", (cid,name,code,now,now))
+                record_company_audit(con, admin, cid, "company_created", code, {"name": name, "code": code})
+        except pg_errors.UniqueViolation:
+            return jsonify({"error": "That company code is already in use."}), 409
+        return jsonify({"company": {"id":cid,"name":name,"code":code,"is_active":True,"created_at":now}}), 201
+
+    @app.patch("/api/admin/companies/<company_id>")
+    def admin_companies_update(company_id):
+        admin, denied = require_company_admin()
+        if denied: return denied
+        data = request.get_json(silent=True) or {}; fields=[]; values=[]
+        if "name" in data:
+            name=str(data.get("name", "")).strip()[:120]
+            if not name: return jsonify({"error":"Company name cannot be empty."}),400
+            fields.append("name=%s"); values.append(name)
+        if "is_active" in data:
+            if not isinstance(data["is_active"], bool):
+                return jsonify({"error": "is_active must be true or false."}), 400
+            fields.append("is_active=%s"); values.append(data["is_active"])
+        if not fields: return jsonify({"error":"No supported company fields supplied."}),400
+        fields.append("updated_at=%s"); values.append(time.time()); values.append(company_id)
+        with db() as con:
+            cur=con.execute("UPDATE companies SET "+", ".join(fields)+" WHERE id=%s",tuple(values))
+            if cur.rowcount == 0: return jsonify({"error":"Company not found."}),404
+            record_company_audit(con, admin, company_id, "company_updated", company_id, {k: data[k] for k in ("name", "is_active") if k in data})
+        return jsonify({"ok":True})
+
+    @app.get("/api/admin/companies/<company_id>/audit")
+    def admin_company_audit(company_id):
+        admin, denied = require_company_admin()
+        if denied: return denied
+        with db() as con:
+            company = con.execute("SELECT id FROM companies WHERE id=%s", (company_id,)).fetchone()
+            if not company: return jsonify({"error": "Company not found."}), 404
+            rows = con.execute(
+                "SELECT id,actor_user_id,actor_email,action,target,details,created_at "
+                "FROM company_audit WHERE company_id=%s ORDER BY created_at DESC LIMIT 200",
+                (company_id,),
+            ).fetchall()
+        return jsonify({"audit": [dict(r) for r in rows]})
+
+    @app.get("/api/admin/companies/customers")
+    def admin_companies_customers():
+        admin, denied = require_company_admin()
+        if denied: return denied
+        with db() as con:
+            rows=con.execute("""
+                SELECT u.id, u.email, u.created_at,
+                       cm.company_id AS assigned_company_id,
+                       c.name AS assigned_company_name
+                FROM users u
+                LEFT JOIN company_members cm ON cm.user_id=u.id
+                LEFT JOIN companies c ON c.id=cm.company_id
+                WHERE u.role='customer' AND u.is_active=TRUE
+                ORDER BY u.email LIMIT 1000
+            """).fetchall()
+        return jsonify({"customers":[dict(r) for r in rows]})
+
+    @app.get("/api/admin/companies/<company_id>/members")
+    def admin_company_members(company_id):
+        admin, denied = require_company_admin()
+        if denied: return denied
+        with db() as con:
+            company=con.execute("SELECT id FROM companies WHERE id=%s",(company_id,)).fetchone()
+            if not company: return jsonify({"error":"Company not found."}),404
+            rows=con.execute("SELECT u.id AS user_id,u.email,cm.assigned_at FROM company_members cm JOIN users u ON u.id=cm.user_id WHERE cm.company_id=%s ORDER BY u.email",(company_id,)).fetchall()
+        return jsonify({"members":[dict(r) for r in rows]})
+
+    @app.post("/api/admin/companies/<company_id>/members")
+    def admin_company_member_add(company_id):
+        admin, denied = require_company_admin()
+        if denied: return denied
+        data=request.get_json(silent=True) or {}; uid=str(data.get("user_id", "")).strip()
+        if not uid: return jsonify({"error":"Customer user_id is required."}),400
+        now=time.time()
+        with db() as con:
+            company=con.execute("SELECT id,is_active FROM companies WHERE id=%s",(company_id,)).fetchone()
+            user=con.execute("SELECT id,role,is_active FROM users WHERE id=%s",(uid,)).fetchone()
+            if not company: return jsonify({"error":"Company not found."}),404
+            if not company["is_active"]: return jsonify({"error":"Reactivate the company before assigning customers."}),409
+            if not user or user["role"]!="customer" or not user["is_active"]: return jsonify({"error":"An active customer account is required."}),404
+            cur=con.execute("INSERT INTO company_members(company_id,user_id,assigned_at,assigned_by) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",(company_id,uid,now,str(admin.id)))
+            if cur.rowcount == 0:
+                existing=con.execute("SELECT company_id FROM company_members WHERE user_id=%s",(uid,)).fetchone()
+                if existing and str(existing["company_id"]) != str(company_id):
+                    return jsonify({"error":"This customer is already assigned to another company. Remove the existing assignment first."}),409
+            if cur.rowcount:
+                record_company_audit(con, admin, company_id, "customer_assigned", uid, {"user_id": uid})
+        return jsonify({"ok":True}),201
+
+    @app.delete("/api/admin/companies/<company_id>/members/<user_id>")
+    def admin_company_member_remove(company_id,user_id):
+        admin, denied = require_company_admin()
+        if denied: return denied
+        with db() as con:
+            cur = con.execute("DELETE FROM company_members WHERE company_id=%s AND user_id=%s",(company_id,user_id))
+            if cur.rowcount:
+                record_company_audit(con, admin, company_id, "customer_removed", user_id, {"user_id": user_id})
+        return jsonify({"ok":True})
 
     _start_whatsapp_worker(app)
 
