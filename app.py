@@ -231,6 +231,60 @@ def init_db():
 
 
 
+        # Owner-controlled access restrictions and immutable administration audit trail.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS admin_access_restrictions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+                email TEXT NOT NULL,
+                restriction_type TEXT NOT NULL CHECK (restriction_type IN ('permanent_ban','suspension','web_block')),
+                reason TEXT NOT NULL,
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                expires_at DOUBLE PRECISION,
+                created_by TEXT NOT NULL,
+                created_by_email TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL,
+                lifted_by TEXT,
+                lifted_at DOUBLE PRECISION
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS ix_admin_restrictions_email_active ON admin_access_restrictions(email, active)")
+        con.execute("CREATE INDEX IF NOT EXISTS ix_admin_restrictions_user_active ON admin_access_restrictions(user_id, active)")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS admin_audit_log (
+                id TEXT PRIMARY KEY,
+                actor_user_id TEXT NOT NULL,
+                actor_email TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT,
+                reason TEXT,
+                details JSONB NOT NULL DEFAULT '{}'::jsonb,
+                result TEXT NOT NULL DEFAULT 'success',
+                created_at DOUBLE PRECISION NOT NULL
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS ix_admin_audit_time ON admin_audit_log(created_at DESC)")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS auth_activity_log (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                email TEXT NOT NULL,
+                event_type TEXT NOT NULL CHECK (event_type IN ('login_success','login_failed')),
+                created_at DOUBLE PRECISION NOT NULL
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS ix_auth_activity_time ON auth_activity_log(created_at DESC)")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS admin_platform_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value JSONB NOT NULL,
+                updated_by TEXT NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+        """)
+
+
 def _whatsapp_is_configured() -> bool:
     return bool(
         WHATSAPP_ENABLED
@@ -948,6 +1002,23 @@ def create_app():
                 (claims["sub"],),
             ).fetchone()
 
+        if row:
+            with db() as con:
+                restriction = con.execute(
+                    """SELECT restriction_type, reason, expires_at
+                       FROM admin_access_restrictions
+                       WHERE active=TRUE AND (user_id=%s OR email=%s)
+                         AND (expires_at IS NULL OR expires_at>%s)
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (row["id"], row["email"], time.time()),
+                ).fetchone()
+            if restriction:
+                return jsonify({
+                    "error": "This account is restricted from accessing GOLD SCALPER.",
+                    "restriction": restriction["restriction_type"],
+                    "reason": restriction["reason"],
+                }), 403
+
         if (
             not row
             or not row["is_active"]
@@ -1073,6 +1144,19 @@ def create_app():
 
         try:
             with db() as con:
+                registration_setting = con.execute("SELECT setting_value FROM admin_platform_settings WHERE setting_key='registrations_enabled'").fetchone()
+                if registration_setting and not bool(registration_setting["setting_value"].get("enabled", True)):
+                    return jsonify({"error": "New customer registration is temporarily disabled by the platform owner."}), 403
+                blocked = con.execute(
+                    """SELECT restriction_type FROM admin_access_restrictions
+                       WHERE email=%s AND active=TRUE
+                         AND (expires_at IS NULL OR expires_at>%s)
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (email, time.time()),
+                ).fetchone()
+                if blocked and blocked["restriction_type"] in ("permanent_ban", "web_block"):
+                    return jsonify({"error": "This email is not permitted to register for GOLD SCALPER."}), 403
+
                 existing = con.execute(
                     "SELECT 1 FROM users WHERE email = %s",
                     (email,),
@@ -1256,7 +1340,6 @@ def create_app():
                 "SELECT * FROM users WHERE email = %s",
                 (email,),
             ).fetchone()
-
         if (
             not row
             or not isinstance(password, str)
@@ -1265,9 +1348,27 @@ def create_app():
                 password,
             )
         ):
+            with db() as con:
+                con.execute("INSERT INTO auth_activity_log(id,user_id,email,event_type,created_at) VALUES(%s,%s,%s,'login_failed',%s)",
+                            (secrets.token_hex(16), str(row["id"]) if row else None, email[:254] or "unknown", time.time()))
             return jsonify({
                 "error": "Email or password is incorrect."
             }), 401
+
+        with db() as con:
+            restriction = con.execute(
+                """SELECT restriction_type,reason FROM admin_access_restrictions
+                   WHERE email=%s AND active=TRUE
+                     AND (expires_at IS NULL OR expires_at>%s)
+                   ORDER BY created_at DESC LIMIT 1""",
+                (email, time.time()),
+            ).fetchone()
+        if restriction:
+            return jsonify({
+                "error": "This account is restricted from signing in to GOLD SCALPER.",
+                "restriction": restriction["restriction_type"],
+                "reason": restriction["reason"],
+            }), 403
 
         if not row["is_active"]:
             return jsonify({
@@ -1275,6 +1376,9 @@ def create_app():
             }), 403
 
         # No email_verified check here.
+        with db() as con:
+            con.execute("INSERT INTO auth_activity_log(id,user_id,email,event_type,created_at) VALUES(%s,%s,%s,'login_success',%s)",
+                        (secrets.token_hex(16), str(row["id"]), str(row["email"]), time.time()))
         return jsonify(issue_session(row))
 
     # REFRESH TOKEN
@@ -1433,9 +1537,11 @@ def create_app():
         if not user:
             return None
 
+        owner_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+        is_owner = bool(owner_email and user.role == "admin" and str(user.email).strip().lower() == owner_email)
         return {
             "user_id": str(user.id),
-            "role": user.role,
+            "role": "admin" if is_owner else "customer",
             "is_active": bool(user.is_active),
             "email": str(user.email),
         }
@@ -1466,8 +1572,10 @@ def create_app():
     # protects these routes; authorization is checked against the DB-backed role.
     def require_admin_user():
         user = getattr(g, "current_user", None)
-        if not user or user.role != "admin":
-            return jsonify({"error": "Administrator access is required."}), 403
+        owner_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+        if (not user or user.role != "admin" or not owner_email
+                or str(user.email).strip().lower() != owner_email):
+            return jsonify({"error": "Owner administrator access is required."}), 403
         return None
 
     @app.get("/api/admin/whatsapp/users")
@@ -1616,8 +1724,10 @@ def create_app():
     # authenticated database-backed user; browser-supplied roles are never trusted.
     def require_company_admin():
         user = getattr(g, "current_user", None)
-        if not user or user.role != "admin" or not bool(user.is_active):
-            return None, (jsonify({"error": "Administrator access is required."}), 403)
+        owner_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+        if (not user or user.role != "admin" or not bool(user.is_active)
+                or not owner_email or str(user.email).strip().lower() != owner_email):
+            return None, (jsonify({"error": "Owner administrator access is required."}), 403)
         return user, None
 
     def record_company_audit(con, admin, company_id, action, target=None, details=None):
@@ -1757,6 +1867,179 @@ def create_app():
         return jsonify({"ok":True})
 
     _start_whatsapp_worker(app)
+
+
+    # ------------------------------------------------------------------
+    # OWNER-ONLY ADMIN PORTAL API
+    # BOOTSTRAP_ADMIN_EMAIL is the single owner identity. A role value alone
+    # is insufficient: every route checks both the DB role and exact email.
+    # ------------------------------------------------------------------
+    def require_owner_admin():
+        user = getattr(g, "current_user", None)
+        owner_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+        if (not user or not owner_email or user.role != "admin"
+                or str(user.email).strip().lower() != owner_email):
+            return None, (jsonify({"error": "Owner administrator access is required."}), 403)
+        return user, None
+
+    def owner_audit(actor, action, target_type, target_id=None, reason=None, details=None):
+        with db() as con:
+            con.execute(
+                """INSERT INTO admin_audit_log
+                   (id,actor_user_id,actor_email,action,target_type,target_id,reason,details,result,created_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,'success',%s)""",
+                (secrets.token_hex(16), str(actor.id), str(actor.email), action,
+                 target_type, str(target_id) if target_id is not None else None,
+                 (str(reason or '')[:1000] or None),
+                 json.dumps(details or {}, separators=(",", ":")), time.time()),
+            )
+
+    @app.get("/api/admin/owner/session")
+    def owner_admin_session():
+        actor, denied = require_owner_admin()
+        if denied: return denied
+        return jsonify({"authorized": True, "email": actor.email, "role": "owner", "server_time": time.time()})
+
+    @app.get("/api/admin/owner/overview")
+    def owner_admin_overview():
+        actor, denied = require_owner_admin()
+        if denied: return denied
+        now = time.time()
+        with db() as con:
+            counts = con.execute("""SELECT COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE is_active=TRUE) AS active,
+                COUNT(*) FILTER (WHERE email_verified=TRUE) AS verified,
+                COUNT(*) FILTER (WHERE role='admin') AS admins,
+                COUNT(*) FILTER (WHERE created_at>%s) AS new_24h
+                FROM users""", (now-86400,)).fetchone()
+            restrictions = con.execute("""SELECT restriction_type,COUNT(*) AS n
+                FROM admin_access_restrictions WHERE active=TRUE
+                AND (expires_at IS NULL OR expires_at>%s) GROUP BY restriction_type""", (now,)).fetchall()
+            recent = con.execute("""SELECT id,actor_email,action,target_type,target_id,reason,details,result,created_at
+                FROM admin_audit_log ORDER BY created_at DESC LIMIT 12""").fetchall()
+        return jsonify({"customers": dict(counts), "restrictions": {r["restriction_type"]: int(r["n"]) for r in restrictions},
+                        "recent_audit": [dict(r) for r in recent], "generated_at": now,
+                        "web": {"status": "online", "database": "connected"}})
+
+    @app.get("/api/admin/owner/customers")
+    def owner_admin_customers():
+        actor, denied = require_owner_admin()
+        if denied: return denied
+        q = str(request.args.get("q", "")).strip().lower()[:160]
+        limit = min(250, max(1, int(request.args.get("limit", 150))))
+        params = []
+        where = ""
+        if q:
+            where = "WHERE lower(u.email) LIKE %s OR u.id ILIKE %s"
+            params.extend([f"%{q}%", f"%{q}%"])
+        params.append(time.time())
+        params.append(limit)
+        with db() as con:
+            rows = con.execute(f"""SELECT u.id,u.email,u.role,u.is_active,u.email_verified,u.created_at,
+                r.restriction_type,r.reason AS restriction_reason,r.expires_at AS restriction_expires_at
+                FROM users u LEFT JOIN LATERAL (
+                  SELECT restriction_type,reason,expires_at FROM admin_access_restrictions
+                  WHERE active=TRUE AND (user_id=u.id OR email=u.email)
+                    AND (expires_at IS NULL OR expires_at>%s)
+                  ORDER BY created_at DESC LIMIT 1
+                ) r ON TRUE {where}
+                ORDER BY u.created_at DESC LIMIT %s""", tuple([params[0]] + params[1:] if q else params)).fetchall()
+        return jsonify({"customers": [dict(r) for r in rows], "generated_at": time.time()})
+
+    @app.post("/api/admin/owner/customers/<user_id>/restriction")
+    def owner_admin_restrict_customer(user_id):
+        actor, denied = require_owner_admin()
+        if denied: return denied
+        data = request.get_json(silent=True) or {}
+        kind = str(data.get("restriction_type", ""))
+        reason = str(data.get("reason", "")).strip()[:1000]
+        if kind not in ("permanent_ban", "suspension", "web_block") or not reason:
+            return jsonify({"error": "Choose a valid restriction and provide a reason."}), 400
+        expires = None
+        if kind == "suspension":
+            try: expires = float(data.get("expires_at"))
+            except (TypeError, ValueError): return jsonify({"error": "A suspension expiry is required."}), 400
+            if expires <= time.time() or expires > time.time()+366*86400:
+                return jsonify({"error": "Suspension expiry must be within the next 366 days."}), 400
+        with db() as con:
+            target = con.execute("SELECT id,email,role FROM users WHERE id=%s", (user_id,)).fetchone()
+            if not target: return jsonify({"error": "Customer not found."}), 404
+            if target["role"] == "admin" or str(target["email"]).lower() == str(actor.email).lower():
+                return jsonify({"error": "The owner/admin account cannot be restricted through customer controls."}), 400
+            con.execute("""UPDATE admin_access_restrictions SET active=FALSE,lifted_by=%s,lifted_at=%s
+                WHERE (user_id=%s OR email=%s) AND active=TRUE""", (str(actor.id),time.time(),target["id"],target["email"]))
+            con.execute("""INSERT INTO admin_access_restrictions
+                (id,user_id,email,restriction_type,reason,active,expires_at,created_by,created_by_email,created_at)
+                VALUES (%s,%s,%s,%s,%s,TRUE,%s,%s,%s,%s)""",
+                (secrets.token_hex(16),target["id"],target["email"],kind,reason,expires,str(actor.id),str(actor.email),time.time()))
+            con.execute("UPDATE users SET token_version=token_version+1 WHERE id=%s", (target["id"],))
+            con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (target["id"],))
+        owner_audit(actor, "customer_restricted", "customer", user_id, reason, {"email": target["email"], "restriction_type": kind, "expires_at": expires})
+        return jsonify({"ok": True, "customer_id": user_id, "restriction_type": kind, "sessions_revoked": True})
+
+    @app.post("/api/admin/owner/customers/<user_id>/restore")
+    def owner_admin_restore_customer(user_id):
+        actor, denied = require_owner_admin()
+        if denied: return denied
+        data = request.get_json(silent=True) or {}
+        reason = str(data.get("reason", "")).strip()[:1000]
+        if not reason: return jsonify({"error": "A restoration reason is required."}), 400
+        with db() as con:
+            target = con.execute("SELECT id,email FROM users WHERE id=%s", (user_id,)).fetchone()
+            if not target: return jsonify({"error": "Customer not found."}), 404
+            con.execute("""UPDATE admin_access_restrictions SET active=FALSE,lifted_by=%s,lifted_at=%s
+                WHERE (user_id=%s OR email=%s) AND active=TRUE""", (str(actor.id),time.time(),target["id"],target["email"]))
+            con.execute("UPDATE users SET is_active=TRUE,token_version=token_version+1 WHERE id=%s", (target["id"],))
+            con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (target["id"],))
+        owner_audit(actor, "customer_restored", "customer", user_id, reason, {"email": target["email"]})
+        return jsonify({"ok": True, "customer_id": user_id, "sessions_revoked": True})
+
+    @app.get("/api/admin/owner/security-events")
+    def owner_admin_security_events():
+        actor, denied = require_owner_admin()
+        if denied: return denied
+        limit = min(500, max(1, int(request.args.get("limit", 200))))
+        with db() as con:
+            rows = con.execute("SELECT id,user_id,email,event_type,created_at FROM auth_activity_log ORDER BY created_at DESC LIMIT %s", (limit,)).fetchall()
+        return jsonify({"events": [dict(r) for r in rows]})
+
+    @app.get("/api/admin/owner/audit")
+    def owner_admin_audit():
+        actor, denied = require_owner_admin()
+        if denied: return denied
+        limit = min(500, max(1, int(request.args.get("limit", 200))))
+        with db() as con:
+            rows = con.execute("""SELECT id,actor_user_id,actor_email,action,target_type,target_id,reason,details,result,created_at
+                FROM admin_audit_log ORDER BY created_at DESC LIMIT %s""", (limit,)).fetchall()
+        return jsonify({"events": [dict(r) for r in rows]})
+
+    @app.get("/api/admin/owner/settings")
+    def owner_admin_settings_get():
+        actor, denied = require_owner_admin()
+        if denied: return denied
+        with db() as con:
+            row = con.execute("SELECT setting_value,updated_at FROM admin_platform_settings WHERE setting_key='registrations_enabled'").fetchone()
+        enabled = True if not row else bool(row["setting_value"].get("enabled", True))
+        return jsonify({"registrations_enabled": enabled, "updated_at": row["updated_at"] if row else None})
+
+    @app.patch("/api/admin/owner/settings/registrations")
+    def owner_admin_registration_setting():
+        actor, denied = require_owner_admin()
+        if denied: return denied
+        data = request.get_json(silent=True) or {}
+        enabled = data.get("enabled")
+        reason = str(data.get("reason", "")).strip()[:1000]
+        if not isinstance(enabled, bool) or not reason:
+            return jsonify({"error": "A boolean setting and reason are required."}), 400
+        with db() as con:
+            con.execute("""INSERT INTO admin_platform_settings(setting_key,setting_value,updated_by,updated_at)
+                VALUES('registrations_enabled',%s::jsonb,%s,%s)
+                ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value,
+                updated_by=EXCLUDED.updated_by,updated_at=EXCLUDED.updated_at""",
+                (json.dumps({"enabled":enabled}),str(actor.id),time.time()))
+        owner_audit(actor, "registration_setting_changed", "platform", "registrations", reason, {"enabled":enabled})
+        return jsonify({"ok": True, "registrations_enabled": enabled})
+
 
     @app.errorhandler(413)
     def too_large(_error):
