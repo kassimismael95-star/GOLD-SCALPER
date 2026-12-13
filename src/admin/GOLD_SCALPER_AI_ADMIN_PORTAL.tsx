@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Activity, ArrowLeft, Ban, Bot, Building2, CheckCircle2, Clock3, Cpu, FileText, Gauge, KeyRound, LayoutDashboard, LockKeyhole, LogOut, RefreshCw, Search, Server, Shield, ShieldAlert, ShieldCheck, Users, XCircle } from 'lucide-react';
 import { api } from '@/lib/api';
-import CompaniesAdminPanel from '@/components/CompaniesAdminPanel';
+import CompaniesAdminPanel from '@/Components/CompaniesAdminPanel';
 
 type Customer = { id:string; email:string; role:string; is_active:boolean; email_verified:boolean; created_at:number; restriction_type?:string|null; restriction_reason?:string|null; restriction_expires_at?:number|null };
 type Overview = { customers:{total:number;active:number;verified:number;admins:number;new_24h:number}; restrictions:Record<string,number>; recent_audit:Array<any>; generated_at:number; web:{status:string;database:string} };
-type Section = 'overview'|'customers'|'mt5'|'licences'|'workers'|'operations'|'companies'|'security'|'audit'|'settings';
+type Section = 'overview'|'customers'|'mt5'|'licences'|'connectors'|'workers'|'operations'|'companies'|'security'|'audit'|'settings';
 const sections:Array<{id:Section;label:string;icon:React.ReactNode}>=[{id:'overview',label:'Command center',icon:<LayoutDashboard/>},{id:'customers',label:'Customers & access',icon:<Users/>},{id:'mt5',label:'MT5 account registry',icon:<Bot/>},{id:'licences',label:'Licence control',icon:<KeyRound/>},{id:'connectors',label:'Connector fleet',icon:<Cpu/>},{id:'workers',label:'Worker management',icon:<Server/>},{id:'operations',label:'BOT operations',icon:<Activity/>},{id:'companies',label:'Companies',icon:<Building2/>},{id:'security',label:'Security center',icon:<Shield/>},{id:'audit',label:'Audit history',icon:<FileText/>},{id:'settings',label:'Platform settings',icon:<Gauge/>}];
 const when=(v:any)=>v?new Date(Number(v)*1000).toLocaleString():'—';
 const err=(e:unknown)=>e instanceof Error?e.message:'Request failed. Please retry.';
