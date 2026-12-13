@@ -41,7 +41,7 @@ from flask import Flask, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from web_bot_bridge import create_blueprint
+from web_bot_bridge import BotBridge, BotBridgeError, create_blueprint
 
 
 APP_NAME = "Gold Scalper WEB API"
@@ -229,60 +229,51 @@ def init_db():
         """)
         con.execute("CREATE INDEX IF NOT EXISTS ix_company_audit_company_time ON company_audit(company_id, created_at DESC)")
 
-
-
-        # Owner-controlled access restrictions and immutable administration audit trail.
+        # Owner-admin access controls and immutable administrative audit trail.
         con.execute("""
-            CREATE TABLE IF NOT EXISTS admin_access_restrictions (
-                id TEXT PRIMARY KEY,
-                user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-                email TEXT NOT NULL,
-                restriction_type TEXT NOT NULL CHECK (restriction_type IN ('permanent_ban','suspension','web_block')),
-                reason TEXT NOT NULL,
-                active BOOLEAN NOT NULL DEFAULT TRUE,
-                expires_at DOUBLE PRECISION,
-                created_by TEXT NOT NULL,
-                created_by_email TEXT NOT NULL,
-                created_at DOUBLE PRECISION NOT NULL,
-                lifted_by TEXT,
-                lifted_at DOUBLE PRECISION
-            )
-        """)
-        con.execute("CREATE INDEX IF NOT EXISTS ix_admin_restrictions_email_active ON admin_access_restrictions(email, active)")
-        con.execute("CREATE INDEX IF NOT EXISTS ix_admin_restrictions_user_active ON admin_access_restrictions(user_id, active)")
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS admin_audit_log (
-                id TEXT PRIMARY KEY,
-                actor_user_id TEXT NOT NULL,
-                actor_email TEXT NOT NULL,
-                action TEXT NOT NULL,
-                target_type TEXT NOT NULL,
-                target_id TEXT,
-                reason TEXT,
-                details JSONB NOT NULL DEFAULT '{}'::jsonb,
-                result TEXT NOT NULL DEFAULT 'success',
-                created_at DOUBLE PRECISION NOT NULL
-            )
-        """)
-        con.execute("CREATE INDEX IF NOT EXISTS ix_admin_audit_time ON admin_audit_log(created_at DESC)")
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS auth_activity_log (
-                id TEXT PRIMARY KEY,
-                user_id TEXT,
-                email TEXT NOT NULL,
-                event_type TEXT NOT NULL CHECK (event_type IN ('login_success','login_failed')),
-                created_at DOUBLE PRECISION NOT NULL
-            )
-        """)
-        con.execute("CREATE INDEX IF NOT EXISTS ix_auth_activity_time ON auth_activity_log(created_at DESC)")
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS admin_platform_settings (
-                setting_key TEXT PRIMARY KEY,
-                setting_value JSONB NOT NULL,
-                updated_by TEXT NOT NULL,
+            CREATE TABLE IF NOT EXISTS admin_user_controls (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                is_banned BOOLEAN NOT NULL DEFAULT FALSE,
+                ban_reason TEXT, banned_at DOUBLE PRECISION, banned_by TEXT,
+                is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
+                suspension_reason TEXT, suspended_at DOUBLE PRECISION, suspended_by TEXT,
+                web_blocked BOOLEAN NOT NULL DEFAULT FALSE,
+                web_block_reason TEXT, web_blocked_at DOUBLE PRECISION, web_blocked_by TEXT,
+                bot_suspended BOOLEAN NOT NULL DEFAULT FALSE,
+                bot_suspend_reason TEXT, bot_suspended_at DOUBLE PRECISION, bot_suspended_by TEXT,
                 updated_at DOUBLE PRECISION NOT NULL
             )
         """)
+        con.execute("CREATE INDEX IF NOT EXISTS ix_admin_user_controls_flags ON admin_user_controls(is_banned,is_suspended,web_blocked)")
+        con.execute("ALTER TABLE admin_user_controls ADD COLUMN IF NOT EXISTS bot_suspended BOOLEAN NOT NULL DEFAULT FALSE")
+        con.execute("ALTER TABLE admin_user_controls ADD COLUMN IF NOT EXISTS bot_suspend_reason TEXT")
+        con.execute("ALTER TABLE admin_user_controls ADD COLUMN IF NOT EXISTS bot_suspended_at DOUBLE PRECISION")
+        con.execute("ALTER TABLE admin_user_controls ADD COLUMN IF NOT EXISTS bot_suspended_by TEXT")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS owner_admin_audit (
+                id TEXT PRIMARY KEY, actor_user_id TEXT NOT NULL, actor_email TEXT NOT NULL,
+                action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT,
+                details JSONB NOT NULL DEFAULT '{}'::jsonb, created_at DOUBLE PRECISION NOT NULL
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS ix_owner_admin_audit_created ON owner_admin_audit(created_at DESC)")
+        # Audit history is append-only. Administrative actions may be added,
+        # but existing audit records cannot be edited or deleted through SQL.
+        con.execute("""
+            CREATE OR REPLACE FUNCTION reject_owner_admin_audit_mutation()
+            RETURNS TRIGGER AS $$
+            BEGIN
+                RAISE EXCEPTION 'owner_admin_audit is append-only';
+            END;
+            $$ LANGUAGE plpgsql
+        """)
+        con.execute("DROP TRIGGER IF EXISTS trg_owner_admin_audit_append_only ON owner_admin_audit")
+        con.execute("""
+            CREATE TRIGGER trg_owner_admin_audit_append_only
+            BEFORE UPDATE OR DELETE ON owner_admin_audit
+            FOR EACH ROW EXECUTE FUNCTION reject_owner_admin_audit_mutation()
+        """)
+
 
 
 def _whatsapp_is_configured() -> bool:
@@ -932,6 +923,24 @@ def create_app():
 
         request_id = getattr(g, "web_request_id", None)
 
+        if (request.path.startswith("/api/admin/")
+                and request.method in ("POST", "PUT", "PATCH", "DELETE")
+                and response.status_code < 400
+                and getattr(g, "current_user", None)
+                and not getattr(g, "owner_audit_recorded", False)):
+            try:
+                actor = g.current_user
+                with db() as con:
+                    con.execute(
+                        "INSERT INTO owner_admin_audit(id,actor_user_id,actor_email,action,target_type,target_id,details,created_at) "
+                        "VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s)",
+                        (secrets.token_hex(16), str(actor.id), str(actor.email),
+                         "admin_api_" + request.method.lower(), "api_route",
+                         request.path[:200], json.dumps({"status": response.status_code}, separators=(",", ":")), time.time()),
+                    )
+            except Exception:
+                app.logger.exception("OWNER_ADMIN_AUDIT_WRITE_FAILED path=%s", request.path)
+
         if request_id:
             started = getattr(
                 g,
@@ -1002,23 +1011,6 @@ def create_app():
                 (claims["sub"],),
             ).fetchone()
 
-        if row:
-            with db() as con:
-                restriction = con.execute(
-                    """SELECT restriction_type, reason, expires_at
-                       FROM admin_access_restrictions
-                       WHERE active=TRUE AND (user_id=%s OR email=%s)
-                         AND (expires_at IS NULL OR expires_at>%s)
-                       ORDER BY created_at DESC LIMIT 1""",
-                    (row["id"], row["email"], time.time()),
-                ).fetchone()
-            if restriction:
-                return jsonify({
-                    "error": "This account is restricted from accessing GOLD SCALPER.",
-                    "restriction": restriction["restriction_type"],
-                    "reason": restriction["reason"],
-                }), 403
-
         if (
             not row
             or not row["is_active"]
@@ -1038,6 +1030,29 @@ def create_app():
         )
 
         g.token_claims = claims
+
+        # Every /api/admin route is owner-only. A database admin role alone is
+        # insufficient: the authenticated email must also match the configured
+        # BOOTSTRAP_ADMIN_EMAIL. This protects routes registered by blueprints too.
+        if request.path.startswith("/api/admin/"):
+            configured_owner = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+            if (not configured_owner or row["role"] != "admin"
+                    or str(row["email"]).strip().lower() != configured_owner):
+                return jsonify({"error": "Owner administrator access is required."}), 403
+
+        if row["role"] == "customer":
+            with db() as con:
+                controls = con.execute(
+                    "SELECT is_banned,is_suspended,web_blocked,ban_reason,suspension_reason,web_block_reason "
+                    "FROM admin_user_controls WHERE user_id=%s", (row["id"],)
+                ).fetchone()
+            if controls:
+                if controls["is_banned"]:
+                    return jsonify({"error": "This customer account is permanently banned.", "reason": controls["ban_reason"]}), 403
+                if controls["is_suspended"]:
+                    return jsonify({"error": "This customer account is suspended.", "reason": controls["suspension_reason"]}), 403
+                if controls["web_blocked"]:
+                    return jsonify({"error": "WEB access has been blocked for this customer.", "reason": controls["web_block_reason"]}), 403
 
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             supplied = request.headers.get("X-CSRF-Token", "")
@@ -1144,19 +1159,6 @@ def create_app():
 
         try:
             with db() as con:
-                registration_setting = con.execute("SELECT setting_value FROM admin_platform_settings WHERE setting_key='registrations_enabled'").fetchone()
-                if registration_setting and not bool(registration_setting["setting_value"].get("enabled", True)):
-                    return jsonify({"error": "New customer registration is temporarily disabled by the platform owner."}), 403
-                blocked = con.execute(
-                    """SELECT restriction_type FROM admin_access_restrictions
-                       WHERE email=%s AND active=TRUE
-                         AND (expires_at IS NULL OR expires_at>%s)
-                       ORDER BY created_at DESC LIMIT 1""",
-                    (email, time.time()),
-                ).fetchone()
-                if blocked and blocked["restriction_type"] in ("permanent_ban", "web_block"):
-                    return jsonify({"error": "This email is not permitted to register for GOLD SCALPER."}), 403
-
                 existing = con.execute(
                     "SELECT 1 FROM users WHERE email = %s",
                     (email,),
@@ -1340,6 +1342,7 @@ def create_app():
                 "SELECT * FROM users WHERE email = %s",
                 (email,),
             ).fetchone()
+
         if (
             not row
             or not isinstance(password, str)
@@ -1348,37 +1351,28 @@ def create_app():
                 password,
             )
         ):
-            with db() as con:
-                con.execute("INSERT INTO auth_activity_log(id,user_id,email,event_type,created_at) VALUES(%s,%s,%s,'login_failed',%s)",
-                            (secrets.token_hex(16), str(row["id"]) if row else None, email[:254] or "unknown", time.time()))
             return jsonify({
                 "error": "Email or password is incorrect."
             }), 401
 
-        with db() as con:
-            restriction = con.execute(
-                """SELECT restriction_type,reason FROM admin_access_restrictions
-                   WHERE email=%s AND active=TRUE
-                     AND (expires_at IS NULL OR expires_at>%s)
-                   ORDER BY created_at DESC LIMIT 1""",
-                (email, time.time()),
-            ).fetchone()
-        if restriction:
-            return jsonify({
-                "error": "This account is restricted from signing in to GOLD SCALPER.",
-                "restriction": restriction["restriction_type"],
-                "reason": restriction["reason"],
-            }), 403
-
         if not row["is_active"]:
-            return jsonify({
-                "error": "This account is disabled."
-            }), 403
+            return jsonify({"error": "This account is disabled."}), 403
+
+        if row["role"] == "customer":
+            with db() as con:
+                controls = con.execute(
+                    "SELECT is_banned,is_suspended,web_blocked,ban_reason,suspension_reason,web_block_reason "
+                    "FROM admin_user_controls WHERE user_id=%s", (row["id"],)
+                ).fetchone()
+            if controls:
+                if controls["is_banned"]:
+                    return jsonify({"error": "This customer account is permanently banned.", "reason": controls["ban_reason"]}), 403
+                if controls["is_suspended"]:
+                    return jsonify({"error": "This customer account is suspended.", "reason": controls["suspension_reason"]}), 403
+                if controls["web_blocked"]:
+                    return jsonify({"error": "WEB access has been blocked for this customer.", "reason": controls["web_block_reason"]}), 403
 
         # No email_verified check here.
-        with db() as con:
-            con.execute("INSERT INTO auth_activity_log(id,user_id,email,event_type,created_at) VALUES(%s,%s,%s,'login_success',%s)",
-                        (secrets.token_hex(16), str(row["id"]), str(row["email"]), time.time()))
         return jsonify(issue_session(row))
 
     # REFRESH TOKEN
@@ -1420,14 +1414,17 @@ def create_app():
             ).fetchone()
 
             if not user or not user["is_active"]:
-                con.execute(
-                    "DELETE FROM refresh_tokens WHERE token_hash = %s",
-                    (old_hash,),
-                )
+                con.execute("DELETE FROM refresh_tokens WHERE token_hash = %s", (old_hash,))
+                return jsonify({"error": "Account is not active."}), 401
 
-                return jsonify({
-                    "error": "Account is not active."
-                }), 401
+            if user["role"] == "customer":
+                controls = con.execute(
+                    "SELECT is_banned,is_suspended,web_blocked FROM admin_user_controls WHERE user_id=%s",
+                    (user["id"],),
+                ).fetchone()
+                if controls and (controls["is_banned"] or controls["is_suspended"] or controls["web_blocked"]):
+                    con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (user["id"],))
+                    return jsonify({"error": "This customer account is restricted. Contact support."}), 403
 
             # Rotate only after validating the account.
             con.execute(
@@ -1537,11 +1534,9 @@ def create_app():
         if not user:
             return None
 
-        owner_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
-        is_owner = bool(owner_email and user.role == "admin" and str(user.email).strip().lower() == owner_email)
         return {
             "user_id": str(user.id),
-            "role": "admin" if is_owner else "customer",
+            "role": user.role,
             "is_active": bool(user.is_active),
             "email": str(user.email),
         }
@@ -1567,6 +1562,8 @@ def create_app():
             on_licence_activated=on_licence_activated,
         )
     )
+    # Reuse the same validated signed BOT client for owner-only account/user controls.
+    bot_admin_client = BotBridge()
 
     # Admin-only notification controls. The global auth/CSRF middleware above
     # protects these routes; authorization is checked against the DB-backed role.
@@ -1724,13 +1721,12 @@ def create_app():
     # authenticated database-backed user; browser-supplied roles are never trusted.
     def require_company_admin():
         user = getattr(g, "current_user", None)
-        owner_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
-        if (not user or user.role != "admin" or not bool(user.is_active)
-                or not owner_email or str(user.email).strip().lower() != owner_email):
-            return None, (jsonify({"error": "Owner administrator access is required."}), 403)
+        if not user or user.role != "admin" or not bool(user.is_active):
+            return None, (jsonify({"error": "Administrator access is required."}), 403)
         return user, None
 
     def record_company_audit(con, admin, company_id, action, target=None, details=None):
+        g.owner_audit_recorded = True
         actor_id = str(getattr(admin, "id", ""))
         actor_email = str(getattr(admin, "email", "") or "")
         con.execute(
@@ -1866,180 +1862,256 @@ def create_app():
                 record_company_audit(con, admin, company_id, "customer_removed", user_id, {"user_id": user_id})
         return jsonify({"ok":True})
 
-    _start_whatsapp_worker(app)
-
-
     # ------------------------------------------------------------------
-    # OWNER-ONLY ADMIN PORTAL API
-    # BOOTSTRAP_ADMIN_EMAIL is the single owner identity. A role value alone
-    # is insufficient: every route checks both the DB role and exact email.
+    # Complete owner-admin API. All data is live PostgreSQL/BOT data;
+    # no mock analytics or synthetic operational states are returned.
     # ------------------------------------------------------------------
-    def require_owner_admin():
-        user = getattr(g, "current_user", None)
-        owner_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
-        if (not user or not owner_email or user.role != "admin"
-                or str(user.email).strip().lower() != owner_email):
-            return None, (jsonify({"error": "Owner administrator access is required."}), 403)
-        return user, None
+    def owner_admin_or_response():
+        denied = require_admin_user()
+        return (None, denied) if denied else (g.current_user, None)
 
-    def owner_audit(actor, action, target_type, target_id=None, reason=None, details=None):
-        with db() as con:
-            con.execute(
-                """INSERT INTO admin_audit_log
-                   (id,actor_user_id,actor_email,action,target_type,target_id,reason,details,result,created_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,'success',%s)""",
-                (secrets.token_hex(16), str(actor.id), str(actor.email), action,
-                 target_type, str(target_id) if target_id is not None else None,
-                 (str(reason or '')[:1000] or None),
-                 json.dumps(details or {}, separators=(",", ":")), time.time()),
-            )
-
-    @app.get("/api/admin/owner/session")
-    def owner_admin_session():
-        actor, denied = require_owner_admin()
-        if denied: return denied
-        return jsonify({"authorized": True, "email": actor.email, "role": "owner", "server_time": time.time()})
+    def record_owner_audit(con, actor, action, target_type, target_id=None, details=None):
+        g.owner_audit_recorded = True
+        con.execute(
+            "INSERT INTO owner_admin_audit(id,actor_user_id,actor_email,action,target_type,target_id,details,created_at) "
+            "VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s)",
+            (secrets.token_hex(16), str(actor.id), str(actor.email), action,
+             target_type, str(target_id)[:200] if target_id is not None else None,
+             json.dumps(details or {}, separators=(",", ":")), time.time()),
+        )
 
     @app.get("/api/admin/owner/overview")
     def owner_admin_overview():
-        actor, denied = require_owner_admin()
+        actor, denied = owner_admin_or_response()
         if denied: return denied
+        with db() as con:
+            counts = con.execute("""
+                SELECT COUNT(*) FILTER (WHERE u.role='customer') AS customers,
+                       COUNT(*) FILTER (WHERE u.role='customer' AND u.is_active=TRUE
+                           AND NOT COALESCE(c.is_banned,FALSE) AND NOT COALESCE(c.is_suspended,FALSE)
+                           AND NOT COALESCE(c.web_blocked,FALSE)) AS active_customers,
+                       COUNT(*) FILTER (WHERE u.role='customer' AND (u.is_active=FALSE
+                           OR COALESCE(c.is_banned,FALSE) OR COALESCE(c.is_suspended,FALSE)
+                           OR COALESCE(c.web_blocked,FALSE))) AS disabled_customers,
+                       COUNT(*) FILTER (WHERE u.role='admin') AS admin_accounts
+                FROM users u LEFT JOIN admin_user_controls c ON c.user_id=u.id
+            """).fetchone()
+            controls = con.execute("""
+                SELECT COUNT(*) FILTER (WHERE is_banned) AS banned,
+                       COUNT(*) FILTER (WHERE is_suspended) AS suspended,
+                       COUNT(*) FILTER (WHERE web_blocked) AS web_blocked
+                FROM admin_user_controls
+            """).fetchone()
+            sessions = con.execute("SELECT COUNT(*) AS active_sessions FROM refresh_tokens WHERE expires_at>%s", (time.time(),)).fetchone()
+            latest = con.execute("SELECT id,actor_email,action,target_type,target_id,created_at FROM owner_admin_audit ORDER BY created_at DESC LIMIT 12").fetchall()
+            companies = con.execute("SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_active) AS active FROM companies").fetchone()
+        return jsonify({"overview": {**dict(counts), **dict(controls), **dict(sessions),
+            "companies": int(companies["total"] or 0), "active_companies": int(companies["active"] or 0),
+            "recent_admin_activity": [dict(x) for x in latest], "generated_at": time.time()}})
+
+    @app.get("/api/admin/customers")
+    def owner_admin_customers():
+        actor, denied = owner_admin_or_response()
+        if denied: return denied
+        try: limit = max(1, min(int(request.args.get("limit", "500")), 1000))
+        except (TypeError, ValueError): limit = 500
+        query = str(request.args.get("q", "")).strip().lower()[:200]
+        with db() as con:
+            rows = con.execute("""
+                SELECT u.id,u.email,u.is_active,u.created_at,u.email_verified,u.notification_eligible,
+                       COALESCE(c.is_banned,FALSE) AS is_banned,c.ban_reason,c.banned_at,c.banned_by,
+                       COALESCE(c.is_suspended,FALSE) AS is_suspended,c.suspension_reason,c.suspended_at,c.suspended_by,
+                       COALESCE(c.web_blocked,FALSE) AS web_blocked,c.web_block_reason,c.web_blocked_at,c.web_blocked_by,
+                       COALESCE(c.bot_suspended,FALSE) AS bot_suspended,c.bot_suspend_reason,c.bot_suspended_at,c.bot_suspended_by,
+                       cm.company_id,co.name AS company_name,
+                       (SELECT COUNT(*) FROM refresh_tokens rt WHERE rt.user_id=u.id AND rt.expires_at>%s) AS active_sessions
+                FROM users u
+                LEFT JOIN admin_user_controls c ON c.user_id=u.id
+                LEFT JOIN company_members cm ON cm.user_id=u.id
+                LEFT JOIN companies co ON co.id=cm.company_id
+                WHERE u.role='customer' AND (%s='' OR LOWER(u.email) LIKE %s OR u.id ILIKE %s)
+                ORDER BY u.created_at DESC LIMIT %s
+            """, (time.time(), query, f"%{query}%", f"%{query}%", limit)).fetchall()
+        return jsonify({"customers": [dict(r) for r in rows]})
+
+    @app.post("/api/admin/customers/<user_id>/control")
+    def owner_admin_customer_control(user_id):
+        actor, denied = owner_admin_or_response()
+        if denied: return denied
+        data = request.get_json(silent=True) or {}
+        action = str(data.get("action", "")).strip().lower()
+        reason = str(data.get("reason", "")).strip()[:500]
+        allowed = {"ban", "unban", "suspend", "unsuspend", "block_web", "unblock_web", "restore", "disable_account", "enable_account", "suspend_bot", "restore_bot"}
+        if action not in allowed: return jsonify({"error": "Unsupported customer control action."}), 400
+        if action in {"ban", "suspend", "block_web", "disable_account", "suspend_bot"} and len(reason) < 4:
+            return jsonify({"error": "A reason of at least four characters is required."}), 400
         now = time.time()
         with db() as con:
-            counts = con.execute("""SELECT COUNT(*) AS total,
-                COUNT(*) FILTER (WHERE is_active=TRUE) AS active,
-                COUNT(*) FILTER (WHERE email_verified=TRUE) AS verified,
-                COUNT(*) FILTER (WHERE role='admin') AS admins,
-                COUNT(*) FILTER (WHERE created_at>%s) AS new_24h
-                FROM users""", (now-86400,)).fetchone()
-            restrictions = con.execute("""SELECT restriction_type,COUNT(*) AS n
-                FROM admin_access_restrictions WHERE active=TRUE
-                AND (expires_at IS NULL OR expires_at>%s) GROUP BY restriction_type""", (now,)).fetchall()
-            recent = con.execute("""SELECT id,actor_email,action,target_type,target_id,reason,details,result,created_at
-                FROM admin_audit_log ORDER BY created_at DESC LIMIT 12""").fetchall()
-        return jsonify({"customers": dict(counts), "restrictions": {r["restriction_type"]: int(r["n"]) for r in restrictions},
-                        "recent_audit": [dict(r) for r in recent], "generated_at": now,
-                        "web": {"status": "online", "database": "connected"}})
+            target = con.execute("SELECT id,email,role FROM users WHERE id=%s FOR UPDATE", (user_id,)).fetchone()
+            if not target or target["role"] != "customer": return jsonify({"error": "Customer not found."}), 404
+            if action == "ban":
+                con.execute("""INSERT INTO admin_user_controls(user_id,is_banned,ban_reason,banned_at,banned_by,updated_at)
+                    VALUES(%s,TRUE,%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET is_banned=TRUE,ban_reason=EXCLUDED.ban_reason,banned_at=EXCLUDED.banned_at,banned_by=EXCLUDED.banned_by,updated_at=EXCLUDED.updated_at""", (user_id,reason,now,str(actor.id),now))
+            elif action == "unban": con.execute("UPDATE admin_user_controls SET is_banned=FALSE,ban_reason=NULL,banned_at=NULL,banned_by=NULL,updated_at=%s WHERE user_id=%s", (now,user_id))
+            elif action == "suspend":
+                con.execute("""INSERT INTO admin_user_controls(user_id,is_suspended,suspension_reason,suspended_at,suspended_by,updated_at)
+                    VALUES(%s,TRUE,%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET is_suspended=TRUE,suspension_reason=EXCLUDED.suspension_reason,suspended_at=EXCLUDED.suspended_at,suspended_by=EXCLUDED.suspended_by,updated_at=EXCLUDED.updated_at""", (user_id,reason,now,str(actor.id),now))
+            elif action == "unsuspend": con.execute("UPDATE admin_user_controls SET is_suspended=FALSE,suspension_reason=NULL,suspended_at=NULL,suspended_by=NULL,updated_at=%s WHERE user_id=%s", (now,user_id))
+            elif action == "block_web":
+                con.execute("""INSERT INTO admin_user_controls(user_id,web_blocked,web_block_reason,web_blocked_at,web_blocked_by,updated_at)
+                    VALUES(%s,TRUE,%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET web_blocked=TRUE,web_block_reason=EXCLUDED.web_block_reason,web_blocked_at=EXCLUDED.web_blocked_at,web_blocked_by=EXCLUDED.web_blocked_by,updated_at=EXCLUDED.updated_at""", (user_id,reason,now,str(actor.id),now))
+            elif action == "unblock_web": con.execute("UPDATE admin_user_controls SET web_blocked=FALSE,web_block_reason=NULL,web_blocked_at=NULL,web_blocked_by=NULL,updated_at=%s WHERE user_id=%s", (now,user_id))
+            elif action == "suspend_bot":
+                con.execute("""INSERT INTO admin_user_controls(user_id,bot_suspended,bot_suspend_reason,bot_suspended_at,bot_suspended_by,updated_at)
+                    VALUES(%s,TRUE,%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET bot_suspended=TRUE,bot_suspend_reason=EXCLUDED.bot_suspend_reason,bot_suspended_at=EXCLUDED.bot_suspended_at,bot_suspended_by=EXCLUDED.bot_suspended_by,updated_at=EXCLUDED.updated_at""", (user_id,reason,now,str(actor.id),now))
+            elif action == "restore_bot":
+                con.execute("UPDATE admin_user_controls SET bot_suspended=FALSE,bot_suspend_reason=NULL,bot_suspended_at=NULL,bot_suspended_by=NULL,updated_at=%s WHERE user_id=%s", (now,user_id))
+            elif action == "restore":
+                con.execute("UPDATE admin_user_controls SET is_banned=FALSE,ban_reason=NULL,banned_at=NULL,banned_by=NULL,is_suspended=FALSE,suspension_reason=NULL,suspended_at=NULL,suspended_by=NULL,web_blocked=FALSE,web_block_reason=NULL,web_blocked_at=NULL,web_blocked_by=NULL,bot_suspended=FALSE,bot_suspend_reason=NULL,bot_suspended_at=NULL,bot_suspended_by=NULL,updated_at=%s WHERE user_id=%s", (now,user_id))
+                con.execute("UPDATE users SET is_active=TRUE,token_version=token_version+1 WHERE id=%s", (user_id,))
+                con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (user_id,))
+            elif action == "disable_account":
+                con.execute("UPDATE users SET is_active=FALSE WHERE id=%s", (user_id,))
+            elif action == "enable_account": con.execute("UPDATE users SET is_active=TRUE,token_version=token_version+1 WHERE id=%s", (user_id,))
+            # Lock out existing WEB sessions immediately for access restrictions.
+            if action in {"ban", "suspend", "block_web", "disable_account"}:
+                con.execute("UPDATE users SET token_version=token_version+1 WHERE id=%s", (user_id,))
+                con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (user_id,))
 
-    @app.get("/api/admin/owner/customers")
-    def owner_admin_customers():
-        actor, denied = require_owner_admin()
-        if denied: return denied
-        q = str(request.args.get("q", "")).strip().lower()[:160]
-        limit = min(250, max(1, int(request.args.get("limit", 150))))
-        params = []
-        where = ""
-        if q:
-            where = "WHERE lower(u.email) LIKE %s OR u.id ILIKE %s"
-            params.extend([f"%{q}%", f"%{q}%"])
-        params.append(time.time())
-        params.append(limit)
-        with db() as con:
-            rows = con.execute(f"""SELECT u.id,u.email,u.role,u.is_active,u.email_verified,u.created_at,
-                r.restriction_type,r.reason AS restriction_reason,r.expires_at AS restriction_expires_at
-                FROM users u LEFT JOIN LATERAL (
-                  SELECT restriction_type,reason,expires_at FROM admin_access_restrictions
-                  WHERE active=TRUE AND (user_id=u.id OR email=u.email)
-                    AND (expires_at IS NULL OR expires_at>%s)
-                  ORDER BY created_at DESC LIMIT 1
-                ) r ON TRUE {where}
-                ORDER BY u.created_at DESC LIMIT %s""", tuple([params[0]] + params[1:] if q else params)).fetchall()
-        return jsonify({"customers": [dict(r) for r in rows], "generated_at": time.time()})
+            # BOT account suspension is an actual signed BOT API operation, not a UI-only flag.
+            if action in {"ban", "disable_account", "suspend", "unsuspend", "suspend_bot", "restore", "restore_bot", "enable_account", "unban"}:
+                state = con.execute("SELECT is_active FROM users WHERE id=%s", (user_id,)).fetchone()
+                flags = con.execute("SELECT is_banned,is_suspended,bot_suspended FROM admin_user_controls WHERE user_id=%s", (user_id,)).fetchone()
+                bot_active = bool(state and state["is_active"] and flags
+                                  and not flags["is_banned"] and not flags["is_suspended"] and not flags["bot_suspended"])
+                if not flags:
+                    bot_active = bool(state and state["is_active"])
+                bot_admin_client.request("POST", "/api/v1/web/users/sync", str(actor.id), "admin",
+                    {"user_id": user_id, "is_active": bot_active, "email": target["email"]})
+            record_owner_audit(con, actor, "customer_"+action, "customer", user_id, {"email": target["email"], "reason": reason})
+        return jsonify({"ok": True, "action": action, "user_id": user_id})
 
-    @app.post("/api/admin/owner/customers/<user_id>/restriction")
-    def owner_admin_restrict_customer(user_id):
-        actor, denied = require_owner_admin()
+    @app.post("/api/admin/customers/<user_id>/sessions/revoke")
+    def owner_admin_revoke_customer_sessions(user_id):
+        actor, denied = owner_admin_or_response()
         if denied: return denied
-        data = request.get_json(silent=True) or {}
-        kind = str(data.get("restriction_type", ""))
-        reason = str(data.get("reason", "")).strip()[:1000]
-        if kind not in ("permanent_ban", "suspension", "web_block") or not reason:
-            return jsonify({"error": "Choose a valid restriction and provide a reason."}), 400
-        expires = None
-        if kind == "suspension":
-            try: expires = float(data.get("expires_at"))
-            except (TypeError, ValueError): return jsonify({"error": "A suspension expiry is required."}), 400
-            if expires <= time.time() or expires > time.time()+366*86400:
-                return jsonify({"error": "Suspension expiry must be within the next 366 days."}), 400
         with db() as con:
-            target = con.execute("SELECT id,email,role FROM users WHERE id=%s", (user_id,)).fetchone()
+            target = con.execute("SELECT id,email FROM users WHERE id=%s AND role='customer' FOR UPDATE", (user_id,)).fetchone()
             if not target: return jsonify({"error": "Customer not found."}), 404
-            if target["role"] == "admin" or str(target["email"]).lower() == str(actor.email).lower():
-                return jsonify({"error": "The owner/admin account cannot be restricted through customer controls."}), 400
-            con.execute("""UPDATE admin_access_restrictions SET active=FALSE,lifted_by=%s,lifted_at=%s
-                WHERE (user_id=%s OR email=%s) AND active=TRUE""", (str(actor.id),time.time(),target["id"],target["email"]))
-            con.execute("""INSERT INTO admin_access_restrictions
-                (id,user_id,email,restriction_type,reason,active,expires_at,created_by,created_by_email,created_at)
-                VALUES (%s,%s,%s,%s,%s,TRUE,%s,%s,%s,%s)""",
-                (secrets.token_hex(16),target["id"],target["email"],kind,reason,expires,str(actor.id),str(actor.email),time.time()))
-            con.execute("UPDATE users SET token_version=token_version+1 WHERE id=%s", (target["id"],))
-            con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (target["id"],))
-        owner_audit(actor, "customer_restricted", "customer", user_id, reason, {"email": target["email"], "restriction_type": kind, "expires_at": expires})
-        return jsonify({"ok": True, "customer_id": user_id, "restriction_type": kind, "sessions_revoked": True})
+            con.execute("UPDATE users SET token_version=token_version+1 WHERE id=%s", (user_id,))
+            cur = con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (user_id,))
+            record_owner_audit(con, actor, "customer_sessions_revoked", "customer", user_id, {"email": target["email"], "revoked_refresh_sessions": cur.rowcount})
+        return jsonify({"ok": True, "sessions_revoked": cur.rowcount})
 
-    @app.post("/api/admin/owner/customers/<user_id>/restore")
-    def owner_admin_restore_customer(user_id):
-        actor, denied = require_owner_admin()
+    @app.get("/api/admin/customers/<user_id>/history")
+    def owner_admin_customer_history(user_id):
+        actor, denied = owner_admin_or_response()
         if denied: return denied
-        data = request.get_json(silent=True) or {}
-        reason = str(data.get("reason", "")).strip()[:1000]
-        if not reason: return jsonify({"error": "A restoration reason is required."}), 400
+        try:
+            limit = max(1, min(int(request.args.get("limit", "100")), 500))
+        except (TypeError, ValueError):
+            limit = 100
         with db() as con:
-            target = con.execute("SELECT id,email FROM users WHERE id=%s", (user_id,)).fetchone()
-            if not target: return jsonify({"error": "Customer not found."}), 404
-            con.execute("""UPDATE admin_access_restrictions SET active=FALSE,lifted_by=%s,lifted_at=%s
-                WHERE (user_id=%s OR email=%s) AND active=TRUE""", (str(actor.id),time.time(),target["id"],target["email"]))
-            con.execute("UPDATE users SET is_active=TRUE,token_version=token_version+1 WHERE id=%s", (target["id"],))
-            con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (target["id"],))
-        owner_audit(actor, "customer_restored", "customer", user_id, reason, {"email": target["email"]})
-        return jsonify({"ok": True, "customer_id": user_id, "sessions_revoked": True})
+            target = con.execute(
+                "SELECT id,email FROM users WHERE id=%s AND role='customer'", (user_id,)
+            ).fetchone()
+            if not target:
+                return jsonify({"error": "Customer not found."}), 404
+            rows = con.execute("""
+                SELECT id,actor_user_id,actor_email,action,target_type,target_id,details,created_at
+                FROM owner_admin_audit
+                WHERE target_type='customer' AND target_id=%s
+                ORDER BY created_at DESC LIMIT %s
+            """, (user_id, limit)).fetchall()
+        return jsonify({"customer": {"id": target["id"], "email": target["email"]},
+                        "history": [dict(row) for row in rows]})
 
-    @app.get("/api/admin/owner/security-events")
-    def owner_admin_security_events():
-        actor, denied = require_owner_admin()
+    @app.get("/api/admin/audit-history")
+    def owner_admin_audit_history():
+        actor, denied = owner_admin_or_response()
         if denied: return denied
-        limit = min(500, max(1, int(request.args.get("limit", 200))))
+        try: limit = max(1, min(int(request.args.get("limit", "250")), 1000))
+        except (TypeError, ValueError): limit = 250
         with db() as con:
-            rows = con.execute("SELECT id,user_id,email,event_type,created_at FROM auth_activity_log ORDER BY created_at DESC LIMIT %s", (limit,)).fetchall()
-        return jsonify({"events": [dict(r) for r in rows]})
+            rows = con.execute("SELECT id,actor_user_id,actor_email,action,target_type,target_id,details,created_at FROM owner_admin_audit ORDER BY created_at DESC LIMIT %s", (limit,)).fetchall()
+            company_rows = con.execute("SELECT id,actor_user_id,actor_email,action,target,details,created_at FROM company_audit ORDER BY created_at DESC LIMIT %s", (limit,)).fetchall()
+        merged = [dict(r, source="owner") for r in rows] + [dict(r, source="company") for r in company_rows]
+        merged.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
+        return jsonify({"audit": merged[:limit]})
 
-    @app.get("/api/admin/owner/audit")
-    def owner_admin_audit():
-        actor, denied = require_owner_admin()
-        if denied: return denied
-        limit = min(500, max(1, int(request.args.get("limit", 200))))
-        with db() as con:
-            rows = con.execute("""SELECT id,actor_user_id,actor_email,action,target_type,target_id,reason,details,result,created_at
-                FROM admin_audit_log ORDER BY created_at DESC LIMIT %s""", (limit,)).fetchall()
-        return jsonify({"events": [dict(r) for r in rows]})
-
-    @app.get("/api/admin/owner/settings")
-    def owner_admin_settings_get():
-        actor, denied = require_owner_admin()
+    @app.get("/api/admin/security")
+    def owner_admin_security():
+        actor, denied = owner_admin_or_response()
         if denied: return denied
         with db() as con:
-            row = con.execute("SELECT setting_value,updated_at FROM admin_platform_settings WHERE setting_key='registrations_enabled'").fetchone()
-        enabled = True if not row else bool(row["setting_value"].get("enabled", True))
-        return jsonify({"registrations_enabled": enabled, "updated_at": row["updated_at"] if row else None})
+            flagged = con.execute("""SELECT u.id,u.email,COALESCE(c.is_banned,FALSE) AS is_banned,
+                COALESCE(c.is_suspended,FALSE) AS is_suspended,COALESCE(c.web_blocked,FALSE) AS web_blocked,
+                COALESCE(c.bot_suspended,FALSE) AS bot_suspended,
+                c.ban_reason,c.suspension_reason,c.web_block_reason,c.bot_suspend_reason,c.updated_at
+                FROM admin_user_controls c JOIN users u ON u.id=c.user_id
+                WHERE c.is_banned OR c.is_suspended OR c.web_blocked OR c.bot_suspended ORDER BY c.updated_at DESC LIMIT 300""").fetchall()
+            attempts = con.execute("SELECT COUNT(*) AS attempts_15m FROM auth_attempts WHERE attempted_at>%s", (time.time()-900,)).fetchone()
+            sessions = con.execute("SELECT COUNT(*) AS live_refresh_sessions FROM refresh_tokens WHERE expires_at>%s", (time.time(),)).fetchone()
+            recent = con.execute("SELECT id,actor_email,action,target_type,target_id,created_at FROM owner_admin_audit ORDER BY created_at DESC LIMIT 30").fetchall()
+        return jsonify({"flagged_customers":[dict(r) for r in flagged],"auth_attempts_15m":int(attempts["attempts_15m"] or 0),"live_refresh_sessions":int(sessions["live_refresh_sessions"] or 0),"recent_admin_actions":[dict(r) for r in recent],"mfa_enabled":False,"mfa_status":"Not implemented; owner access is restricted by configured email and database admin role."})
 
-    @app.patch("/api/admin/owner/settings/registrations")
-    def owner_admin_registration_setting():
-        actor, denied = require_owner_admin()
+    @app.get("/api/admin/live-activity")
+    def owner_admin_live_activity():
+        actor, denied = owner_admin_or_response()
         if denied: return denied
-        data = request.get_json(silent=True) or {}
-        enabled = data.get("enabled")
-        reason = str(data.get("reason", "")).strip()[:1000]
-        if not isinstance(enabled, bool) or not reason:
-            return jsonify({"error": "A boolean setting and reason are required."}), 400
         with db() as con:
-            con.execute("""INSERT INTO admin_platform_settings(setting_key,setting_value,updated_by,updated_at)
-                VALUES('registrations_enabled',%s::jsonb,%s,%s)
-                ON CONFLICT(setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value,
-                updated_by=EXCLUDED.updated_by,updated_at=EXCLUDED.updated_at""",
-                (json.dumps({"enabled":enabled}),str(actor.id),time.time()))
-        owner_audit(actor, "registration_setting_changed", "platform", "registrations", reason, {"enabled":enabled})
-        return jsonify({"ok": True, "registrations_enabled": enabled})
+            recent = con.execute("SELECT id,actor_email,action,target_type,target_id,created_at FROM owner_admin_audit ORDER BY created_at DESC LIMIT 100").fetchall()
+            sessions = con.execute("SELECT COUNT(*) AS count FROM refresh_tokens WHERE expires_at>%s", (time.time(),)).fetchone()
+            users = con.execute("SELECT COUNT(*) AS count FROM users WHERE created_at>%s", (time.time()-86400,)).fetchone()
+        return jsonify({"activity":[dict(r) for r in recent],"active_refresh_sessions":int(sessions["count"] or 0),"registrations_last_24h":int(users["count"] or 0),"generated_at":time.time()})
 
+    @app.get("/api/admin/analytics")
+    def owner_admin_analytics():
+        actor, denied = owner_admin_or_response()
+        if denied: return denied
+        with db() as con:
+            users = con.execute("SELECT COUNT(*) AS total,COUNT(*) FILTER (WHERE role='customer') AS customers,COUNT(*) FILTER (WHERE role='customer' AND created_at>%s) AS new_24h FROM users", (time.time()-86400,)).fetchone()
+            controls = con.execute("SELECT COUNT(*) FILTER (WHERE is_banned) AS banned,COUNT(*) FILTER (WHERE is_suspended) AS suspended,COUNT(*) FILTER (WHERE web_blocked) AS blocked,COUNT(*) FILTER (WHERE bot_suspended) AS bot_suspended FROM admin_user_controls").fetchone()
+            companies = con.execute("SELECT COUNT(*) AS total,COUNT(*) FILTER (WHERE is_active) AS active FROM companies").fetchone()
+            notices = con.execute("SELECT COUNT(*) AS total,COUNT(*) FILTER (WHERE status='sent') AS sent,COUNT(*) FILTER (WHERE status='failed') AS failed FROM whatsapp_notification_outbox").fetchone()
+        return jsonify({"users":dict(users),"access_controls":dict(controls),"companies":dict(companies),"whatsapp_notifications":dict(notices),"generated_at":time.time(),"source":"PostgreSQL records; BOT trading metrics are available from the BOT admin endpoints."})
+
+    @app.get("/api/admin/search")
+    def owner_admin_global_search():
+        actor, denied = owner_admin_or_response()
+        if denied: return denied
+        q = str(request.args.get("q", "")).strip()[:200]
+        if len(q) < 2: return jsonify({"customers":[],"audit":[]})
+        pattern = "%"+q.lower()+"%"
+        with db() as con:
+            customers = con.execute("SELECT id,email,created_at,is_active FROM users WHERE role='customer' AND (LOWER(email) LIKE %s OR id ILIKE %s) ORDER BY created_at DESC LIMIT 50", (pattern,pattern)).fetchall()
+            audit = con.execute("SELECT id,actor_email,action,target_type,target_id,created_at FROM owner_admin_audit WHERE LOWER(actor_email) LIKE %s OR LOWER(action) LIKE %s OR LOWER(COALESCE(target_id,'')) LIKE %s ORDER BY created_at DESC LIMIT 50", (pattern,pattern,pattern)).fetchall()
+        return jsonify({"customers":[dict(r) for r in customers],"audit":[dict(r) for r in audit]})
+
+    @app.get("/api/admin/system-configuration")
+    def owner_admin_system_configuration():
+        actor, denied = owner_admin_or_response()
+        if denied: return denied
+        smtp_configured = bool(os.environ.get("SMTP_HOST") and os.environ.get("SMTP_FROM"))
+        config = {
+            "service": APP_NAME, "environment": os.environ.get("RENDER_SERVICE_NAME", "unknown"),
+            "database_configured": bool(DATABASE_URL), "bot_api_configured": os.environ.get("BOT_API_URL", "").startswith("https://"),
+            "jwt_secret_configured": len(JWT_SECRET) >= 32,
+            "web_shared_secret_configured": len(os.environ.get("WEB_SHARED_SECRET", "")) >= 32,
+            "owner_email_configured": bool(os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip()),
+            "smtp_configured": smtp_configured, "whatsapp_configured": _whatsapp_is_configured(),
+            "cors_origins_configured": bool(os.environ.get("CORS_ORIGINS", "").strip()),
+            "mfa_enabled": False,
+            "secret_values_exposed": False,
+        }
+        return jsonify({"configuration": config})
+
+    _start_whatsapp_worker(app)
+
+    @app.errorhandler(BotBridgeError)
+    def bot_bridge_failure(error):
+        app.logger.warning("BOT_BRIDGE_ADMIN_OPERATION_FAILED status=%s", error.status)
+        return jsonify({"error": "The BOT service did not accept the administrative operation. No WEB-side success is reported."}), 502
 
     @app.errorhandler(413)
     def too_large(_error):
