@@ -652,7 +652,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
         def run():
             data = _json_object()
             command = str(data.get("command") or data.get("type") or "").strip().upper()
-            allowed = {"START", "STOP", "CLOSE_ALL", "RESET"}
+            allowed = {"START", "STOP", "CLOSE_ALL", "EMERGENCY_STOP", "RESET"}
             if command not in allowed:
                 raise BotBridgeError(400, "Unsupported account command.")
             actor, role, active = identity()
@@ -820,13 +820,19 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             require_admin()
             data = _json_object()
             command = str(data.get("type") or "").strip().upper()
-            allowed = {"START", "STOP", "CLOSE_ALL", "RESET"}
+            allowed = {"START", "STOP", "CLOSE_ALL", "EMERGENCY_STOP", "RESET"}
             if command not in allowed:
                 raise BotBridgeError(400, "Unsupported account command.")
+            payload = {"type": command}
+            idem = data.get("idempotency_key")
+            if idem is not None:
+                if not isinstance(idem, str) or not (8 <= len(idem) <= 128):
+                    raise BotBridgeError(400, "Invalid idempotency_key.")
+                payload["idempotency_key"] = idem
             return call(
                 "POST",
                 "/api/v1/web/admin/accounts/" + _safe_segment(account_id) + "/commands",
-                {"type": command},
+                payload,
             )
         return respond(run)
 
