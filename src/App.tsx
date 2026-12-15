@@ -390,10 +390,10 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
     <aside className={`owner-admin-sidebar ${mobileNav ? 'mobile-open' : ''}`}>
       <div className="owner-admin-brand"><span className="owner-admin-mark">GS</span><div><b>GOLD SCALPER AI</b><small>OWNER CONTROL CENTER</small></div><button className="admin-mobile-close" onClick={() => setMobileNav(false)}>×</button></div>
       <div className="owner-admin-nav">{['MANAGEMENT','INTELLIGENCE','SYSTEM'].map(group => <div key={group}><div className="admin-nav-label">{group}</div>{ADMIN_NAV.filter(item => item.group === group).map(item => <button key={item.id} className={`admin-nav-item ${section === item.id ? 'selected' : ''}`} onClick={() => { setSection(item.id); setMobileNav(false); }}><span>{item.label}</span>{section === item.id && <i/>}</button>)}</div>)}</div>
-      <div className="owner-admin-sidebar-bottom"><span className="admin-live-dot"/> Authenticated owner session{ownerEmail && <small>{ownerEmail}</small>}<button onClick={onClose}>Return to customer web</button><button onClick={onSignOut}>Sign out</button></div>
+      <div className="owner-admin-sidebar-bottom"><span className="admin-live-dot"/> Authenticated owner session{ownerEmail && <small>{ownerEmail}</small>}<button onClick={onClose}><House size={16}/> Back to User Web</button><button onClick={onSignOut}>Sign out</button></div>
     </aside>
     <main className="owner-admin-main">
-      <header className="owner-admin-topbar"><button className="admin-menu-toggle" onClick={() => setMobileNav(true)}>☰</button><div><small>GOLD SCALPER AI / ADMINISTRATION</small><h1>{title}</h1></div><div className="admin-top-actions"><span className="admin-owner-chip">OWNER ACCESS</span><button className="btn outline" onClick={() => void load(section)} disabled={busy}>Refresh</button></div></header>
+      <header className="owner-admin-topbar"><button className="admin-menu-toggle" onClick={() => setMobileNav(true)}>☰</button><div><small>GOLD SCALPER AI / ADMINISTRATION</small><h1>{title}</h1></div><div className="admin-top-actions"><span className="admin-owner-chip">OWNER ACCESS</span><button className="btn outline" onClick={onClose}><House size={17}/> Back to User Web</button><button className="btn outline" onClick={() => void load(section)} disabled={busy}>Refresh</button></div></header>
       <div className="owner-admin-content">
         {(error || success || pending) && <div className={`admin-feedback ${error ? 'error' : success ? 'success' : 'pending'}`} role={error ? 'alert' : 'status'}>{error || success || pending}</div>}
         <div className="admin-section-toolbar"><div><h2>{title}</h2><p>Live information returned by your Gold Scalper AI services. Unavailable data is shown as unavailable, never assumed healthy.</p></div>{renderActions()}</div>
@@ -780,7 +780,7 @@ export default function App() {
         return <div className="loading-screen"><Loader2 className="spin"/>Loading GOLD MOBILE EA...</div>;
     if (!authenticated)
         return <div className="app-frame"><Auth initialNotice={authNotice} onAuthed={() => { setAuthNotice(''); initialRoutePendingRef.current = true; setAuthenticated(true); setPage('activation'); }}/></div>;
-    if (page === 'admin') return <AdminPortal onClose={() => { window.history.pushState({}, '', '/'); setPage('settings'); }} onSignOut={() => void doLogout()}/>;
+    if (page === 'admin') return <AdminPortal onClose={() => { window.history.pushState({}, '', '/'); setPage('home'); }} onSignOut={() => void doLogout()}/>;
     const telemetry = selected?.telemetry;
     const connected = Boolean(telemetry?.connected_to_broker ?? telemetry?.mt5_connected);
     const entriesEnabled = Boolean(telemetry?.entries_enabled);
