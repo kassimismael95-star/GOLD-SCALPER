@@ -452,9 +452,12 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
         return "/api/v1/web/accounts/" + _safe_segment(account_id) + suffix
 
     def require_admin():
+        # The WEB app's global /api/admin/* middleware additionally requires
+        # the configured BOOTSTRAP_ADMIN_EMAIL and database admin role before
+        # this bridge route can execute. Keep this BOT-facing role check too.
         _actor, role, _active = identity()
         if role != "admin":
-            raise BotBridgeError(403, "Administrator access is required.")
+            raise BotBridgeError(403, "Owner administrator access is required.")
 
     # Health
     @bp.get("/api/health/ready")
