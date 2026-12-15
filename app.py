@@ -1870,6 +1870,17 @@ def create_app():
         denied = require_admin_user()
         return (None, denied) if denied else (g.current_user, None)
 
+    @app.get("/api/admin/owner/session")
+    def owner_admin_session():
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        return jsonify({
+            "authorized": True,
+            "owner": {"id": str(actor.id), "email": str(actor.email), "role": str(actor.role)},
+            "generated_at": time.time(),
+        })
+
     def record_owner_audit(con, actor, action, target_type, target_id=None, details=None):
         g.owner_audit_recorded = True
         con.execute(
