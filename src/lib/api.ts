@@ -717,6 +717,19 @@ export async function api<T = unknown>(
   }
 }
 
+/* Owner-only API wrapper. Authorization is still enforced by the WEB backend;
+   this helper only guarantees authenticated requests use the shared token/CSRF flow. */
+export function ownerAdminApi<T = unknown>(
+  path: string,
+  method: ApiMethod = 'GET',
+  body?: unknown
+): Promise<T> {
+  if (!path.startsWith('/api/admin/')) {
+    return Promise.reject(new Error('Owner administration requests must use /api/admin routes.'));
+  }
+  return api<T>(path, method, body, true);
+}
+
 /* =========================================================
    SESSION RESTORATION
 ========================================================= */
