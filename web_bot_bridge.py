@@ -701,31 +701,11 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
     def get_command(account_id, command_id):
         def run():
             _safe_segment(command_id)
-            result = call("GET", account_path(account_id, "/commands"))
-            commands = result.get("commands", [])
-            if not isinstance(commands, list):
-                commands = []
-            command = next((
-                item for item in commands
-                if isinstance(item, dict) and str(item.get("id")) == str(command_id)
-            ), None)
-            if not command:
-                raise BotBridgeError(404, "Command not found.")
-            upstream_status = command.get("status") or "created"
-            detail = command.get("detail")
-            if isinstance(detail, str):
-                try:
-                    detail = json.loads(detail)
-                except Exception:
-                    detail = {"message": detail}
-            if not isinstance(detail, dict):
-                detail = {}
-            return {
-                "command_id": command.get("id"),
-                "status": _command_status(upstream_status),
-                "result": detail,
-                "broker_confirmed": _command_broker_confirmed(upstream_status),
-            }
+            result = call("GET", account_path(account_id, "/commands/" + command_id))
+            upstream_status = result.get("status") or "created"
+            result["status"] = _command_status(upstream_status)
+            result["broker_confirmed"] = result.get("broker_confirmed") is True or _command_broker_confirmed(upstream_status)
+            return result
         return respond(run)
 
     # Positions and history
