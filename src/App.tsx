@@ -15,6 +15,9 @@ type Account = {
     symbol: string;
     desired_state?: string;
     actual_state?: string;
+    /** Set by the WEB bridge only after fresh, broker-connected, reconciled RUNNING telemetry. */
+    runtime_confirmed?: boolean;
+    runtime_fresh?: boolean;
     entries_allowed?: boolean;
     is_deleted?: boolean;
     last_seen?: string | null;
@@ -25,6 +28,8 @@ type Account = {
         equity?: number;
         open_positions_count?: number;
         entries_enabled?: boolean;
+        runtime_confirmed?: boolean;
+        runtime_fresh?: boolean;
         updated_at?: string;
         age_seconds?: number;
     };
@@ -78,7 +83,11 @@ const formatTime = (value?: string | null): string => {
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
 };
 const getError = (e: unknown): string => e instanceof Error ? e.message : 'Something went wrong. Please try again.';
-const isAccountRunning = (a: Account): boolean => a.desired_state === 'RUNNING' || a.actual_state === 'RUNNING' || a.telemetry?.entries_enabled === true;
+// A requested START or enabled-entry flag is not proof that the trading engine is
+// running. Only accept the server-computed runtime confirmation, which requires a
+// fresh broker-connected snapshot, broker reconciliation and engine_state=RUNNING.
+const isAccountRunning = (a: Account): boolean =>
+    a.runtime_confirmed === true || a.telemetry?.runtime_confirmed === true;
 function BrandMark() {
     return <span className="brand-icon" aria-label="GOLD MOBILE EA logo"><svg viewBox="0 0 48 48" role="img" aria-hidden="true" width="30" height="30" fill="none"><path d="M24 3.5 43 14.25v19.5L24 44.5 5 33.75v-19.5L24 3.5Z" fill="#123F68" stroke="#E6BD62" strokeWidth="2"/><path d="m13 29 7-10 5 6 4-5 6 9" stroke="#FFE3A0" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/><path d="M13 34h22" stroke="#FFE3A0" strokeWidth="2.5" strokeLinecap="round"/><path d="m20 19 4-5 4 5" stroke="#E6BD62" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/></svg></span>;
 }
@@ -774,8 +783,10 @@ export default function App() {
         await waitForCommand(accountId, commandId);
         await loadData();
         if (name === 'STOP') {
-            // Re-fetch authoritative account state after confirmed STOP. If another account
-            // is still running, keep the dashboard on that account; otherwise return to activation.
+            // STOP must not force the user back to the licence gate immediately.
+            // Refresh authoritative runtime state and switch to another confirmed-running
+            // account if one exists. If none remain, keep this dashboard open for the
+            // current visit; the next full web entry/session restore will show activation.
             const fresh = await api<any>('/api/accounts');
             const rows: Account[] = Array.isArray(fresh?.accounts) ? fresh.accounts.filter((a: Account) => a && !a.is_deleted) : [];
             setAccounts(rows);
@@ -786,9 +797,8 @@ export default function App() {
             }
             else {
                 setSelectedId(rows.find(a => String(a.id) === String(accountId))?.id ?? rows[0]?.id ?? null);
-                setPage('activation');
             }
-            say('STOP was confirmed. New entries are disabled; existing positions remain under position management.', true);
+            say('STOP was confirmed. New entries are disabled; existing positions remain under position management. The licence gate will be checked the next time you enter the web.', true);
         }
         else if (name === 'START')
             say('START was confirmed by the BOT command service and connector.', true);
