@@ -12,6 +12,7 @@ type Account = {
     login: string;
     server: string;
     mode: 'demo' | 'live';
+    live_risk_acknowledged?: boolean;
     symbol: string;
     desired_state?: string;
     actual_state?: string;
@@ -154,6 +155,37 @@ function PasswordChangeForm({ onChanged }: {
     };
     return <div className="panel stack"><div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h3>CHANGE PASSWORD</h3><p className="muted small">Update the password used to sign in to GOLD MOBILE EA.</p></div></div><form onSubmit={submit} className="stack"><Field label="CURRENT PASSWORD" value={currentPassword} onChange={setCurrentPassword} secret autoComplete="current-password"/><Field label="NEW PASSWORD" value={newPassword} onChange={setNewPassword} secret/><Field label="CONFIRM NEW PASSWORD" value={confirmPassword} onChange={setConfirmPassword} secret/>{message && <Message text={message}/>}<button className="btn primary" type="submit" disabled={busy}>{busy && <Loader2 className="spin" size={19}/>}{busy ? 'Changing Password...' : 'Change Password'}</button></form></div>;
 }
+function OwnerMfaSetup() {
+    const [secret, setSecret] = useState('');
+    const [code, setCode] = useState('');
+    const [recovery, setRecovery] = useState<string[]>([]);
+    const [busy, setBusy] = useState(false);
+    const [message, setMessage] = useState('');
+    const [mfaEnabled, setMfaEnabled] = useState<boolean | null>(null);
+    useEffect(() => {
+        let active = true;
+        api<any>('/api/admin/owner/session', 'GET', undefined, true)
+            .then(result => { if (active) setMfaEnabled(result?.mfa_enabled === true); })
+            .catch(error => { if (active) setMessage(getError(error)); });
+        return () => { active = false; };
+    }, []);
+    const begin = async () => {
+        if (mfaEnabled !== false) return;
+        setBusy(true); setMessage('');
+        try { const result = await api<any>('/api/auth/mfa/setup', 'GET'); setSecret(String(result.secret || '')); setRecovery([]); }
+        catch (error) { setMessage(getError(error)); }
+        finally { setBusy(false); }
+    };
+    const enable = async () => {
+        if (!/^\d{6}$/.test(code.trim())) { setMessage('Enter the current 6-digit authenticator code.'); return; }
+        setBusy(true); setMessage('');
+        try { const result = await api<any>('/api/auth/mfa/enable', 'POST', { code: code.trim() }); setRecovery(Array.isArray(result.recovery_codes) ? result.recovery_codes : []); setSecret(''); setCode(''); setMfaEnabled(true); setMessage('Owner MFA is enabled. Save every recovery code now; each works once.'); }
+        catch (error) { setMessage(getError(error)); }
+        finally { setBusy(false); }
+    };
+    return <div className="panel stack"><h3>OWNER MULTI-FACTOR AUTHENTICATION</h3><p className="muted small">Protect owner administration with an authenticator app and one-time recovery codes.</p>{mfaEnabled === true ? <div className="subtle-card"><b>Owner MFA is ENABLED.</b><p className="small muted">Owner administration requires an authenticator code or an unused recovery code. This setup panel cannot reset an already-enabled authenticator.</p></div> : mfaEnabled === false ? <button type="button" className="btn outline" disabled={busy} onClick={() => void begin()}>{busy ? 'Please wait…' : 'Set Up Owner MFA'}</button> : <p className="muted small">Checking owner MFA status…</p>}{secret && <div className="subtle-card stack"><b>Authenticator setup key</b><code style={{overflowWrap:'anywhere'}}>{secret}</code><p className="small muted">Add this key manually in Google Authenticator, Microsoft Authenticator, or another TOTP app. Then enter the current 6-digit code below.</p><Field label="AUTHENTICATOR CODE" value={code} onChange={setCode} inputMode="numeric" placeholder="000000"/><button type="button" className="btn primary" disabled={busy} onClick={() => void enable()}>Confirm and Enable MFA</button></div>}{recovery.length > 0 && <div className="subtle-card stack"><b>Save these recovery codes securely</b>{recovery.map(item => <code key={item}>{item}</code>)}</div>}{message && <Message text={message} ok={recovery.length > 0}/>}</div>;
+}
+
 function Auth({ onAuthed, initialNotice = '' }: {
     onAuthed: () => void;
     initialNotice?: string;
@@ -162,6 +194,7 @@ function Auth({ onAuthed, initialNotice = '' }: {
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [code, setCode] = useState('');
+    const [mfaCode, setMfaCode] = useState('');
     const [busy, setBusy] = useState(false);
     const [resending, setResending] = useState(false);
     const [message, setMessage] = useState(initialNotice);
@@ -190,7 +223,7 @@ function Auth({ onAuthed, initialNotice = '' }: {
                     throw new Error('Enter your password.');
                 if (mode === 'register' && password.length < 8)
                     throw new Error('Password must contain at least 8 characters.');
-                const r = await api<any>(`/api/auth/${mode}`, 'POST', { email: normalizedEmail, password }, false);
+                const r = await api<any>(`/api/auth/${mode}`, 'POST', { email: normalizedEmail, password, mfa_code: mfaCode.trim() }, false);
                 if (r?.access_token && r?.refresh_token)
                     acceptTokens(r);
                 else if (mode === 'register') {
@@ -240,7 +273,7 @@ function Auth({ onAuthed, initialNotice = '' }: {
         }
     };
     const title = mode === 'login' ? 'Welcome Back' : mode === 'register' ? 'Create Account' : 'Verify Email';
-    return <div className="auth-screen"><div className="brand"><BrandMark /><b>GOLD MOBILE EA</b></div><h1>{title}</h1><p className="muted auth-sub">Secure access to your personal MT5 control panel.</p><form onSubmit={submit} className="stack"><Field label="EMAIL ADDRESS" value={email} onChange={setEmail} type="email" inputMode="email" placeholder="Enter your registered email" autoComplete="email"/>{(mode === 'login' || mode === 'register') && <Field label="PASSWORD" value={password} onChange={setPassword} secret placeholder={mode === 'register' ? 'Create a password' : 'Enter your password'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'}/>}{mode === 'verify' && <Field label="VERIFICATION CODE" value={code} onChange={setCode} placeholder="Enter the code from your email" inputMode="numeric"/>}<button className="btn primary" type="submit" disabled={busy}>{busy && <Loader2 className="spin" size={19}/>}{mode === 'login' ? 'Sign In' : mode === 'register' ? 'Create Account' : 'Verify Email'}</button></form>{message && <Message text={message} ok={success}/>}<div className="auth-links">{mode === 'login' && <button type="button" onClick={() => { setMode('register'); clearMessage(); }}>New here? Create an account</button>}{mode !== 'login' && <button type="button" onClick={() => { setMode('login'); setCode(''); clearMessage(); }}>Back to Sign In</button>}{mode === 'verify' && <button type="button" disabled={resending || busy} onClick={() => void resendCode()}>{resending ? 'Requesting new code...' : 'Resend verification code'}</button>}{mode === 'login' && <p className="muted small">To change your password, sign in and open Settings.</p>}</div></div>;
+    return <div className="auth-screen"><div className="brand"><BrandMark /><b>GOLD MOBILE EA</b></div><h1>{title}</h1><p className="muted auth-sub">Secure access to your personal MT5 control panel.</p><form onSubmit={submit} className="stack"><Field label="EMAIL ADDRESS" value={email} onChange={setEmail} type="email" inputMode="email" placeholder="Enter your registered email" autoComplete="email"/>{(mode === 'login' || mode === 'register') && <Field label="PASSWORD" value={password} onChange={setPassword} secret placeholder={mode === 'register' ? 'Create a password' : 'Enter your password'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'}/>}{mode === 'login' && <Field label="OWNER AUTHENTICATOR CODE (IF ENABLED)" value={mfaCode} onChange={setMfaCode} placeholder="6-digit code or recovery code" inputMode="numeric" autoComplete="one-time-code"/>}{mode === 'verify' && <Field label="VERIFICATION CODE" value={code} onChange={setCode} placeholder="Enter the code from your email" inputMode="numeric"/>}<button className="btn primary" type="submit" disabled={busy}>{busy && <Loader2 className="spin" size={19}/>}{mode === 'login' ? 'Sign In' : mode === 'register' ? 'Create Account' : 'Verify Email'}</button></form>{message && <Message text={message} ok={success}/>}<div className="auth-links">{mode === 'login' && <button type="button" onClick={() => { setMode('register'); clearMessage(); }}>New here? Create an account</button>}{mode !== 'login' && <button type="button" onClick={() => { setMode('login'); setCode(''); clearMessage(); }}>Back to Sign In</button>}{mode === 'verify' && <button type="button" disabled={resending || busy} onClick={() => void resendCode()}>{resending ? 'Requesting new code...' : 'Resend verification code'}</button>}{mode === 'login' && <p className="muted small">To change your password, sign in and open Settings.</p>}</div></div>;
 }
 function Metric({ label, value, icon, good = false, wide = false }: {
     label: string;
@@ -257,13 +290,14 @@ function Info({ label, value }: {
 }) { return <div className="info-row"><span>{label}</span><b>{value}</b></div>; }
 
 /* OWNER ADMIN PORTAL — integrated into this existing file so no new source file is required. */
-type AdminSection = 'overview' | 'customers' | 'licences' | 'computers' | 'accounts' | 'companies' | 'security' | 'activity' | 'analytics' | 'audit' | 'notifications' | 'health' | 'configuration' | 'search';
+type AdminSection = 'overview' | 'customers' | 'licences' | 'computers' | 'accounts' | 'wix' | 'companies' | 'security' | 'activity' | 'analytics' | 'audit' | 'notifications' | 'health' | 'configuration' | 'search';
 const ADMIN_NAV: Array<{ id: AdminSection; label: string; group: string }> = [
   { id: 'overview', label: 'Platform overview', group: 'MANAGEMENT' },
   { id: 'customers', label: 'Customers', group: 'MANAGEMENT' },
   { id: 'licences', label: 'Licences & access', group: 'MANAGEMENT' },
   { id: 'computers', label: 'Computers & connectors', group: 'MANAGEMENT' },
-  { id: 'accounts', label: 'MT5 accounts', group: 'MANAGEMENT' },
+  { id: 'accounts', label: 'Gold Scalper AI MT5 accounts', group: 'MANAGEMENT' },
+  { id: 'wix', label: 'WIX Gold Scalper Bot', group: 'MANAGEMENT' },
   { id: 'companies', label: 'Companies', group: 'MANAGEMENT' },
   { id: 'security', label: 'Security & permissions', group: 'MANAGEMENT' },
   { id: 'activity', label: 'Live activity', group: 'INTELLIGENCE' },
@@ -319,6 +353,11 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
   const [companyCode, setCompanyCode] = useState('');
   const [ownerEmail, setOwnerEmail] = useState('');
   const [detailPayload, setDetailPayload] = useState<any>(null);
+  const [wixCustomerEmail, setWixCustomerEmail] = useState('');
+  const [wixMaxAccounts, setWixMaxAccounts] = useState('1');
+  const [wixExpiryLocal, setWixExpiryLocal] = useState('');
+  const [wixLicenseNotes, setWixLicenseNotes] = useState('');
+  const [wixGeneratedLicense, setWixGeneratedLicense] = useState<any>(null);
   const rows = useMemo(() => adminRows(payload), [payload]);
   const load = useCallback(async (target: AdminSection = section, preserveMessages = false) => {
     setBusy(true); if (!preserveMessages) { setError(''); setSuccess(''); setPending(''); }
@@ -345,6 +384,13 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
       else if (target === 'licences') result = await ownerAdminApi<any>('/api/admin/entitlements');
       else if (target === 'computers') result = await ownerAdminApi<any>('/api/admin/connectors');
       else if (target === 'accounts') result = await ownerAdminApi<any>('/api/admin/accounts');
+      else if (target === 'wix') {
+        const [installations, licenses] = await Promise.all([
+          ownerAdminApi<any>('/api/admin/wix/installations'),
+          ownerAdminApi<any>('/api/admin/wix/licenses'),
+        ]);
+        result = { ...installations, licenses: Array.isArray(licenses?.licenses) ? licenses.licenses : [] };
+      }
       else if (target === 'companies') result = await ownerAdminApi<any>('/api/admin/companies');
       else if (target === 'security') result = await ownerAdminApi<any>('/api/admin/security');
       else if (target === 'activity') result = await ownerAdminApi<any>('/api/admin/live-activity');
@@ -355,8 +401,19 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
         result = { users: users.users || [], notifications: notices.notifications || [] };
       }
       else if (target === 'health') {
-        const [web, bot] = await Promise.allSettled([api<any>('/api/health/ready'), ownerAdminApi<any>('/api/admin/system-configuration')]);
-        result = { web_health: web.status === 'fulfilled' ? web.value : { error: getError(web.reason) }, system_configuration: bot.status === 'fulfilled' ? bot.value : { error: getError(bot.reason) } };
+        // Keep three distinct facts separate: WEB process/database health,
+        // authenticated WEB-to-BOT readiness, and WEB configuration flags.
+        // None of these is presented as proof that a connector or broker is trading.
+        const [web, bridge, configuration] = await Promise.allSettled([
+          api<any>('/api/health', 'GET', undefined, false),
+          api<any>('/api/health/ready'),
+          ownerAdminApi<any>('/api/admin/system-configuration'),
+        ]);
+        result = {
+          web_health: web.status === 'fulfilled' ? web.value : { error: getError(web.reason) },
+          web_to_bot_readiness: bridge.status === 'fulfilled' ? bridge.value : { error: getError(bridge.reason) },
+          web_configuration: configuration.status === 'fulfilled' ? configuration.value : { error: getError(configuration.reason) },
+        };
       }
       else if (target === 'configuration') result = await ownerAdminApi<any>('/api/admin/system-configuration');
       else result = await ownerAdminApi<any>(`/api/admin/search?q=${encodeURIComponent(query)}`);
@@ -369,8 +426,9 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
   // Keep the owner computer fleet view live while it is open; the BOT heartbeat
   // remains the source of truth, this timer only refreshes the dashboard display.
   useEffect(() => {
-    if (section !== 'computers') return;
-    const timer = window.setInterval(() => { void load('computers', true); }, 15000);
+    if (section !== 'computers' && section !== 'wix') return;
+    const target: AdminSection = section;
+    const timer = window.setInterval(() => { void load(target, true); }, 15000);
     return () => window.clearInterval(timer);
   }, [section, load]);
   const action = async (label: string, path: string, method: 'POST' | 'PATCH' | 'DELETE', body?: unknown) => {
@@ -393,6 +451,45 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
     if (why === null) return;
     setReason(why);
     await action(`Customer ${operation}`, `/api/admin/customers/${encodeURIComponent(userId)}/control`, 'POST', { action: operation, reason: why });
+  };
+  const createWixLicense = async () => {
+    const email = wixCustomerEmail.trim().toLowerCase();
+    const maxAccounts = Number(wixMaxAccounts);
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setError('Enter a valid customer email address, or leave it blank.'); return; }
+    if (!Number.isInteger(maxAccounts) || maxAccounts < 1 || maxAccounts > 100) { setError('Maximum MT5 accounts must be a whole number from 1 to 100.'); return; }
+    let expiresAt: number | null = null;
+    if (wixExpiryLocal) {
+      const parsed = new Date(wixExpiryLocal).getTime();
+      if (!Number.isFinite(parsed) || parsed <= Date.now()) { setError('Choose a license expiry date and time in the future.'); return; }
+      expiresAt = Math.floor(parsed / 1000);
+    }
+    setBusy(true); setError(''); setSuccess('');
+    try {
+      const created = await ownerAdminApi<any>('/api/admin/wix/licenses', 'POST', {
+        customer_email: email, max_accounts: maxAccounts, expires_at: expiresAt, notes: wixLicenseNotes.trim(),
+      });
+      if (!created?.license_key || !created?.license_id) throw new Error('The server did not return the new WIX license key.');
+      setWixGeneratedLicense(created);
+      setWixCustomerEmail(''); setWixMaxAccounts('1'); setWixExpiryLocal(''); setWixLicenseNotes('');
+      await load('wix', true);
+      setSuccess('WIX license created. Copy the full key now; it is shown only once.');
+    } catch (e) { setError(getError(e)); }
+    finally { setBusy(false); }
+  };
+  const revokeWixLicense = async (license: any) => {
+    const id = String(license?.license_id || '').trim();
+    if (!id) { setError('This WIX license record has no license ID.'); return; }
+    const why = window.prompt(`Reason for revoking WIX license ${id} (required for audit):`, reason);
+    if (why === null) return;
+    if (why.trim().length < 4) { setError('Enter an audit reason of at least four characters.'); return; }
+    if (!window.confirm('Revoke this WIX license? All installations using this license will be denied new entries on their next authorization check. Existing-position management must continue. Gold Scalper AI licenses are not affected.')) return;
+    setBusy(true); setError(''); setSuccess('');
+    try {
+      await ownerAdminApi(`/api/admin/wix/licenses/${encodeURIComponent(id)}/revoke`, 'POST', { reason: why.trim() });
+      setReason(why.trim()); await load('wix', true);
+      setSuccess(`WIX license ${id} was revoked by the server.`);
+    } catch (e) { setError(getError(e)); }
+    finally { setBusy(false); }
   };
   const title = ADMIN_NAV.find(item => item.id === section)?.label || 'Owner control center';
   const overview = payload?.overview || {};
@@ -457,9 +554,81 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
           connector_version: w.version || 'Unknown',
           revoked: Boolean(w.revoked)
         }))} maxColumns={30}/><div className="admin-control-form"><input id="admin-worker-id" placeholder="Worker / installation ID"/><button className="btn outline" onClick={async () => { const id=(document.getElementById('admin-worker-id') as HTMLInputElement).value.trim(); if (!id) return setError('Enter a worker ID.'); try { setDetailPayload(await ownerAdminApi(`/api/admin/workers/${encodeURIComponent(id)}/logs?limit=500`)); } catch(e) { setError(getError(e)); } }}>Load connector logs</button><button className="btn danger" onClick={() => { const id=(document.getElementById('admin-worker-id') as HTMLInputElement).value.trim(); if (id) void action('Revoke connector installation',`/api/admin/workers/${encodeURIComponent(id)}/revoke`,'POST',{}); else setError('Enter a worker ID.'); }}>Revoke installation</button></div>{detailPayload && <><h3>Connector diagnostic log result</h3><pre className="admin-json">{JSON.stringify(detailPayload,null,2)}</pre></>}</div>}
+        {section === 'wix' && (() => {
+          const wixRows: any[] = Array.isArray(payload?.installations) ? payload.installations : Array.isArray(payload?.wix_installations) ? payload.wix_installations : Array.isArray(payload?.records) ? payload.records : rows;
+          const blocked = (item: any) => item?.blocked === true || item?.is_blocked === true || String(item?.access_status || '').toUpperCase() === 'BLOCKED' || String(item?.status || '').toUpperCase() === 'BLOCKED';
+          const changeWixAccess = async (item: any, shouldBlock: boolean) => {
+            const id = String(item?.installation_id || item?.id || item?.wix_installation_id || '').trim();
+            if (!id) { setError('This WIX record has no installation ID. The backend must return a stable installation_id before it can be controlled.'); return; }
+            const verb = shouldBlock ? 'block' : 'unblock';
+            const why = window.prompt(`Reason to ${verb} WIX installation ${id}. This is required for the owner audit record:`, reason);
+            if (why === null) return;
+            if (why.trim().length < 4) { setError('Enter an audit reason of at least four characters.'); return; }
+            if (!window.confirm(`${shouldBlock ? 'BLOCK' : 'UNBLOCK'} this WIX installation? ${shouldBlock ? 'New entries will be disabled. Existing positions must remain under EA position management.' : 'The EA may request authorization to resume new entries.'} Gold Scalper AI accounts are not affected.`)) return;
+            setBusy(true); setError(''); setSuccess(''); setPending('');
+            try {
+              await ownerAdminApi(`/api/admin/wix/installations/${encodeURIComponent(id)}/${verb}`, 'POST', { reason: why.trim(), scope: 'WIX_ONLY', preserve_existing_position_management: true });
+              setReason(why.trim());
+              await load('wix', true);
+              setSuccess(`WIX ${verb} request was confirmed by the server for installation ${id}.`);
+            } catch (e) { setError(getError(e)); }
+            finally { setBusy(false); }
+          };
+          const onlineCount = wixRows.filter((item: any) => item?.online === true || item?.active === true || String(item?.connection_status || '').toUpperCase() === 'ONLINE').length;
+          const blockedCount = wixRows.filter(blocked).length;
+          return <div className="admin-panel"><h3>WIX Gold Scalper Bot — independent EA control</h3>
+            <p>WIX installations and MT5 accounts are stored and controlled separately from Gold Scalper AI. This panel only displays records returned by the WIX admin API. A missing record is not treated as offline, and a missing status is not treated as active.</p>
+            <div className="admin-panel">
+              <h4>Create a WIX license</h4>
+              <p className="muted small">The full license key is displayed only once after creation. Copy it and provide it securely to the WIX customer. The database stores a hash, not the recoverable full key.</p>
+              <div className="admin-control-form">
+                <input type="email" value={wixCustomerEmail} onChange={e => setWixCustomerEmail(e.target.value)} placeholder="Customer email (optional)" autoComplete="off" />
+                <input type="number" min="1" max="100" step="1" value={wixMaxAccounts} onChange={e => setWixMaxAccounts(e.target.value)} placeholder="Maximum MT5 accounts" />
+                <input type="datetime-local" value={wixExpiryLocal} onChange={e => setWixExpiryLocal(e.target.value)} aria-label="License expiry (leave blank for no expiry)" />
+                <input value={wixLicenseNotes} onChange={e => setWixLicenseNotes(e.target.value)} maxLength={500} placeholder="Internal notes (optional)" />
+                <button className="btn primary" disabled={busy} onClick={() => void createWixLicense()}>Create WIX license</button>
+              </div>
+              {wixGeneratedLicense && <div className="subtle-card stack">
+                <div className="row-between"><b>NEW WIX LICENSE KEY — COPY NOW</b><span className="admin-status-chip success">CREATED</span></div>
+                <code style={{display:'block',padding:12,overflowWrap:'anywhere',userSelect:'all'}}>{wixGeneratedLicense.license_key}</code>
+                <div className="admin-button-row"><button className="btn outline" onClick={() => { void navigator.clipboard?.writeText(String(wixGeneratedLicense.license_key || '')); setSuccess('WIX license key copied when clipboard permission was available.'); }}>Copy license key</button><button className="btn outline" onClick={() => setWixGeneratedLicense(null)}>Hide key</button></div>
+                <p className="muted small">{wixGeneratedLicense.warning || 'Store this key securely. It cannot be retrieved from the server later.'}</p>
+              </div>}
+            </div>
+            <div className="admin-panel">
+              <div className="row-between"><h4>WIX license inventory</h4><span className="admin-status-chip">{Array.isArray(payload?.licenses) ? payload.licenses.length : 0} licenses</span></div>
+              {!Array.isArray(payload?.licenses) || payload.licenses.length === 0 ? <div className="admin-empty">No WIX licenses have been created yet.</div> : <div className="stack">{payload.licenses.map((license: any) => {
+                const revoked = String(license?.status || '').toLowerCase() === 'revoked';
+                const expired = license?.expires_at != null && Number(license.expires_at) * 1000 <= Date.now();
+                const status = revoked ? 'REVOKED' : expired ? 'EXPIRED' : String(license?.status || 'UNKNOWN').toUpperCase();
+                return <div className="subtle-card" key={String(license.license_id)}>
+                  <div className="row-between"><b>{license.customer_email || 'Unassigned WIX customer'}</b><span className={`admin-status-chip ${revoked || expired ? 'failed' : 'success'}`}>{status}</span></div>
+                  <div className="admin-kpi-grid">{[['License ID', license.license_id], ['Key prefix', license.key_prefix], ['Customer ID', license.customer_id], ['Expiry', license.expires_at ? new Date(Number(license.expires_at) * 1000).toLocaleString() : 'Never'], ['Maximum MT5 accounts', license.max_accounts], ['Linked installations', license.installation_count], ['Created', license.created_at ? new Date(Number(license.created_at) * 1000).toLocaleString() : '—'], ['Notes', license.notes || '—']].map(([label, value]) => <div className="admin-kpi" key={String(label)}><span>{String(label)}</span><b>{adminText(value)}</b></div>)}</div>
+                  {!revoked && <div className="admin-button-row"><button className="btn danger" disabled={busy} onClick={() => void revokeWixLicense(license)}>Revoke WIX license</button></div>}
+                </div>;
+              })}</div>}
+            </div>
+            <div className="admin-kpi-grid">{[['WIX installations', wixRows.length], ['Reported online', onlineCount], ['Blocked installations', blockedCount], ['Reported offline / inactive', wixRows.filter((item: any) => item?.online === false || item?.active === false || String(item?.connection_status || '').toUpperCase() === 'OFFLINE').length]].map(([label, value]) => <div className="admin-kpi" key={String(label)}><span>{label}</span><b>{value}</b></div>)}</div>
+            <div className="admin-warning">BLOCKING POLICY: block only prevents new WIX entries. Existing WIX positions must continue to be monitored and managed by the EA. This action must never call, modify, or block Gold Scalper AI accounts.</div>
+            {wixRows.length === 0 ? <div className="admin-empty">No WIX installation records were returned. The WIX registration/heartbeat backend may not yet be deployed, or no WIX EA has registered.</div> : <div className="stack">{wixRows.map((item: any, index: number) => {
+              const id = String(item?.installation_id || item?.id || item?.wix_installation_id || `wix-${index}`);
+              const isBlocked = blocked(item);
+              const isOnline = item?.online === true || item?.active === true || String(item?.connection_status || '').toUpperCase() === 'ONLINE';
+              const accountsForInstall = Array.isArray(item?.accounts) ? item.accounts : Array.isArray(item?.mt5_accounts) ? item.mt5_accounts : [];
+              return <div className="subtle-card stack" key={id}>
+                <div className="row-between"><b>{item?.customer_email || item?.owner_email || item?.customer_id || 'WIX customer / installation'}</b><span className={`admin-status-chip ${isBlocked ? 'failed' : isOnline ? 'success' : 'pending'}`}>{isBlocked ? 'BLOCKED' : isOnline ? 'ONLINE' : 'OFFLINE / UNKNOWN'}</span></div>
+                <div className="admin-kpi-grid">{[['Installation ID', item?.installation_id || item?.id], ['Customer ID', item?.customer_id || item?.user_id], ['MT5 login', item?.mt5_login || item?.login], ['Broker server', item?.broker_server || item?.server], ['Account mode', item?.mode], ['EA version', item?.ea_version || item?.version], ['License', item?.license_code || item?.license_status], ['License expiry', item?.license_expires_at || item?.expires_at], ['Last heartbeat', item?.last_heartbeat || item?.last_seen], ['Heartbeat age (s)', item?.heartbeat_age_seconds], ['Entries allowed', item?.entries_allowed], ['Open positions', item?.open_positions_count ?? item?.positions_count]].map(([label, value]) => <div className="admin-kpi" key={String(label)}><span>{String(label)}</span><b>{adminText(value)}</b></div>)}</div>
+                {accountsForInstall.length > 0 && <><h4>Linked WIX MT5 accounts</h4><AdminDataTable rows={accountsForInstall} maxColumns={12}/></>}
+                <p className="muted small">WIX-only control. Blocking does not close positions and must not stop existing-position management. Actual enforcement is performed by the Render WIX authorization endpoint and the EA, not by this browser display.</p>
+                <div className="admin-button-row"><button className={isBlocked ? 'btn primary' : 'btn danger'} disabled={busy || !item?.installation_id && !item?.id && !item?.wix_installation_id} onClick={() => void changeWixAccess(item, !isBlocked)}>{isBlocked ? 'Unblock WIX — allow new entries' : 'Block WIX — disable new entries'}</button></div>
+              </div>;
+            })}</div>}
+            <p className="muted small">Auto-refreshes every 15 seconds while this section is open. Owner actions should be recorded by the backend audit log with actor, installation, reason, timestamp and result.</p>
+          </div>;
+        })()}
         {section === 'accounts' && <div className="admin-panel"><h3>MT5 account inventory</h3><AdminDataTable rows={rows}/><div className="admin-control-form"><input id="admin-account-id" placeholder="MT5 account ID"/><select id="admin-account-command"><option>START</option><option>STOP</option><option>CLOSE_ALL</option><option>EMERGENCY_STOP</option><option>RESET</option></select><button className="btn primary" onClick={() => { const id=(document.getElementById('admin-account-id') as HTMLInputElement).value.trim(); const command=(document.getElementById('admin-account-command') as HTMLSelectElement).value; if (!id) return setError('Enter an MT5 account ID.'); void action(`Send ${command} command`, `/api/admin/accounts/${encodeURIComponent(id)}/commands`, 'POST', { type: command, idempotency_key: `owner-${Date.now()}-${Math.random().toString(36).slice(2,10)}` }); }}>Send command</button></div><button className="btn outline" onClick={() => { const id=(document.getElementById('admin-account-id') as HTMLInputElement).value.trim(); if (!id) return setError('Enter an MT5 account ID.'); void action('Release stopped account worker lease',`/api/admin/accounts/${encodeURIComponent(id)}/release-lease`,'POST',{force_after_worker_stopped:false}); }}>Release worker lease (only if safely stopped and flat)</button><p className="admin-warning">A command is only shown as successful when the BOT service accepts it. Execution and broker state must still be verified from telemetry. CLOSE ALL and EMERGENCY STOP are consequential operations.</p></div>}
         {section === 'companies' && <><div className="admin-panel"><h3>Company directory</h3><AdminDataTable rows={rows}/><p>Company membership is managed using the existing company APIs. A customer can only belong to one company under the current database constraint.</p><div className="admin-control-form"><input id="admin-company-edit-id" placeholder="Company ID"/><button className="btn outline" onClick={() => { const id=(document.getElementById('admin-company-edit-id') as HTMLInputElement).value.trim(); if (!id) return setError('Enter a company ID.'); void action('Activate company',`/api/admin/companies/${encodeURIComponent(id)}`,'PATCH',{is_active:true}); }}>Activate company</button><button className="btn danger" onClick={() => { const id=(document.getElementById('admin-company-edit-id') as HTMLInputElement).value.trim(); if (!id) return setError('Enter a company ID.'); void action('Deactivate company',`/api/admin/companies/${encodeURIComponent(id)}`,'PATCH',{is_active:false}); }}>Deactivate company</button></div></div><div className="admin-panel"><h3>Company membership controls</h3><div className="admin-control-form"><input id="admin-company-id" placeholder="Company ID"/><input id="admin-company-user-id" placeholder="Customer user ID"/><button className="btn primary" onClick={() => { const cid=(document.getElementById('admin-company-id') as HTMLInputElement).value.trim(); const uid=(document.getElementById('admin-company-user-id') as HTMLInputElement).value.trim(); if (!cid || !uid) return setError('Enter both company ID and customer user ID.'); void action('Assign customer to company',`/api/admin/companies/${encodeURIComponent(cid)}/members`,'POST',{user_id:uid}); }}>Assign customer</button><button className="btn danger" onClick={() => { const cid=(document.getElementById('admin-company-id') as HTMLInputElement).value.trim(); const uid=(document.getElementById('admin-company-user-id') as HTMLInputElement).value.trim(); if (!cid || !uid) return setError('Enter both company ID and customer user ID.'); void action('Remove customer from company',`/api/admin/companies/${encodeURIComponent(cid)}/members/${encodeURIComponent(uid)}`,'DELETE'); }}>Remove customer</button></div></div></>}
-        {section === 'security' && <div className="admin-panel"><h3>Security status and restricted customers</h3><AdminDataTable rows={rows}/><p className="admin-warning">Multi-factor authentication is not implemented in the supplied backend. It is not presented as enabled.</p></div>}
+        {section === 'security' && <div className="admin-panel"><h3>Security status and restricted customers</h3><AdminDataTable rows={rows}/><p className={payload?.mfa_enabled === true ? "admin-status-success" : "admin-warning"}>Owner authenticator MFA: {payload?.mfa_enabled === true ? "ENABLED" : payload?.mfa_enabled === false ? "SETUP REQUIRED" : "STATUS UNAVAILABLE"}. {payload?.mfa_status || "The backend did not return an MFA status."}</p></div>}
         {section === 'activity' && <div className="admin-panel"><h3>Recent platform activity</h3><AdminDataTable rows={rows}/></div>}
         {section === 'analytics' && <div className="admin-panel"><h3>Platform analytics</h3><AdminDataTable rows={rows}/><pre className="admin-json">{JSON.stringify(payload,null,2)}</pre></div>}
         {section === 'audit' && <div className="admin-panel"><h3>Append-only administrative audit history</h3><AdminDataTable rows={rows}/></div>}
@@ -500,6 +669,7 @@ export default function App() {
     const [showCreate, setShowCreate] = useState(false);
     const [newToken, setNewToken] = useState('');
     const [accountMode, setAccountMode] = useState<'demo' | 'live'>('demo');
+    const [liveRiskAcknowledged, setLiveRiskAcknowledged] = useState(false);
     const [credentials, setCredentials] = useState<Credentials>(DEFAULT_CREDENTIALS);
     const loadingRef = useRef(false);
     const initialRoutePendingRef = useRef(false);
@@ -643,11 +813,16 @@ export default function App() {
     useEffect(() => {
         if (!selected) {
             setCredentials(DEFAULT_CREDENTIALS);
+            setAccountMode('demo');
+            setLiveRiskAcknowledged(false);
             return;
         }
         setCredentials(current => ({ ...current, label: selected.label || 'My MT5 Account', login: String(selected.login || ''), server: selected.server || '', broker: selected.broker || 'Exness', symbol: selected.symbol || 'XAUUSD', password: '' }));
-        setAccountMode(selected.mode || 'demo');
-    }, [selected]);
+        if (!showCreate) {
+            setAccountMode(selected.mode || 'demo');
+            setLiveRiskAcknowledged(selected.live_risk_acknowledged === true);
+        }
+    }, [selected, showCreate]);
     const setLicenceUserAccess = (userId: string, code: string, allowed: boolean) => run(`licence-user-${userId}-${code}`, async () => {
         await api(`/api/admin/licence-users/${encodeURIComponent(userId)}/${encodeURIComponent(code)}/access`, 'POST', { allowed });
         await loadConnectors();
@@ -724,12 +899,15 @@ export default function App() {
             throw new Error('Enter your broker server.');
         if (!password)
             throw new Error('Enter your MT5 trading password.');
-        const result = await api<any>('/api/accounts', 'POST', { label: credentials.label.trim() || 'My MT5 Account', login, server, broker: credentials.broker.trim() || 'MT5', symbol: credentials.symbol.trim() || 'XAUUSD', mt5_password: password, mode: accountMode });
+        if (accountMode === 'live' && !liveRiskAcknowledged)
+            throw new Error('Confirm the REAL-account risk warning before saving this account.');
+        const result = await api<any>('/api/accounts', 'POST', { label: credentials.label.trim() || 'My MT5 Account', login, server, broker: credentials.broker.trim() || 'MT5', symbol: credentials.symbol.trim() || 'XAUUSD', mt5_password: password, mode: accountMode, live_risk_acknowledged: accountMode === 'live' && liveRiskAcknowledged });
         if (result?.account?.id === undefined && result?.account_id === undefined)
             throw new Error('The server did not return the newly created account ID.');
         const id = result.account?.id ?? result.account_id;
         setCredentials(c => ({ ...c, password: '' }));
         setShowCreate(false);
+        setLiveRiskAcknowledged(false);
         await loadData();
         setSelectedId(id);
         say('MT5 account registration was accepted. Waiting for the connector to connect and report its broker status.', true);
@@ -853,10 +1031,10 @@ export default function App() {
     <Field label="BROKER SERVER" value={credentials.server} onChange={v => updateCredential('server', v)} placeholder="e.g. Exness-MT5Trial"/>
     <Field label="BROKER" value={credentials.broker} onChange={v => updateCredential('broker', v)}/>
     <Field label="GOLD SYMBOL" value={credentials.symbol} onChange={v => updateCredential('symbol', v)} placeholder="XAUUSD"/>
-    <div className="field"><span>ACCOUNT TYPE</span><div className="segmented"><button type="button" className={accountMode === 'demo' ? 'selected' : ''} onClick={() => setAccountMode('demo')}>DEMO</button><button type="button" className={accountMode === 'live' ? 'selected' : ''} onClick={() => setAccountMode('live')}>REAL</button></div></div>
-    {accountMode === 'live' && <Message text="You selected a real MT5 account. The BOT and connector must verify the broker-reported login, server and account mode before trading can start."/>}
+    <div className="field"><span>ACCOUNT TYPE</span><div className="segmented"><button type="button" className={accountMode === 'demo' ? 'selected' : ''} onClick={() => { setAccountMode('demo'); setLiveRiskAcknowledged(false); }}>DEMO</button><button type="button" className={accountMode === 'live' ? 'selected' : ''} onClick={() => { if (accountMode === 'live' && liveRiskAcknowledged) return; const confirmed = window.confirm('REAL ACCOUNT CONFIRMATION\n\nThis is a real-money Exness MT5 account. Gold Scalper AI can place trades that may lose real funds. Confirm that you intentionally want to register this REAL account.'); if (confirmed) { setAccountMode('live'); setLiveRiskAcknowledged(true); } }}>REAL</button></div></div>
+    {accountMode === 'live' && liveRiskAcknowledged && <Message text="REAL-account risk confirmation recorded. The broker-reported account mode must still match REAL before START is allowed."/>}
     <Field label="MT5 TRADING PASSWORD" value={credentials.password} onChange={v => updateCredential('password', v)} secret placeholder="Enter MT5 trading password"/>
-    <Button busy={busyAction === 'account'} disabled={Boolean(busyAction)} onClick={() => void createAccount()}>Save MT5 Account</Button>
+    <Button busy={busyAction === 'account'} disabled={Boolean(busyAction) || (accountMode === 'live' && !liveRiskAcknowledged)} onClick={() => void createAccount()}>Save MT5 Account</Button>
     <p className="muted small">Your MT5 password is sent to the backend over HTTPS. It must be encrypted and must never be returned to the browser or stored in browser storage.</p>
   </div>;
     return <div className="app-frame">
@@ -878,7 +1056,7 @@ export default function App() {
         </div>
         {hasEntitlement && <>
           <div className="row-between"><h2>MT5 Connection</h2><span className={`pill ${connected ? 'pill-green' : ''}`}>{connected ? 'CONNECTED' : 'NOT CONNECTED'}</span></div>
-          {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3>{accounts.map(a => <button type="button" key={a.id} className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onClick={() => setSelectedId(a.id)}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>)}<Button kind="outline" onClick={() => setShowCreate(v => !v)}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
+          {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3>{accounts.map(a => <button type="button" key={a.id} className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onClick={() => setSelectedId(a.id)}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>)}<Button kind="outline" onClick={() => { const next = !showCreate; setShowCreate(next); if (next) { setAccountMode('demo'); setLiveRiskAcknowledged(false); setCredentials(DEFAULT_CREDENTIALS); } }}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
           {(!selected || showCreate) && renderAccountForm(selected ? 'Add MT5 Account' : 'Connect MT5 Account')}
           {selected && !showCreate && <div className="panel stack"><h3>Selected MT5 Account</h3><Info label="LOGIN ID" value={selected.login}/><Info label="SERVER" value={selected.server}/><Info label="SYMBOL" value={selected.symbol}/><Info label="MODE" value={selected.mode.toUpperCase()}/><Info label="CONNECTION" value={connected ? 'CONNECTED' : 'WAITING FOR MT5'}/><p className="muted small">The BOT API allows password updates on an existing account. To change the MT5 login, server or symbol, register the correct account separately.</p><Field label="NEW MT5 PASSWORD" value={credentials.password} onChange={v => updateCredential('password', v)} secret placeholder="Enter new password"/><Button kind="outline" busy={busyAction === 'credentials'} disabled={Boolean(busyAction)} onClick={() => void saveCredentials()}>Update MT5 Password</Button></div>}
           <Button kind="outline" onClick={() => setPage('home')} icon={<House size={18}/>}>Open Dashboard</Button>
@@ -893,7 +1071,7 @@ export default function App() {
         {newToken && <div className="token-panel"><b>One-time EA token</b><p>Copy this token and store it securely.</p><code>{newToken}</code><button className="text-button" onClick={() => { void navigator.clipboard?.writeText(newToken).then(() => say('Token copied.', true)).catch(() => say('Could not copy the token.')); }}>Copy token</button><button className="text-button" onClick={() => setNewToken('')}>Dismiss</button></div>}
         <div className="subtle-card"><div className="row-between"><b>Account Status</b><span className={`pill ${connected ? 'pill-green' : ''}`}>{selected?.desired_state || 'NO ACCOUNT'}</span></div><p className="muted">{selected ? `${selected.broker} · ${selected.server} · ${selected.mode.toUpperCase()}` : 'No MT5 account connected'}</p><p className="muted small">Last update: {formatTime(telemetry?.updated_at || selected?.last_seen)}</p>{typeof telemetry?.age_seconds === 'number' && <p className="muted small">Telemetry age: {Math.max(0, Math.round(telemetry.age_seconds))} seconds</p>}</div>
       </section>}
-      {page === 'settings' && <section className="stack"><h1>Settings</h1>{ownerAdminAuthorized && <div className="panel stack"><div className="row"><span className="icon-bubble"><ShieldCheck/></span><div><h3>OWNER ADMINISTRATION</h3><p className="muted small">Private control center for your GOLD SCALPER platform.</p></div></div><button type="button" className="btn primary" onClick={() => { window.history.pushState({}, '', '/admin'); setPage('admin'); }}><Settings size={18}/> USER ADMIN SETTINGS</button></div>}<div className="panel stack"><h3>ACCOUNT</h3><Info label="Email session" value="Authenticated"/><Info label="License" value={entitlement?.code || 'NONE'}/><Info label="License status" value={hasEntitlement ? 'ACTIVE' : 'INACTIVE'}/><Info label="Expiry" value={formatTime(entitlement?.expires_at)}/></div><PasswordChangeForm onChanged={handlePasswordChanged}/><div className="panel stack"><h3>MT5 ACCOUNT</h3><Info label="Login ID" value={selected?.login || '—'}/><Info label="Broker server" value={selected?.server || '—'}/><Info label="Mode" value={selected?.mode?.toUpperCase() || '—'}/></div>{false && ownerAdminAuthorized && connectors !== null && <div className="panel stack"><button type="button" className="btn outline" aria-expanded={adminUserSettingsOpen} onClick={() => setAdminUserSettingsOpen(v => !v)} style={{display:"flex",alignItems:"center",justifyContent:"space-between",width:"100%"}}><span style={{display:"flex",alignItems:"center",gap:10,fontWeight:850}}><Settings size={18}/><span style={{display:'inline-block',width:9,height:9,borderRadius:99,background:(activeConnectorCount > 0 || activeLicenceUserCount > 0) ? '#16a34a' : '#8b929c',boxShadow:(activeConnectorCount > 0 || activeLicenceUserCount > 0) ? '0 0 0 3px rgba(22,163,74,.14)' : 'none'}}/><span>ADMIN USER SETTINGS</span></span></button>{adminUserSettingsOpen && <><div className="panel stack"><h3>CONNECTORS</h3><button type="button" className="btn outline" onClick={() => { setConnectorsOpen(v => !v); void loadConnectors(); }}><Monitor size={18}/><span style={{fontWeight:800,color:activeConnectorCount ? '#16834a' : '#2369b5'}}>{activeConnectorCount ? 'ACTIVE' : 'INACTIVE'}</span><span> · {connectors.length} registered computer{connectors.length === 1 ? '' : 's'}</span></button>{connectorsOpen && <div className="stack">{connectors.length === 0 ? <p className="muted">No connector computers have registered yet.</p> : connectors.map(c => { const connectorIssue = c.info?.connector_issue; const displayConnectorLogs = connectorLogHistory[c.id]?.loaded ? connectorLogHistory[c.id].logs.map(row => `[${row.source}] ${row.content}`) : (c.info?.connector_logs || []); const activeAccountIssues = (c.info?.account_issues || []).filter(issue => issue.status === 'ACTIVE'); const inactiveReason = c.revoked ? 'This connector installation was revoked by the administrator.' : connectorIssue?.status === 'ACTIVE' ? `${connectorIssue.category || 'Connector error'}: ${connectorIssue.message || 'No diagnostic message supplied'}` : activeAccountIssues.length ? activeAccountIssues.map(issue => `${issue.account_login || issue.account_id || 'MT5 account'}: ${issue.category || 'connection error'} — ${issue.message || 'No diagnostic message supplied'}`).join(' | ') : c.last_seen == null ? 'The connector has registered, but the server has never received a successful heartbeat. The computer may be offline, the connector may not have started, or its network/API configuration may be incorrect.' : !c.active ? `No fresh heartbeat has reached the server for ${c.last_heartbeat_age_seconds == null ? 'an unknown period' : `${Math.floor(c.last_heartbeat_age_seconds)} seconds`}. The computer may be offline, Windows may be asleep, the connector may have stopped, or the network may be unavailable. ${connectorIssue?.message ? `Last reported diagnostic: ${connectorIssue.message}` : 'No more specific error was received before it went offline.'}` : ''; return <div className="subtle-card" key={c.id}><div className="row-between"><b>{c.hostname || 'Windows computer'}</b><span className={`pill ${c.active && !c.revoked ? 'pill-green' : ''}`}>{c.active && !c.revoked ? 'ACTIVE' : 'INACTIVE'}</span></div><Info label="COMPUTER / CONNECTOR ID" value={c.installation_id || c.id}/><Info label="CONNECTOR VERSION" value={c.version || 'Unknown'}/><Info label="LAST SUCCESSFUL RENDER HEARTBEAT" value={c.last_seen ? formatTime(new Date(c.last_seen * 1000).toISOString()) : 'Never received'}/><Info label="HEARTBEAT AGE" value={c.last_heartbeat_age_seconds == null ? 'Never received' : `${Math.floor(c.last_heartbeat_age_seconds)} seconds ago`}/><Info label="ASSIGNED ACCOUNTS" value={String(c.assigned_account_count ?? 0)}/>{(!c.active || c.revoked) && <div className="subtle-card" style={{borderColor:'#d69a32'}}><b style={{color:'#a96b12'}}>WHY THIS CONNECTOR IS INACTIVE</b><p className="small" style={{marginBottom:0}}>{inactiveReason}</p></div>}{connectorIssue && <div className="subtle-card"><div className="row-between"><b>{connectorIssue.status === 'ACTIVE' ? 'CONNECTOR CONNECTION ISSUE' : 'LAST CONNECTOR ISSUE'}</b><span className={`pill ${connectorIssue.status === 'RESOLVED' ? 'pill-green' : ''}`}>{connectorIssue.status || 'REPORTED'}</span></div><Info label="ERROR CATEGORY" value={connectorIssue.category || 'unknown'}/><Info label="EXACT DIAGNOSTIC" value={connectorIssue.message || 'No diagnostic message supplied'}/><Info label="FIRST REPORTED" value={connectorIssue.occurred_at ? formatTime(new Date(connectorIssue.occurred_at * 1000).toISOString()) : '—'}/>{connectorIssue.resolved_at && <Info label="RECOVERED" value={formatTime(new Date(connectorIssue.resolved_at * 1000).toISOString())}/>}</div>}{(c.info?.account_issues || []).map((issue, idx) => <div className="subtle-card" key={`${issue.account_id || issue.account_login || 'account'}-${idx}`}><div className="row-between"><b>{issue.status === 'RESOLVED' ? 'LAST MT5 ACCOUNT ISSUE' : 'MT5 ACCOUNT ISSUE'}</b><span className={`pill ${issue.status === 'RESOLVED' ? 'pill-green' : ''}`}>{issue.status || 'ACTIVE'}</span></div><Info label="ACCOUNT" value={`${issue.account_login || 'Unknown login'} · ${issue.broker_server || 'Unknown server'}`}/><Info label="ERROR CATEGORY" value={issue.category || 'unknown'}/><Info label="EXACT DIAGNOSTIC" value={issue.message || 'No diagnostic message supplied'}/><Info label="FIRST REPORTED" value={issue.occurred_at ? formatTime(new Date(issue.occurred_at * 1000).toISOString()) : '—'}/>{issue.resolved_at && <Info label="RECOVERED" value={formatTime(new Date(issue.resolved_at * 1000).toISOString())}/>}</div>)}<details className="subtle-card" style={{marginTop:10}}><summary style={{cursor:'pointer',fontWeight:850,display:'flex',alignItems:'center',justifyContent:'space-between',gap:8}}>CONNECTOR LOGS · {displayConnectorLogs.length} synced lines</summary><div style={{maxHeight:280,overflowY:'auto',marginTop:10,padding:8,borderRadius:8,background:'rgba(0,0,0,.16)'}}>{displayConnectorLogs.length ? <div style={{display:'grid',gap:6}}>{displayConnectorLogs.map((line, logIndex) => <div key={`${c.id}-log-${logIndex}`} style={{fontFamily:'ui-monospace,SFMono-Regular,monospace',fontSize:11,lineHeight:1.45,whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{line}</div>)}</div> : <p className="small" style={{margin:0}}>No remote logs have arrived yet. The connector must complete a successful Render heartbeat before its local logs can be uploaded. On Windows, open the Gold Scalper AI notification-area icon and choose “Open connector logs”.</p>}</div>{c.info?.connector_logs_generated_at ? <p className="muted" style={{fontSize:11,margin:'6px 0 0'}}>Log snapshot: {formatTime(new Date(c.info.connector_logs_generated_at * 1000).toISOString())}</p> : null}</details><button type="button" className="btn outline" disabled={Boolean(connectorLogHistory[c.id]?.loading) || (connectorLogHistory[c.id]?.loaded && connectorLogHistory[c.id]?.before == null)} onClick={() => void loadConnectorLogHistory(c.id)}>{connectorLogHistory[c.id]?.loading ? 'Loading logs…' : connectorLogHistory[c.id]?.loaded ? (connectorLogHistory[c.id]?.before == null ? 'All retained logs loaded' : 'Load older logs') : 'Load full replicated log history'}</button>{(c.assigned_accounts || []).map(a => <div className="subtle-card" key={a.account_id}><Info label="CUSTOMER USER ID" value={a.user_id}/><Info label="MT5 ACCOUNT" value={`${a.broker || 'MT5'} · ${a.login} · ${a.mode?.toUpperCase()}`}/><Info label="BROKER SERVER" value={a.server}/></div>)}</div>; })}</div>}</div><div className="panel stack"><h3>LICENSE USERS</h3><button type="button" className="btn outline" onClick={() => { setLicenceUsersOpen(v => !v); void loadConnectors(); }}><span style={{fontWeight:800,color:activeLicenceUserCount ? '#16834a' : '#14a9c7'}}>LICENSE USERS</span><span> · {activeLicenceUserCount} active user{activeLicenceUserCount === 1 ? '' : 's'}</span></button>{licenceUsersOpen && <div className="stack">{licenceGroups.map(group => <div className="subtle-card" key={group.code}><button type="button" className="btn outline" onClick={() => setExpandedLicenceCode(current => current === group.code ? null : group.code)}><span style={{fontWeight:800,color:group.activeCount ? '#16834a' : '#14a9c7'}}>{group.code}</span><span> · {group.activeCount} active / {group.users.length} registered</span></button>{expandedLicenceCode === group.code && <div className="stack" style={{marginTop:10}}>{group.users.length === 0 ? <p className="muted">No users have activated this licence yet.</p> : group.users.map(user => <div className="subtle-card" key={`${group.code}-${user.user_id}`}><div className="row-between"><b>{user.user_email || 'SIGN-IN EMAIL NOT AVAILABLE'}</b><span className={`pill ${user.active ? 'pill-green' : ''}`}>{user.active ? 'ACTIVE' : user.status || 'INACTIVE'}</span></div><Info label="SIGN-IN EMAIL" value={user.user_email || 'Not supplied by the trusted WEB sign-in identity yet'}/><Info label="ACCOUNT USER ID" value={user.user_id}/><Info label="LICENSE" value={group.code}/><Info label="ACTIVATED" value={user.activated_at ? formatTime(new Date(user.activated_at * 1000).toISOString()) : '—'}/><Info label="EXPIRES" value={user.expires_at ? formatTime(new Date(user.expires_at * 1000).toISOString()) : 'Never'}/><div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="outline" busy={busyAction === `licence-user-${user.user_id}-${group.code}`} disabled={Boolean(busyAction) || user.active} onClick={() => void setLicenceUserAccess(user.user_id, group.code, true)}>Allow this user</Button><Button kind="outline" busy={busyAction === `licence-user-${user.user_id}-${group.code}`} disabled={Boolean(busyAction) || !user.active} onClick={() => { if (window.confirm(`Restrict ${user.user_email || user.user_id} from using ${group.code}? Other users of this licence will not be affected.`)) void setLicenceUserAccess(user.user_id, group.code, false); }}>Restrict access</Button></div></div>)}</div>}</div>)}</div>}</div></>}</div>}<Button kind="outline" busy={busyAction === 'logout'} disabled={Boolean(busyAction)} onClick={() => void doLogout()} icon={<LogOut size={18}/>}>Sign Out</Button>{notice && <Message text={notice} ok={noticeOk}/>}</section>}
+      {page === 'settings' && <section className="stack"><h1>Settings</h1>{ownerAdminAuthorized && <div className="panel stack"><div className="row"><span className="icon-bubble"><ShieldCheck/></span><div><h3>OWNER ADMINISTRATION</h3><p className="muted small">Private control center for your GOLD SCALPER platform.</p></div></div><button type="button" className="btn primary" onClick={() => { window.history.pushState({}, '', '/admin'); setPage('admin'); }}><Settings size={18}/> USER ADMIN SETTINGS</button><OwnerMfaSetup/></div>}<div className="panel stack"><h3>ACCOUNT</h3><Info label="Email session" value="Authenticated"/><Info label="License" value={entitlement?.code || 'NONE'}/><Info label="License status" value={hasEntitlement ? 'ACTIVE' : 'INACTIVE'}/><Info label="Expiry" value={formatTime(entitlement?.expires_at)}/></div><PasswordChangeForm onChanged={handlePasswordChanged}/><div className="panel stack"><h3>MT5 ACCOUNT</h3><Info label="Login ID" value={selected?.login || '—'}/><Info label="Broker server" value={selected?.server || '—'}/><Info label="Mode" value={selected?.mode?.toUpperCase() || '—'}/></div>{false && ownerAdminAuthorized && connectors !== null && <div className="panel stack"><button type="button" className="btn outline" aria-expanded={adminUserSettingsOpen} onClick={() => setAdminUserSettingsOpen(v => !v)} style={{display:"flex",alignItems:"center",justifyContent:"space-between",width:"100%"}}><span style={{display:"flex",alignItems:"center",gap:10,fontWeight:850}}><Settings size={18}/><span style={{display:'inline-block',width:9,height:9,borderRadius:99,background:(activeConnectorCount > 0 || activeLicenceUserCount > 0) ? '#16a34a' : '#8b929c',boxShadow:(activeConnectorCount > 0 || activeLicenceUserCount > 0) ? '0 0 0 3px rgba(22,163,74,.14)' : 'none'}}/><span>ADMIN USER SETTINGS</span></span></button>{adminUserSettingsOpen && <><div className="panel stack"><h3>CONNECTORS</h3><button type="button" className="btn outline" onClick={() => { setConnectorsOpen(v => !v); void loadConnectors(); }}><Monitor size={18}/><span style={{fontWeight:800,color:activeConnectorCount ? '#16834a' : '#2369b5'}}>{activeConnectorCount ? 'ACTIVE' : 'INACTIVE'}</span><span> · {connectors.length} registered computer{connectors.length === 1 ? '' : 's'}</span></button>{connectorsOpen && <div className="stack">{connectors.length === 0 ? <p className="muted">No connector computers have registered yet.</p> : connectors.map(c => { const connectorIssue = c.info?.connector_issue; const displayConnectorLogs = connectorLogHistory[c.id]?.loaded ? connectorLogHistory[c.id].logs.map(row => `[${row.source}] ${row.content}`) : (c.info?.connector_logs || []); const activeAccountIssues = (c.info?.account_issues || []).filter(issue => issue.status === 'ACTIVE'); const inactiveReason = c.revoked ? 'This connector installation was revoked by the administrator.' : connectorIssue?.status === 'ACTIVE' ? `${connectorIssue.category || 'Connector error'}: ${connectorIssue.message || 'No diagnostic message supplied'}` : activeAccountIssues.length ? activeAccountIssues.map(issue => `${issue.account_login || issue.account_id || 'MT5 account'}: ${issue.category || 'connection error'} — ${issue.message || 'No diagnostic message supplied'}`).join(' | ') : c.last_seen == null ? 'The connector has registered, but the server has never received a successful heartbeat. The computer may be offline, the connector may not have started, or its network/API configuration may be incorrect.' : !c.active ? `No fresh heartbeat has reached the server for ${c.last_heartbeat_age_seconds == null ? 'an unknown period' : `${Math.floor(c.last_heartbeat_age_seconds)} seconds`}. The computer may be offline, Windows may be asleep, the connector may have stopped, or the network may be unavailable. ${connectorIssue?.message ? `Last reported diagnostic: ${connectorIssue.message}` : 'No more specific error was received before it went offline.'}` : ''; return <div className="subtle-card" key={c.id}><div className="row-between"><b>{c.hostname || 'Windows computer'}</b><span className={`pill ${c.active && !c.revoked ? 'pill-green' : ''}`}>{c.active && !c.revoked ? 'ACTIVE' : 'INACTIVE'}</span></div><Info label="COMPUTER / CONNECTOR ID" value={c.installation_id || c.id}/><Info label="CONNECTOR VERSION" value={c.version || 'Unknown'}/><Info label="LAST SUCCESSFUL RENDER HEARTBEAT" value={c.last_seen ? formatTime(new Date(c.last_seen * 1000).toISOString()) : 'Never received'}/><Info label="HEARTBEAT AGE" value={c.last_heartbeat_age_seconds == null ? 'Never received' : `${Math.floor(c.last_heartbeat_age_seconds)} seconds ago`}/><Info label="ASSIGNED ACCOUNTS" value={String(c.assigned_account_count ?? 0)}/>{(!c.active || c.revoked) && <div className="subtle-card" style={{borderColor:'#d69a32'}}><b style={{color:'#a96b12'}}>WHY THIS CONNECTOR IS INACTIVE</b><p className="small" style={{marginBottom:0}}>{inactiveReason}</p></div>}{connectorIssue && <div className="subtle-card"><div className="row-between"><b>{connectorIssue.status === 'ACTIVE' ? 'CONNECTOR CONNECTION ISSUE' : 'LAST CONNECTOR ISSUE'}</b><span className={`pill ${connectorIssue.status === 'RESOLVED' ? 'pill-green' : ''}`}>{connectorIssue.status || 'REPORTED'}</span></div><Info label="ERROR CATEGORY" value={connectorIssue.category || 'unknown'}/><Info label="EXACT DIAGNOSTIC" value={connectorIssue.message || 'No diagnostic message supplied'}/><Info label="FIRST REPORTED" value={connectorIssue.occurred_at ? formatTime(new Date(connectorIssue.occurred_at * 1000).toISOString()) : '—'}/>{connectorIssue.resolved_at && <Info label="RECOVERED" value={formatTime(new Date(connectorIssue.resolved_at * 1000).toISOString())}/>}</div>}{(c.info?.account_issues || []).map((issue, idx) => <div className="subtle-card" key={`${issue.account_id || issue.account_login || 'account'}-${idx}`}><div className="row-between"><b>{issue.status === 'RESOLVED' ? 'LAST MT5 ACCOUNT ISSUE' : 'MT5 ACCOUNT ISSUE'}</b><span className={`pill ${issue.status === 'RESOLVED' ? 'pill-green' : ''}`}>{issue.status || 'ACTIVE'}</span></div><Info label="ACCOUNT" value={`${issue.account_login || 'Unknown login'} · ${issue.broker_server || 'Unknown server'}`}/><Info label="ERROR CATEGORY" value={issue.category || 'unknown'}/><Info label="EXACT DIAGNOSTIC" value={issue.message || 'No diagnostic message supplied'}/><Info label="FIRST REPORTED" value={issue.occurred_at ? formatTime(new Date(issue.occurred_at * 1000).toISOString()) : '—'}/>{issue.resolved_at && <Info label="RECOVERED" value={formatTime(new Date(issue.resolved_at * 1000).toISOString())}/>}</div>)}<details className="subtle-card" style={{marginTop:10}}><summary style={{cursor:'pointer',fontWeight:850,display:'flex',alignItems:'center',justifyContent:'space-between',gap:8}}>CONNECTOR LOGS · {displayConnectorLogs.length} synced lines</summary><div style={{maxHeight:280,overflowY:'auto',marginTop:10,padding:8,borderRadius:8,background:'rgba(0,0,0,.16)'}}>{displayConnectorLogs.length ? <div style={{display:'grid',gap:6}}>{displayConnectorLogs.map((line, logIndex) => <div key={`${c.id}-log-${logIndex}`} style={{fontFamily:'ui-monospace,SFMono-Regular,monospace',fontSize:11,lineHeight:1.45,whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{line}</div>)}</div> : <p className="small" style={{margin:0}}>No remote logs have arrived yet. The connector must complete a successful Render heartbeat before its local logs can be uploaded. On Windows, open the Gold Scalper AI notification-area icon and choose “Open connector logs”.</p>}</div>{c.info?.connector_logs_generated_at ? <p className="muted" style={{fontSize:11,margin:'6px 0 0'}}>Log snapshot: {formatTime(new Date(c.info.connector_logs_generated_at * 1000).toISOString())}</p> : null}</details><button type="button" className="btn outline" disabled={Boolean(connectorLogHistory[c.id]?.loading) || (connectorLogHistory[c.id]?.loaded && connectorLogHistory[c.id]?.before == null)} onClick={() => void loadConnectorLogHistory(c.id)}>{connectorLogHistory[c.id]?.loading ? 'Loading logs…' : connectorLogHistory[c.id]?.loaded ? (connectorLogHistory[c.id]?.before == null ? 'All retained logs loaded' : 'Load older logs') : 'Load full replicated log history'}</button>{(c.assigned_accounts || []).map(a => <div className="subtle-card" key={a.account_id}><Info label="CUSTOMER USER ID" value={a.user_id}/><Info label="MT5 ACCOUNT" value={`${a.broker || 'MT5'} · ${a.login} · ${a.mode?.toUpperCase()}`}/><Info label="BROKER SERVER" value={a.server}/></div>)}</div>; })}</div>}</div><div className="panel stack"><h3>LICENSE USERS</h3><button type="button" className="btn outline" onClick={() => { setLicenceUsersOpen(v => !v); void loadConnectors(); }}><span style={{fontWeight:800,color:activeLicenceUserCount ? '#16834a' : '#14a9c7'}}>LICENSE USERS</span><span> · {activeLicenceUserCount} active user{activeLicenceUserCount === 1 ? '' : 's'}</span></button>{licenceUsersOpen && <div className="stack">{licenceGroups.map(group => <div className="subtle-card" key={group.code}><button type="button" className="btn outline" onClick={() => setExpandedLicenceCode(current => current === group.code ? null : group.code)}><span style={{fontWeight:800,color:group.activeCount ? '#16834a' : '#14a9c7'}}>{group.code}</span><span> · {group.activeCount} active / {group.users.length} registered</span></button>{expandedLicenceCode === group.code && <div className="stack" style={{marginTop:10}}>{group.users.length === 0 ? <p className="muted">No users have activated this licence yet.</p> : group.users.map(user => <div className="subtle-card" key={`${group.code}-${user.user_id}`}><div className="row-between"><b>{user.user_email || 'SIGN-IN EMAIL NOT AVAILABLE'}</b><span className={`pill ${user.active ? 'pill-green' : ''}`}>{user.active ? 'ACTIVE' : user.status || 'INACTIVE'}</span></div><Info label="SIGN-IN EMAIL" value={user.user_email || 'Not supplied by the trusted WEB sign-in identity yet'}/><Info label="ACCOUNT USER ID" value={user.user_id}/><Info label="LICENSE" value={group.code}/><Info label="ACTIVATED" value={user.activated_at ? formatTime(new Date(user.activated_at * 1000).toISOString()) : '—'}/><Info label="EXPIRES" value={user.expires_at ? formatTime(new Date(user.expires_at * 1000).toISOString()) : 'Never'}/><div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="outline" busy={busyAction === `licence-user-${user.user_id}-${group.code}`} disabled={Boolean(busyAction) || user.active} onClick={() => void setLicenceUserAccess(user.user_id, group.code, true)}>Allow this user</Button><Button kind="outline" busy={busyAction === `licence-user-${user.user_id}-${group.code}`} disabled={Boolean(busyAction) || !user.active} onClick={() => { if (window.confirm(`Restrict ${user.user_email || user.user_id} from using ${group.code}? Other users of this licence will not be affected.`)) void setLicenceUserAccess(user.user_id, group.code, false); }}>Restrict access</Button></div></div>)}</div>}</div>)}</div>}</div></>}</div>}<Button kind="outline" busy={busyAction === 'logout'} disabled={Boolean(busyAction)} onClick={() => void doLogout()} icon={<LogOut size={18}/>}>Sign Out</Button>{notice && <Message text={notice} ok={noticeOk}/>}</section>}
     </main>
     <nav className="bottom-nav"><button className={page === 'home' ? 'active' : ''} onClick={() => { if (selected && isAccountRunning(selected))
         setPage('home');
