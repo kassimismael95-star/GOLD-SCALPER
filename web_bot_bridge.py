@@ -28,6 +28,7 @@ import os
 import re
 import time
 import uuid
+import threading
 
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -69,28 +70,46 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 # ---------------------------------------------------------------------
 
 class BotBridge:
-    def __init__(self, base_url=None, secret=None, timeout=15):
-        raw_url = base_url if base_url is not None else os.environ.get("BOT_API_URL", "")
-        self.base_url = str(raw_url).strip().rstrip("/")
-        try:
-            parsed = urlsplit(self.base_url)
-            parsed_port = parsed.port
-        except ValueError as exc:
-            raise RuntimeError("BOT_API_URL contains an invalid host or port.") from exc
+    """Signed BOT client with primary-first, health-aware upstream selection.
 
-        if (
-            parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username
-            or parsed.password
-            or parsed.query
-            or parsed.fragment
-            or parsed_port is not None and not (1 <= parsed_port <= 65535)
-        ):
-            raise RuntimeError(
-                "BOT_API_URL must be a valid HTTPS base URL without credentials, "
-                "query parameters or fragments."
-            )
+    BOT_API_URLS is a comma-separated ordered list (primary first). BOT_API_URL
+    remains supported for backward compatibility. Only GET requests are retried
+    across upstreams after a transport/availability failure. Mutating requests
+    are never automatically replayed because a timeout can happen after the BOT
+    has already committed the operation.
+    """
+
+    def __init__(self, base_url=None, secret=None, timeout=15, urls=None):
+        if urls is not None:
+            raw_urls = urls
+        elif base_url is not None:
+            raw_urls = [base_url]
+        else:
+            configured = os.environ.get("BOT_API_URLS", "").strip()
+            raw_urls = configured.split(",") if configured else [os.environ.get("BOT_API_URL", "")]
+
+        if isinstance(raw_urls, str):
+            raw_urls = raw_urls.split(",")
+        self.base_urls = []
+        for item in raw_urls:
+            value = str(item or "").strip().rstrip("/")
+            if not value:
+                continue
+            try:
+                parsed = urlsplit(value)
+                parsed_port = parsed.port
+            except ValueError as exc:
+                raise RuntimeError("BOT_API_URLS contains an invalid host or port.") from exc
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+                    or parsed.password or parsed.query or parsed.fragment
+                    or (parsed_port is not None and not (1 <= parsed_port <= 65535))):
+                raise RuntimeError(
+                    "Every BOT_API_URLS entry must be a valid HTTPS base URL without credentials, query parameters or fragments."
+                )
+            if value not in self.base_urls:
+                self.base_urls.append(value)
+        if not self.base_urls:
+            raise RuntimeError("Configure BOT_API_URLS or BOT_API_URL with at least one HTTPS BOT URL.")
 
         raw_secret = secret if secret is not None else os.environ.get("WEB_SHARED_SECRET", "")
         self.secret = str(raw_secret)
@@ -102,20 +121,23 @@ class BotBridge:
         except (TypeError, ValueError):
             timeout = 15
         self.timeout = max(3, min(timeout, 60))
+        try:
+            cooldown = int(os.environ.get("BOT_FAILOVER_COOLDOWN_SECONDS", "60"))
+        except (TypeError, ValueError):
+            cooldown = 60
+        self.cooldown = max(15, min(cooldown, 900))
         self._opener = build_opener(_NoRedirectHandler())
+        self._lock = threading.Lock()
+        self._unhealthy_until = {}
+        self._last_failure = {}
 
     @staticmethod
     def _validate_path(path):
         if not isinstance(path, str):
             raise BotBridgeError(400, "Invalid BOT API path.")
-        if (
-            not path.startswith("/api/v1/web/")
-            or path.startswith("//")
-            or "\\" in path
-            or "#" in path
-            or "?" in path
-            or re.search(r"[\x00-\x20\x7f]", path)
-        ):
+        if (not path.startswith("/api/v1/web/") or path.startswith("//")
+                or "\\" in path or "#" in path or "?" in path
+                or re.search(r"[\x00-\x20\x7f]", path)):
             raise BotBridgeError(400, "Invalid BOT API path.")
         for segment in path.split("/"):
             lowered = segment.lower()
@@ -149,95 +171,117 @@ class BotBridge:
             raise BotBridgeError(502, "BOT returned an unexpected response.")
         return result
 
+    def _ordered_urls(self):
+        now = time.monotonic()
+        with self._lock:
+            healthy = [u for u in self.base_urls if self._unhealthy_until.get(u, 0) <= now]
+            cooling = [u for u in self.base_urls if u not in healthy]
+            # Primary-first. If every endpoint is in cooldown, probe the primary
+            # again rather than declaring the whole cluster permanently dead.
+            return healthy + (cooling[:1] if not healthy else [])
+
+    def _mark_healthy(self, url):
+        with self._lock:
+            self._unhealthy_until.pop(url, None)
+            self._last_failure.pop(url, None)
+
+    def _mark_unhealthy(self, url, reason):
+        with self._lock:
+            self._unhealthy_until[url] = time.monotonic() + self.cooldown
+            self._last_failure[url] = str(reason)[:160]
+
     def request(self, method, path, actor, role, payload=None, query=None):
         method = str(method).upper()
         if method not in ALLOWED_METHODS:
             raise BotBridgeError(405, "Unsupported BOT method.")
         path = self._validate_path(path)
-        if (
-            role not in ALLOWED_ROLES
-            or not isinstance(actor, str)
-            or not actor
-            or len(actor) > MAX_IDENTIFIER_LENGTH
-        ):
+        if (role not in ALLOWED_ROLES or not isinstance(actor, str) or not actor
+                or len(actor) > MAX_IDENTIFIER_LENGTH):
             raise BotBridgeError(401, "A valid authenticated WEB identity is required.")
 
         query_string = self._encode_query(query)
         target = path + (("?" + query_string) if query_string else "")
         if len(target) > 4096:
             raise BotBridgeError(400, "BOT request URL is too long.")
-
         if payload is None:
             raw = b""
         else:
             try:
-                raw = json.dumps(
-                    payload,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                    allow_nan=False,
-                ).encode("utf-8")
+                raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False,
+                                 allow_nan=False).encode("utf-8")
             except (TypeError, ValueError) as exc:
                 raise BotBridgeError(400, "Invalid BOT request payload.") from exc
         if len(raw) > MAX_REQUEST_BYTES:
             raise BotBridgeError(413, "Request payload is too large.")
 
         timestamp = "%.6f" % time.time()
-        canonical = "\n".join((
-            timestamp,
-            method,
-            target,
-            actor,
-            role,
-            hashlib.sha256(raw).hexdigest(),
-        ))
-        signature = hmac.new(
-            self.secret.encode("utf-8"),
-            canonical.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
+        canonical = "\n".join((timestamp, method, target, actor, role,
+                                hashlib.sha256(raw).hexdigest()))
+        signature = hmac.new(self.secret.encode("utf-8"), canonical.encode("utf-8"),
+                             hashlib.sha256).hexdigest()
         headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "X-Web-Timestamp": timestamp,
-            "X-Web-Actor": actor,
-            "X-Web-Role": role,
-            "X-Web-Signature": signature,
+            "Accept": "application/json", "Content-Type": "application/json",
+            "X-Web-Timestamp": timestamp, "X-Web-Actor": actor,
+            "X-Web-Role": role, "X-Web-Signature": signature,
         }
-        bot_request = Request(
-            self.base_url + target,
-            data=raw if method != "GET" else None,
-            method=method,
-            headers=headers,
-        )
-        try:
-            with self._opener.open(bot_request, timeout=self.timeout) as response:
-                return self._read_json_response(response)
-        except HTTPError as exc:
+
+        urls = self._ordered_urls()
+        if not urls:
+            urls = [self.base_urls[0]]
+        # Reads are safe to retry. Mutations are sent to exactly one upstream;
+        # a lost response is ambiguous and must never cause blind replay.
+        candidates = urls if method == "GET" else urls[:1]
+        last_error = None
+        for index, base_url in enumerate(candidates):
+            bot_request = Request(base_url + target,
+                                  data=raw if method != "GET" else None,
+                                  method=method, headers=headers)
             try:
-                body = exc.read(16384)
-                parsed = json.loads(body.decode("utf-8"))
-            except Exception:
-                parsed = {}
-            if not isinstance(parsed, dict):
-                parsed = {}
-            message = parsed.get("error") or parsed.get("message") or "BOT request failed."
-            status = int(exc.code)
-            if status < 400 or status > 599:
-                status = 502
-            raise BotBridgeError(status, str(message)[:500]) from exc
-        except BotBridgeError:
-            raise
-        except (URLError, TimeoutError, OSError) as exc:
-            # Keep the customer-facing response generic, but preserve the concrete
-            # upstream failure in the WEB server logs for operator diagnosis.
-            logging.getLogger("gold_scalper.web_bot_bridge").warning(
-                "BOT_UPSTREAM_UNAVAILABLE method=%s path=%s error_type=%s error=%s",
-                method, path, type(exc).__name__, str(exc)[:300],
-            )
-            raise BotBridgeError(502, "BOT service is temporarily unavailable.") from exc
-        except Exception as exc:
-            raise BotBridgeError(502, "BOT communication failed.") from exc
+                with self._opener.open(bot_request, timeout=self.timeout) as response:
+                    result = self._read_json_response(response)
+                self._mark_healthy(base_url)
+                if index:
+                    logging.getLogger("gold_scalper.web_bot_bridge").warning(
+                        "BOT_FAILOVER_SUCCESS method=%s path=%s selected_upstream=%s",
+                        method, path, base_url)
+                return result
+            except HTTPError as exc:
+                try:
+                    body = exc.read(16384)
+                    parsed = json.loads(body.decode("utf-8"))
+                except Exception:
+                    parsed = {}
+                if not isinstance(parsed, dict):
+                    parsed = {}
+                message = parsed.get("error") or parsed.get("message") or "BOT request failed."
+                status = int(exc.code) if 400 <= int(exc.code) <= 599 else 502
+                last_error = BotBridgeError(status, str(message)[:500])
+                if status in (502, 503, 504):
+                    self._mark_unhealthy(base_url, "HTTP %s" % status)
+                    if method == "GET" and index + 1 < len(candidates):
+                        continue
+                raise last_error from exc
+            except BotBridgeError as exc:
+                last_error = exc
+                if method == "GET" and index + 1 < len(candidates):
+                    self._mark_unhealthy(base_url, str(exc))
+                    continue
+                raise
+            except (URLError, TimeoutError, OSError) as exc:
+                self._mark_unhealthy(base_url, type(exc).__name__)
+                logging.getLogger("gold_scalper.web_bot_bridge").warning(
+                    "BOT_UPSTREAM_UNAVAILABLE method=%s path=%s upstream=%s error_type=%s error=%s",
+                    method, path, base_url, type(exc).__name__, str(exc)[:240])
+                last_error = BotBridgeError(502, "BOT service is temporarily unavailable.")
+                if method == "GET" and index + 1 < len(candidates):
+                    continue
+                raise last_error from exc
+            except Exception as exc:
+                logging.getLogger("gold_scalper.web_bot_bridge").exception(
+                    "BOT_BRIDGE_UNEXPECTED_FAILURE method=%s path=%s upstream=%s",
+                    method, path, base_url)
+                raise BotBridgeError(502, "BOT communication failed.") from exc
+        raise last_error or BotBridgeError(502, "All configured BOT services are unavailable.")
 
 
 # ---------------------------------------------------------------------
