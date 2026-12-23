@@ -25,7 +25,81 @@ type RefreshResult = 'refreshed' | 'invalid' | 'unavailable';
  *
  * This is NOT the BOT service URL.
  */
-const API_BASE_URL = 'https://gold-scalper-ymvb.onrender.com';
+/*
+ * WEB backend pool. These public Render WEB URLs are deliberately embedded
+ * in the website source. No Cloudflare Pages environment variable is needed.
+ * Keep the primary first; recovered services regain priority automatically.
+ *
+ * Only safe GET requests automatically move to another WEB service after a
+ * network failure or gateway-unavailable response. Mutating requests are not
+ * replayed because the first server may have committed the operation before
+ * its response was lost.
+ */
+const DEFAULT_WEB_API_URLS = [
+  'https://gold-scalper-ymvb.onrender.com',
+  'https://gold-scalper-3924.onrender.com',
+  'https://gold-scalper-us9e.onrender.com',
+];
+
+function normalizeApiBase(value: string): string | null {
+  const candidate = value.trim().replace(/\/+$/, '');
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password ||
+        parsed.search || parsed.hash || parsed.pathname !== '/') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+const API_BASE_URLS = DEFAULT_WEB_API_URLS.map((url) => url.replace(/\/+$/, ''));
+const WEB_FAILURE_COOLDOWN_MS = 45000;
+const webUnhealthyUntil = new Map<string, number>();
+function orderedWebBases(_method: ApiMethod): string[] {
+  const now = Date.now();
+  // Preserve configured priority so the primary is automatically selected
+  // again as soon as its failure cooldown expires.
+  const ordered = API_BASE_URLS.filter((base) => (webUnhealthyUntil.get(base) || 0) <= now);
+  if (ordered.length) return ordered;
+  // When all are cooling down, probe the primary again.
+  return [API_BASE_URLS[0]];
+}
+
+async function fetchWebApi(
+  endpoint: string,
+  init: RequestInit,
+  method: ApiMethod
+): Promise<Response> {
+  const candidates = orderedWebBases(method);
+  const safeToRetry = method === 'GET';
+  let lastError: unknown;
+  for (let index = 0; index < (safeToRetry ? candidates.length : 1); index += 1) {
+    const base = candidates[index];
+    try {
+      const response = await fetch(`${base}${endpoint}`, init);
+      if ([502, 503, 504].includes(response.status)) {
+        webUnhealthyUntil.set(base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
+        if (safeToRetry && index + 1 < candidates.length) continue;
+      } else {
+        webUnhealthyUntil.delete(base);
+      }
+      return response;
+    } catch (error) {
+      lastError = error;
+      webUnhealthyUntil.set(base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
+      diagnosticError('WEB_UPSTREAM_UNAVAILABLE', {
+        endpoint,
+        method,
+        upstreamIndex: API_BASE_URLS.indexOf(base),
+        retryingSafeRead: safeToRetry && index + 1 < candidates.length,
+      });
+      if (!safeToRetry || index + 1 >= candidates.length) throw error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('All WEB services are unavailable.');
+}
 
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
 const REFRESH_TOKEN_KEY = 'gold_mobile_refresh_token';
@@ -391,12 +465,12 @@ async function performTokenRefresh(): Promise<RefreshResult> {
     endpoint,
     method: 'POST',
     requestType: 'TOKEN_REFRESH',
-    apiBase: API_BASE_URL,
+    apiBasesConfigured: API_BASE_URLS.length,
   });
 
   try {
-    const response = await fetch(
-      `${API_BASE_URL}${endpoint}`,
+    const response = await fetchWebApi(
+      endpoint,
       {
         method: 'POST',
 
@@ -411,7 +485,8 @@ async function performTokenRefresh(): Promise<RefreshResult> {
 
         signal: controller.signal,
         cache: 'no-store',
-      }
+      },
+      'POST'
     );
 
     diagnostic('RESPONSE_RECEIVED', {
@@ -525,7 +600,7 @@ export async function api<T = unknown>(
     endpoint,
     method,
     authenticated,
-    apiBase: API_BASE_URL,
+    apiBasesConfigured: API_BASE_URLS.length,
   });
 
   try {
@@ -575,8 +650,8 @@ export async function api<T = unknown>(
       }
     }
 
-    const response = await fetch(
-      `${API_BASE_URL}${endpoint}`,
+    const response = await fetchWebApi(
+      endpoint,
       {
         method,
         headers,
@@ -588,7 +663,8 @@ export async function api<T = unknown>(
 
         signal: controller.signal,
         cache: 'no-store',
-      }
+      },
+      method
     );
 
     diagnostic('RESPONSE_RECEIVED', {
