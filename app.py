@@ -10,7 +10,7 @@ Required environment variables:
     DATABASE_URL
     WEB_JWT_SECRET
     WEB_SHARED_SECRET
-    BOT_API_URL
+    BOT_API_URLS (comma-separated, primary first; BOT_API_URL remains supported)
 """
 
 from __future__ import annotations
@@ -843,9 +843,19 @@ def create_app():
             "WEB_SHARED_SECRET must be at least 32 characters and match the BOT."
         )
 
-    if not os.environ.get("BOT_API_URL", "").startswith("https://"):
+    configured_bot_urls = [
+        value.strip() for value in os.environ.get("BOT_API_URLS", "").split(",")
+        if value.strip()
+    ]
+    if not configured_bot_urls:
+        legacy_bot_url = os.environ.get("BOT_API_URL", "").strip()
+        if legacy_bot_url:
+            configured_bot_urls = [legacy_bot_url]
+    if (not configured_bot_urls
+            or any(not value.startswith("https://") for value in configured_bot_urls)):
         raise RuntimeError(
-            "BOT_API_URL must be the HTTPS URL of your deployed BOT."
+            "BOT_API_URLS must contain comma-separated HTTPS BOT service URLs "
+            "(or configure the legacy BOT_API_URL)."
         )
 
     if not DATABASE_URL:
@@ -1162,6 +1172,7 @@ def create_app():
             "service": APP_NAME,
             "status": "running",
             "health": "/api/health",
+            "instance": os.environ.get("RENDER_SERVICE_ID", "web"),
         })
 
     @app.get("/api/health")
@@ -1174,6 +1185,7 @@ def create_app():
                 "status": "ok",
                 "service": APP_NAME,
                 "database": "connected",
+                "instance": os.environ.get("RENDER_SERVICE_ID", "web"),
             }), 200
 
         except Exception:
@@ -1183,6 +1195,7 @@ def create_app():
                 "status": "degraded",
                 "service": APP_NAME,
                 "database": "unavailable",
+                "instance": os.environ.get("RENDER_SERVICE_ID", "web"),
             }), 503
 
     # CUSTOMER REGISTRATION
@@ -2172,7 +2185,15 @@ def create_app():
         smtp_configured = bool(os.environ.get("SMTP_HOST") and os.environ.get("SMTP_FROM"))
         config = {
             "service": APP_NAME, "environment": os.environ.get("RENDER_SERVICE_NAME", "unknown"),
-            "database_configured": bool(DATABASE_URL), "bot_api_configured": os.environ.get("BOT_API_URL", "").startswith("https://"),
+            "database_configured": bool(DATABASE_URL),
+            "bot_api_configured": bool(
+                os.environ.get("BOT_API_URLS", "").strip()
+                or os.environ.get("BOT_API_URL", "").startswith("https://")
+            ),
+            "bot_upstream_count": len([
+                value for value in os.environ.get("BOT_API_URLS", "").split(",")
+                if value.strip()
+            ]) or (1 if os.environ.get("BOT_API_URL", "").startswith("https://") else 0),
             "jwt_secret_configured": len(JWT_SECRET) >= 32,
             "web_shared_secret_configured": len(os.environ.get("WEB_SHARED_SECRET", "")) >= 32,
             "owner_email_configured": bool(os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip()),
