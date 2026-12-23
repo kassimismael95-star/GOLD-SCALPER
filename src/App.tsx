@@ -290,14 +290,16 @@ function Info({ label, value }: {
 }) { return <div className="info-row"><span>{label}</span><b>{value}</b></div>; }
 
 /* OWNER ADMIN PORTAL — integrated into this existing file so no new source file is required. */
-type AdminSection = 'overview' | 'customers' | 'licences' | 'computers' | 'accounts' | 'wix' | 'companies' | 'security' | 'activity' | 'analytics' | 'audit' | 'notifications' | 'health' | 'configuration' | 'search';
+type AdminSection = 'overview' | 'customers' | 'licences' | 'computers' | 'accounts' | 'wix-overview' | 'wix' | 'wix-audit' | 'companies' | 'security' | 'activity' | 'analytics' | 'audit' | 'notifications' | 'health' | 'configuration' | 'search';
 const ADMIN_NAV: Array<{ id: AdminSection; label: string; group: string }> = [
   { id: 'overview', label: 'Platform overview', group: 'MANAGEMENT' },
   { id: 'customers', label: 'Customers', group: 'MANAGEMENT' },
   { id: 'licences', label: 'Licences & access', group: 'MANAGEMENT' },
   { id: 'computers', label: 'Computers & connectors', group: 'MANAGEMENT' },
   { id: 'accounts', label: 'Gold Scalper AI MT5 accounts', group: 'MANAGEMENT' },
-  { id: 'wix', label: 'WIX Gold Scalper Bot', group: 'MANAGEMENT' },
+  { id: 'wix-overview', label: 'WIX command overview', group: 'MANAGEMENT' },
+  { id: 'wix', label: 'Installations & licences', group: 'MANAGEMENT' },
+  { id: 'wix-audit', label: 'WIX audit & activity', group: 'INTELLIGENCE' },
   { id: 'companies', label: 'Companies', group: 'MANAGEMENT' },
   { id: 'security', label: 'Security & permissions', group: 'MANAGEMENT' },
   { id: 'activity', label: 'Live activity', group: 'INTELLIGENCE' },
@@ -340,6 +342,9 @@ function AdminDataTable({ rows, empty = 'No records were returned by the server.
   return <div className="admin-table-wrap"><table className="admin-table"><thead><tr>{keys.map(key => <th key={key}>{key.replace(/_/g, ' ')}</th>)}</tr></thead><tbody>{rows.slice(0, 300).map((row, index) => <tr key={String(row.id || row.user_id || row.account_id || row.installation_id || index)}>{keys.map(key => <td key={key} title={adminText(row?.[key])}>{adminStatusTone(key,row?.[key]) ? <span className={`admin-status-chip ${adminStatusTone(key,row?.[key])}`}>{adminText(row?.[key]).length > 180 ? `${adminText(row[key]).slice(0,177)}…` : adminText(row?.[key])}</span> : (adminText(row?.[key]).length > 180 ? `${adminText(row[key]).slice(0,177)}…` : adminText(row?.[key]))}</td>)}</tr>)}</tbody></table></div>;
 }
 function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: () => void }) {
+  // The owner enters through a product selector. Each product has its own
+  // navigation and data loading path; Gold and WIX controls never share records.
+  const [product, setProduct] = useState<'select' | 'gold' | 'wix'>('select');
   const [section, setSection] = useState<AdminSection>('overview');
   const [payload, setPayload] = useState<any>(null);
   const [busy, setBusy] = useState(false);
@@ -358,6 +363,7 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
   const [wixExpiryLocal, setWixExpiryLocal] = useState('');
   const [wixLicenseNotes, setWixLicenseNotes] = useState('');
   const [wixGeneratedLicense, setWixGeneratedLicense] = useState<any>(null);
+  const [wixSearch, setWixSearch] = useState('');
   const rows = useMemo(() => adminRows(payload), [payload]);
   const load = useCallback(async (target: AdminSection = section, preserveMessages = false) => {
     setBusy(true); if (!preserveMessages) { setError(''); setSuccess(''); setPending(''); }
@@ -384,6 +390,7 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
       else if (target === 'licences') result = await ownerAdminApi<any>('/api/admin/entitlements');
       else if (target === 'computers') result = await ownerAdminApi<any>('/api/admin/connectors');
       else if (target === 'accounts') result = await ownerAdminApi<any>('/api/admin/accounts');
+      else if (target === 'wix-overview') result = await ownerAdminApi<any>('/api/admin/wix/overview');
       else if (target === 'wix') {
         const [installations, licenses] = await Promise.all([
           ownerAdminApi<any>('/api/admin/wix/installations'),
@@ -391,6 +398,7 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
         ]);
         result = { ...installations, licenses: Array.isArray(licenses?.licenses) ? licenses.licenses : [] };
       }
+      else if (target === 'wix-audit') result = await ownerAdminApi<any>('/api/admin/wix/audit?limit=500');
       else if (target === 'companies') result = await ownerAdminApi<any>('/api/admin/companies');
       else if (target === 'security') result = await ownerAdminApi<any>('/api/admin/security');
       else if (target === 'activity') result = await ownerAdminApi<any>('/api/admin/live-activity');
@@ -422,15 +430,17 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
     } catch (e) { setPayload(null); setError(getError(e)); }
     finally { setBusy(false); }
   }, [section, query]);
-  useEffect(() => { void load(section); }, [section, load]);
-  // Keep the owner computer fleet view live while it is open; the BOT heartbeat
-  // remains the source of truth, this timer only refreshes the dashboard display.
+  useEffect(() => { if (product !== 'select') void load(section); }, [product, section, load]);
+  // Refresh only the currently selected product's live fleet views. The server
+  // heartbeat remains the source of truth; this timer refreshes the display.
   useEffect(() => {
-    if (section !== 'computers' && section !== 'wix') return;
+    const goldFleet = product === 'gold' && section === 'computers';
+    const wixFleet = product === 'wix' && ['wix-overview', 'wix', 'wix-audit'].includes(section);
+    if (!goldFleet && !wixFleet) return;
     const target: AdminSection = section;
     const timer = window.setInterval(() => { void load(target, true); }, 15000);
     return () => window.clearInterval(timer);
-  }, [section, load]);
+  }, [product, section, load]);
   const action = async (label: string, path: string, method: 'POST' | 'PATCH' | 'DELETE', body?: unknown) => {
     if (!window.confirm(`Confirm: ${label}?`)) return;
     setBusy(true); setError(''); setSuccess(''); setPending('');
@@ -491,22 +501,55 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
     } catch (e) { setError(getError(e)); }
     finally { setBusy(false); }
   };
-  const title = ADMIN_NAV.find(item => item.id === section)?.label || 'Owner control center';
+  const restoreWixLicense = async (license: any) => {
+    const id = String(license?.license_id || '').trim();
+    if (!id) { setError('This WIX license record has no license ID.'); return; }
+    const why = window.prompt(`Reason for restoring WIX license ${id} (required for audit):`, reason);
+    if (why === null) return;
+    if (why.trim().length < 4) { setError('Enter an audit reason of at least four characters.'); return; }
+    if (!window.confirm('Restore this WIX license? Its existing installations may request authorization again. Expired licenses cannot be restored.')) return;
+    setBusy(true); setError(''); setSuccess('');
+    try {
+      await ownerAdminApi(`/api/admin/wix/licenses/${encodeURIComponent(id)}/restore`, 'POST', { reason: why.trim() });
+      setReason(why.trim()); await load('wix', true);
+      setSuccess(`WIX license ${id} was restored by the server.`);
+    } catch (e) { setError(getError(e)); }
+    finally { setBusy(false); }
+  };
+  const title = product === 'wix' ? (ADMIN_NAV.find(item => item.id === section)?.label || 'WIX command center') : (ADMIN_NAV.find(item => item.id === section)?.label || 'Gold Scalper AI command center');
   const overview = payload?.overview || {};
+  const visibleNav = product === 'wix' ? ADMIN_NAV.filter(item => item.id.startsWith('wix-') || item.id === 'wix') : ADMIN_NAV.filter(item => !item.id.startsWith('wix'));
+  const switchProduct = () => { setProduct('select'); setMobileNav(false); setPayload(null); setError(''); setSuccess(''); setPending(''); };
   const renderActions = () => {
     if (section === 'customers') return <div className="admin-action-grid"><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search customer email or ID"/><button className="btn outline" onClick={() => void load('customers')}>Search</button></div>;
     if (section === 'companies') return <div className="admin-action-grid"><input value={companyName} onChange={e => setCompanyName(e.target.value)} placeholder="New company name"/><input value={companyCode} onChange={e => setCompanyCode(e.target.value)} placeholder="Unique company code"/><button className="btn primary" disabled={!companyName.trim() || !companyCode.trim() || busy} onClick={async () => { try { await ownerAdminApi('/api/admin/companies', 'POST', { name: companyName.trim(), code: companyCode.trim() }); setCompanyName(''); setCompanyCode(''); await load('companies',true); setSuccess('Company creation was confirmed by the server.'); } catch (e) { setError(getError(e)); } }}>Create company</button></div>;
     if (section === 'search') return <div className="admin-action-grid"><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search customers, IDs or audit actions"/><button className="btn primary" onClick={() => void load('search')}>Search platform</button></div>;
     return <button className="btn outline" disabled={busy} onClick={() => void load(section)}>↻ Refresh live data</button>;
   };
+  if (product === 'select') return <div className="owner-admin-shell"><main className="owner-admin-main" style={{width:'100%',margin:0}}>
+    <header className="owner-admin-topbar"><div><small>PRIVATE ADMINISTRATION / PRODUCT SELECTOR</small><h1>OWNER CONTROL CENTER</h1></div><div className="admin-top-actions"><span className="admin-owner-chip">OWNER ACCESS</span><button className="btn outline" onClick={onClose}><House size={17}/> Back to User Web</button></div></header>
+    <div className="owner-admin-content" style={{maxWidth:1180,margin:'0 auto',width:'100%'}}>
+      <div className="admin-section-toolbar"><div><h2>Select a product workspace</h2><p>Each product opens an independent administration area with its own users, installations, licences, controls and audit trail.</p></div></div>
+      <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(280px,1fr))',gap:18,marginTop:20}}>
+        <button type="button" className="admin-panel stack" onClick={() => { setProduct('gold'); setSection('overview'); }} style={{textAlign:'left',cursor:'pointer',minHeight:245,border:'1px solid rgba(212,170,83,.45)',background:'linear-gradient(145deg,rgba(20,48,76,.96),rgba(8,19,34,.98))',color:'inherit',padding:24}}>
+          <span className="owner-admin-mark" style={{display:'inline-flex',alignItems:'center',justifyContent:'center'}}>GS</span><h2 style={{margin:'12px 0 0'}}>GOLD SCALPER AI</h2><p className="muted">Original Gold Scalper AI platform</p><div className="stack"><b>Manage the existing platform</b><span className="muted small">Customers, web licences, MT5 accounts, Windows connectors, BOT operations, security, notifications and platform health.</span></div><span className="btn primary" style={{alignSelf:'flex-start',pointerEvents:'none'}}>Open Gold Scalper AI →</span>
+        </button>
+        <button type="button" className="admin-panel stack" onClick={() => { setProduct('wix'); setSection('wix-overview'); }} style={{textAlign:'left',cursor:'pointer',minHeight:245,border:'1px solid rgba(38,184,199,.5)',background:'linear-gradient(145deg,rgba(10,57,68,.96),rgba(8,19,34,.98))',color:'inherit',padding:24}}>
+          <span className="owner-admin-mark" style={{display:'inline-flex',alignItems:'center',justifyContent:'center',background:'#0d6874'}}>WX</span><h2 style={{margin:'12px 0 0'}}>WIX GOLD SCALPER BOT</h2><p className="muted">Independent MT5 EA product</p><div className="stack"><b>Control every registered EA installation</b><span className="muted small">Computer fleet, MT5 identities, EA versions, licence issuance, installation access, blocked state, heartbeat visibility and WIX-only audit history.</span></div><span className="btn primary" style={{alignSelf:'flex-start',pointerEvents:'none'}}>Open WIX Command Center →</span>
+        </button>
+      </div>
+      <div className="admin-panel" style={{marginTop:18}}><b>Separation and safety</b><p className="muted small">WIX access controls apply only to WIX EA installations. Gold Scalper AI customer accounts, licences and Windows connector controls remain in their original workspace. Neither dashboard treats a reported or queued action as broker-confirmed execution.</p></div>
+      <div className="owner-admin-sidebar-bottom" style={{marginTop:18}}><span className="admin-live-dot"/> Authenticated owner session{ownerEmail && <small>{ownerEmail}</small>}<button onClick={onSignOut}>Sign out</button></div>
+    </div>
+  </main></div>;
   return <div className="owner-admin-shell">
     <aside className={`owner-admin-sidebar ${mobileNav ? 'mobile-open' : ''}`}>
-      <div className="owner-admin-brand"><span className="owner-admin-mark">GS</span><div><b>GOLD SCALPER AI</b><small>OWNER CONTROL CENTER</small></div><button className="admin-mobile-close" onClick={() => setMobileNav(false)}>×</button></div>
-      <div className="owner-admin-nav">{['MANAGEMENT','INTELLIGENCE','SYSTEM'].map(group => <div key={group}><div className="admin-nav-label">{group}</div>{ADMIN_NAV.filter(item => item.group === group).map(item => <button key={item.id} className={`admin-nav-item ${section === item.id ? 'selected' : ''}`} onClick={() => { setSection(item.id); setMobileNav(false); }}><span>{item.label}</span>{section === item.id && <i/>}</button>)}</div>)}</div>
-      <div className="owner-admin-sidebar-bottom"><span className="admin-live-dot"/> Authenticated owner session{ownerEmail && <small>{ownerEmail}</small>}<button onClick={onClose}><House size={16}/> Back to User Web</button><button onClick={onSignOut}>Sign out</button></div>
+      <div className="owner-admin-brand"><span className="owner-admin-mark">{product === 'wix' ? 'WX' : 'GS'}</span><div><b>{product === 'wix' ? 'WIX GOLD SCALPER BOT' : 'GOLD SCALPER AI'}</b><small>{product === 'wix' ? 'WIX COMMAND CENTER' : 'OWNER CONTROL CENTER'}</small></div><button className="admin-mobile-close" onClick={() => setMobileNav(false)}>×</button></div>
+      <div className="owner-admin-nav">{['MANAGEMENT','INTELLIGENCE','SYSTEM'].map(group => <div key={group}><div className="admin-nav-label">{group}</div>{visibleNav.filter(item => item.group === group).map(item => <button key={item.id} className={`admin-nav-item ${section === item.id ? 'selected' : ''}`} onClick={() => { setSection(item.id); setMobileNav(false); }}><span>{item.label}</span>{section === item.id && <i/>}</button>)}</div>)}</div>
+      <div className="owner-admin-sidebar-bottom"><span className="admin-live-dot"/> Authenticated owner session{ownerEmail && <small>{ownerEmail}</small>}<button onClick={switchProduct}><Layers size={16}/> Switch product</button><button onClick={onClose}><House size={16}/> Back to User Web</button><button onClick={onSignOut}>Sign out</button></div>
     </aside>
     <main className="owner-admin-main">
-      <header className="owner-admin-topbar"><button className="admin-menu-toggle" onClick={() => setMobileNav(true)}>☰</button><div><small>GOLD SCALPER AI / ADMINISTRATION</small><h1>{title}</h1></div><div className="admin-top-actions"><span className="admin-owner-chip">OWNER ACCESS</span><button className="btn outline" onClick={onClose}><House size={17}/> Back to User Web</button><button className="btn outline" onClick={() => void load(section)} disabled={busy}>Refresh</button></div></header>
+      <header className="owner-admin-topbar"><button className="admin-menu-toggle" onClick={() => setMobileNav(true)}>☰</button><div><small>{product === 'wix' ? 'OWNER CONTROL CENTER / WIX PRODUCT' : 'OWNER CONTROL CENTER / GOLD SCALPER AI'}</small><h1>{title}</h1></div><div className="admin-top-actions"><span className="admin-owner-chip">OWNER ACCESS</span><button className="btn outline" onClick={switchProduct}><Layers size={16}/> Products</button><button className="btn outline" onClick={onClose}><House size={17}/> Back to User Web</button><button className="btn outline" onClick={() => void load(section)} disabled={busy}>Refresh</button></div></header>
       <div className="owner-admin-content">
         {(error || success || pending) && <div className={`admin-feedback ${error ? 'error' : success ? 'success' : 'pending'}`} role={error ? 'alert' : 'status'}>{error || success || pending}</div>}
         <div className="admin-section-toolbar"><div><h2>{title}</h2><p>Live information returned by your Gold Scalper AI services. Unavailable data is shown as unavailable, never assumed healthy.</p></div>{renderActions()}</div>
@@ -554,8 +597,17 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
           connector_version: w.version || 'Unknown',
           revoked: Boolean(w.revoked)
         }))} maxColumns={30}/><div className="admin-control-form"><input id="admin-worker-id" placeholder="Worker / installation ID"/><button className="btn outline" onClick={async () => { const id=(document.getElementById('admin-worker-id') as HTMLInputElement).value.trim(); if (!id) return setError('Enter a worker ID.'); try { setDetailPayload(await ownerAdminApi(`/api/admin/workers/${encodeURIComponent(id)}/logs?limit=500`)); } catch(e) { setError(getError(e)); } }}>Load connector logs</button><button className="btn danger" onClick={() => { const id=(document.getElementById('admin-worker-id') as HTMLInputElement).value.trim(); if (id) void action('Revoke connector installation',`/api/admin/workers/${encodeURIComponent(id)}/revoke`,'POST',{}); else setError('Enter a worker ID.'); }}>Revoke installation</button></div>{detailPayload && <><h3>Connector diagnostic log result</h3><pre className="admin-json">{JSON.stringify(detailPayload,null,2)}</pre></>}</div>}
+        {section === 'wix-overview' && <>
+          <div className="admin-panel"><h3>WIX fleet command overview</h3><p>Independent operational view of WIX Gold Scalper Bot installations. Online means an authorization heartbeat was received within the 90-second lease window; it does not mean the MT5 terminal is profitable or currently opening trades.</p>
+            <div className="admin-kpi-grid">{[['Registered installations', overview.total_installations],['Online installations', overview.online_installations],['Offline installations', overview.offline_installations],['Blocked installations', overview.blocked_installations],['Online and unblocked', overview.online_unblocked_installations],['Reported open positions', overview.reported_open_positions],['Total WIX licences', overview.total_licenses],['Active licences', overview.active_licenses],['Revoked licences', overview.revoked_licenses],['Expired licences', overview.expired_licenses]].map(([label,value]) => <div className="admin-kpi" key={String(label)}><span>{String(label)}</span><b>{value === undefined ? '—' : adminText(value)}</b></div>)}</div>
+          </div>
+          <div className="admin-panel"><h3>Recent WIX owner actions</h3><AdminDataTable rows={payload?.recent_owner_actions || []}/><p className="muted small">Every block, unblock and licence revocation is recorded with owner identity, reason, target and timestamp.</p></div>
+          <div className="admin-warning">Remote access control depends on the installed EA periodically calling the WIX authorization endpoint and obeying its response. If an EA is offline, the block remains stored and is enforced at its next authorization check. A disconnected binary cannot receive an immediate remote command.</div>
+        </>}
+        {section === 'wix-audit' && <div className="admin-panel"><h3>WIX-only append-only audit history</h3><p>These records are isolated from Gold Scalper AI audit history.</p><AdminDataTable rows={payload?.audit || []} maxColumns={12}/></div>}
         {section === 'wix' && (() => {
           const wixRows: any[] = Array.isArray(payload?.installations) ? payload.installations : Array.isArray(payload?.wix_installations) ? payload.wix_installations : Array.isArray(payload?.records) ? payload.records : rows;
+          const filteredWixRows = wixRows.filter((item: any) => !wixSearch.trim() || [item?.computer_name,item?.customer_email,item?.customer_id,item?.mt5_login,item?.broker_server,item?.installation_id,item?.ea_version].some(value => String(value ?? '').toLowerCase().includes(wixSearch.trim().toLowerCase())));
           const blocked = (item: any) => item?.blocked === true || item?.is_blocked === true || String(item?.access_status || '').toUpperCase() === 'BLOCKED' || String(item?.status || '').toUpperCase() === 'BLOCKED';
           const changeWixAccess = async (item: any, shouldBlock: boolean) => {
             const id = String(item?.installation_id || item?.id || item?.wix_installation_id || '').trim();
@@ -576,8 +628,9 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
           };
           const onlineCount = wixRows.filter((item: any) => item?.online === true || item?.active === true || String(item?.connection_status || '').toUpperCase() === 'ONLINE').length;
           const blockedCount = wixRows.filter(blocked).length;
-          return <div className="admin-panel"><h3>WIX Gold Scalper Bot — independent EA control</h3>
-            <p>WIX installations and MT5 accounts are stored and controlled separately from Gold Scalper AI. This panel only displays records returned by the WIX admin API. A missing record is not treated as offline, and a missing status is not treated as active.</p>
+          return <div className="admin-panel"><h3>WIX installation & licence management</h3>
+            <p>Each record represents a WIX EA installation identity. Where the EA reports a unique terminal identity, separate computers using the same MT5 login can be tracked separately. WIX records and controls are isolated from Gold Scalper AI.</p>
+            <div className="admin-action-grid"><input value={wixSearch} onChange={e => setWixSearch(e.target.value)} placeholder="Search computer, customer, MT5 login, server, installation ID or EA version"/><button className="btn outline" onClick={() => setWixSearch('')}>Clear search</button></div>
             <div className="admin-panel">
               <h4>Create a WIX license</h4>
               <p className="muted small">The full license key is displayed only once after creation. Copy it and provide it securely to the WIX customer. The database stores a hash, not the recoverable full key.</p>
@@ -604,26 +657,26 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
                 return <div className="subtle-card" key={String(license.license_id)}>
                   <div className="row-between"><b>{license.customer_email || 'Unassigned WIX customer'}</b><span className={`admin-status-chip ${revoked || expired ? 'failed' : 'success'}`}>{status}</span></div>
                   <div className="admin-kpi-grid">{[['License ID', license.license_id], ['Key prefix', license.key_prefix], ['Customer ID', license.customer_id], ['Expiry', license.expires_at ? new Date(Number(license.expires_at) * 1000).toLocaleString() : 'Never'], ['Maximum MT5 accounts', license.max_accounts], ['Linked installations', license.installation_count], ['Created', license.created_at ? new Date(Number(license.created_at) * 1000).toLocaleString() : '—'], ['Notes', license.notes || '—']].map(([label, value]) => <div className="admin-kpi" key={String(label)}><span>{String(label)}</span><b>{adminText(value)}</b></div>)}</div>
-                  {!revoked && <div className="admin-button-row"><button className="btn danger" disabled={busy} onClick={() => void revokeWixLicense(license)}>Revoke WIX license</button></div>}
+                  <div className="admin-button-row">{!revoked && <button className="btn danger" disabled={busy} onClick={() => void revokeWixLicense(license)}>Revoke WIX license</button>}{revoked && !expired && <button className="btn primary" disabled={busy} onClick={() => void restoreWixLicense(license)}>Restore WIX license</button>}</div>
                 </div>;
               })}</div>}
             </div>
             <div className="admin-kpi-grid">{[['WIX installations', wixRows.length], ['Reported online', onlineCount], ['Blocked installations', blockedCount], ['Reported offline / inactive', wixRows.filter((item: any) => item?.online === false || item?.active === false || String(item?.connection_status || '').toUpperCase() === 'OFFLINE').length]].map(([label, value]) => <div className="admin-kpi" key={String(label)}><span>{label}</span><b>{value}</b></div>)}</div>
             <div className="admin-warning">BLOCKING POLICY: block only prevents new WIX entries. Existing WIX positions must continue to be monitored and managed by the EA. This action must never call, modify, or block Gold Scalper AI accounts.</div>
-            {wixRows.length === 0 ? <div className="admin-empty">No WIX installation records were returned. The WIX registration/heartbeat backend may not yet be deployed, or no WIX EA has registered.</div> : <div className="stack">{wixRows.map((item: any, index: number) => {
+            {filteredWixRows.length === 0 ? <div className="admin-empty">No WIX installation records match this search. The WIX registration/heartbeat backend may not yet be deployed, or no WIX EA has registered.</div> : <div className="stack">{filteredWixRows.map((item: any, index: number) => {
               const id = String(item?.installation_id || item?.id || item?.wix_installation_id || `wix-${index}`);
               const isBlocked = blocked(item);
               const isOnline = item?.online === true || item?.active === true || String(item?.connection_status || '').toUpperCase() === 'ONLINE';
               const accountsForInstall = Array.isArray(item?.accounts) ? item.accounts : Array.isArray(item?.mt5_accounts) ? item.mt5_accounts : [];
               return <div className="subtle-card stack" key={id}>
-                <div className="row-between"><b>{item?.customer_email || item?.owner_email || item?.customer_id || 'WIX customer / installation'}</b><span className={`admin-status-chip ${isBlocked ? 'failed' : isOnline ? 'success' : 'pending'}`}>{isBlocked ? 'BLOCKED' : isOnline ? 'ONLINE' : 'OFFLINE / UNKNOWN'}</span></div>
-                <div className="admin-kpi-grid">{[['Installation ID', item?.installation_id || item?.id], ['Customer ID', item?.customer_id || item?.user_id], ['MT5 login', item?.mt5_login || item?.login], ['Broker server', item?.broker_server || item?.server], ['Account mode', item?.mode], ['EA version', item?.ea_version || item?.version], ['License', item?.license_code || item?.license_status], ['License expiry', item?.license_expires_at || item?.expires_at], ['Last heartbeat', item?.last_heartbeat || item?.last_seen], ['Heartbeat age (s)', item?.heartbeat_age_seconds], ['Entries allowed', item?.entries_allowed], ['Open positions', item?.open_positions_count ?? item?.positions_count]].map(([label, value]) => <div className="admin-kpi" key={String(label)}><span>{String(label)}</span><b>{adminText(value)}</b></div>)}</div>
+                <div className="row-between"><div><b>{item?.computer_name || 'WIX installation'}</b><p className="muted small" style={{margin:'4px 0 0'}}>{item?.customer_email || item?.owner_email || item?.customer_id || 'Customer identity not reported'}</p></div><span className={`admin-status-chip ${isBlocked ? 'failed' : isOnline ? 'success' : 'pending'}`}>{isBlocked ? 'BLOCKED' : isOnline ? 'ONLINE' : 'OFFLINE'}</span></div>
+                <div className="admin-kpi-grid">{[['Installation ID', item?.installation_id || item?.id], ['Customer ID', item?.customer_id || item?.user_id], ['MT5 login', item?.mt5_login || item?.login], ['Broker server', item?.broker_server || item?.server], ['Broker company', item?.broker_company], ['Operating system', item?.operating_system], ['Terminal fingerprint', item?.terminal_fingerprint_short || item?.terminal_fingerprint], ['Terminal path', item?.terminal_path], ['EA version', item?.ea_version || item?.version], ['License', item?.license_code || item?.license_status], ['License expiry', item?.license_expires_at || item?.expires_at], ['Last heartbeat', item?.last_heartbeat || item?.last_seen], ['Heartbeat age (s)', item?.heartbeat_age_seconds], ['Last authorization', item?.last_auth_at], ['Last authorization result', item?.last_auth_reason], ['Entries allowed', item?.entries_allowed], ['Open positions (reported)', item?.open_positions_count ?? item?.positions_count], ['Magic number', item?.magic_number], ['Symbol', item?.symbol]].map(([label, value]) => <div className="admin-kpi" key={String(label)}><span>{String(label)}</span><b>{adminText(value)}</b></div>)}</div>
                 {accountsForInstall.length > 0 && <><h4>Linked WIX MT5 accounts</h4><AdminDataTable rows={accountsForInstall} maxColumns={12}/></>}
                 <p className="muted small">WIX-only control. Blocking does not close positions and must not stop existing-position management. Actual enforcement is performed by the Render WIX authorization endpoint and the EA, not by this browser display.</p>
                 <div className="admin-button-row"><button className={isBlocked ? 'btn primary' : 'btn danger'} disabled={busy || !item?.installation_id && !item?.id && !item?.wix_installation_id} onClick={() => void changeWixAccess(item, !isBlocked)}>{isBlocked ? 'Unblock WIX — allow new entries' : 'Block WIX — disable new entries'}</button></div>
               </div>;
             })}</div>}
-            <p className="muted small">Auto-refreshes every 15 seconds while this section is open. Owner actions should be recorded by the backend audit log with actor, installation, reason, timestamp and result.</p>
+            <p className="muted small">Showing {filteredWixRows.length} of {wixRows.length} installations. Auto-refreshes every 15 seconds. Computer name, OS and open-position values are shown only when the installed EA reports them; missing telemetry is not invented.</p>
           </div>;
         })()}
         {section === 'accounts' && <div className="admin-panel"><h3>MT5 account inventory</h3><AdminDataTable rows={rows}/><div className="admin-control-form"><input id="admin-account-id" placeholder="MT5 account ID"/><select id="admin-account-command"><option>START</option><option>STOP</option><option>CLOSE_ALL</option><option>EMERGENCY_STOP</option><option>RESET</option></select><button className="btn primary" onClick={() => { const id=(document.getElementById('admin-account-id') as HTMLInputElement).value.trim(); const command=(document.getElementById('admin-account-command') as HTMLSelectElement).value; if (!id) return setError('Enter an MT5 account ID.'); void action(`Send ${command} command`, `/api/admin/accounts/${encodeURIComponent(id)}/commands`, 'POST', { type: command, idempotency_key: `owner-${Date.now()}-${Math.random().toString(36).slice(2,10)}` }); }}>Send command</button></div><button className="btn outline" onClick={() => { const id=(document.getElementById('admin-account-id') as HTMLInputElement).value.trim(); if (!id) return setError('Enter an MT5 account ID.'); void action('Release stopped account worker lease',`/api/admin/accounts/${encodeURIComponent(id)}/release-lease`,'POST',{force_after_worker_stopped:false}); }}>Release worker lease (only if safely stopped and flat)</button><p className="admin-warning">A command is only shown as successful when the BOT service accepts it. Execution and broker state must still be verified from telemetry. CLOSE ALL and EMERGENCY STOP are consequential operations.</p></div>}
