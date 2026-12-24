@@ -299,7 +299,7 @@ def init_db():
         con.execute("""
             CREATE TABLE IF NOT EXISTS wix_installations (
                 installation_id TEXT PRIMARY KEY,
-                license_id TEXT REFERENCES wix_license_keys(license_id) ON DELETE RESTRICT,
+                license_id TEXT NOT NULL REFERENCES wix_license_keys(license_id) ON DELETE RESTRICT,
                 customer_id TEXT REFERENCES users(id) ON DELETE SET NULL,
                 customer_email TEXT NOT NULL DEFAULT '',
                 mt5_login BIGINT NOT NULL,
@@ -327,7 +327,6 @@ def init_db():
         """)
         # Upgrade installations created by earlier releases. A WIX licence can
         # now identify multiple terminal installations using the same MT5 login.
-        con.execute("ALTER TABLE wix_installations ALTER COLUMN license_id DROP NOT NULL")
         con.execute("ALTER TABLE wix_installations ADD COLUMN IF NOT EXISTS computer_name TEXT NOT NULL DEFAULT ''")
         con.execute("ALTER TABLE wix_installations ADD COLUMN IF NOT EXISTS operating_system TEXT NOT NULL DEFAULT ''")
         con.execute("ALTER TABLE wix_installations ADD COLUMN IF NOT EXISTS terminal_path TEXT NOT NULL DEFAULT ''")
@@ -337,7 +336,6 @@ def init_db():
         # are not collapsed into one installation record.
         con.execute("ALTER TABLE wix_installations DROP CONSTRAINT IF EXISTS wix_installations_license_id_mt5_login_broker_server_key")
         con.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_wix_installations_machine_account ON wix_installations(license_id, mt5_login, broker_server, terminal_fingerprint)")
-        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_wix_auto_installation_identity ON wix_installations(mt5_login, broker_server, terminal_fingerprint) WHERE license_id IS NULL AND terminal_fingerprint <> ''")
         con.execute("CREATE INDEX IF NOT EXISTS ix_wix_installations_seen ON wix_installations(last_seen DESC)")
         con.execute("CREATE INDEX IF NOT EXISTS ix_wix_installations_license ON wix_installations(license_id)")
         con.execute("""
@@ -1071,7 +1069,7 @@ def create_app():
             "/api/auth/verify-email",
             "/api/auth/verification/resend",
             "/api/auth/refresh",
-            # The WIX EA registers automatically; it does not use a customer licence key or WEB JWT.
+            # The EA authenticates with its provisioned WIX license key, not a WEB JWT.
             "/api/wix/ea/authorize",
         }
 
@@ -2244,12 +2242,12 @@ def create_app():
 
     @app.post("/api/wix/ea/authorize")
     def wix_ea_authorize():
-        # WIX installations register automatically. There is no customer licence
-        # key, activation form, purchase flow or owner approval queue. The owner
-        # can later block an installation from the authenticated dashboard.
+        # This endpoint is public to MT5, but a random caller cannot register:
+        # a pre-issued, high-entropy WIX license key is mandatory.
         if not rate_limit("wix-authorize:" + (request.remote_addr or "unknown"), 60, 60):
             return wix_public_result(False, "rate_limited")
         data = request.get_json(silent=True) or {}
+        license_key = str(data.get("license_key", "")).strip()
         try:
             login = int(data.get("login", 0))
             magic = int(data.get("magic", 9924102))
@@ -2259,69 +2257,127 @@ def create_app():
         company = str(data.get("company", "")).strip()[:200]
         symbol = str(data.get("symbol", "")).strip()[:64]
         terminal = str(data.get("terminal", "")).strip()[:500]
-        machine_identity = str(data.get("machine_id", data.get("device_id", ""))).strip()[:500]
+        machine_identity = str(data.get("machine_id", data.get("device_id", terminal))).strip()[:500]
         computer_name = str(data.get("computer_name", data.get("hostname", ""))).strip()[:160]
         operating_system = str(data.get("operating_system", data.get("os", ""))).strip()[:120]
         terminal_path = str(data.get("terminal_path", terminal)).strip()[:500]
-        customer_email = str(data.get("customer_email", data.get("email", ""))).strip().lower()[:254]
         try:
             raw_positions = data.get("open_positions_count")
             open_positions_count = None if raw_positions in (None, "") else max(0, min(int(raw_positions), 10000))
         except (TypeError, ValueError):
             return wix_public_result(False, "invalid_open_positions_count")
-        if login <= 0 or not server:
-            return wix_public_result(False, "invalid_account_identity")
-        # A stable machine_id is preferred. Older EA builds may only report a
-        # terminal path/name; accept those but expose their weaker identity in
-        # telemetry so the owner knows a recompiled EA may be needed.
-        if not machine_identity:
-            machine_identity = "|".join(x for x in (terminal_path, computer_name, operating_system, terminal) if x)
-        if not machine_identity:
-            return wix_public_result(False, "machine_identity_required")
-        terminal_fingerprint = hashlib.sha256(machine_identity.encode("utf-8")).hexdigest()
+        if not (16 <= len(license_key) <= 256) or login <= 0 or not server:
+            return wix_public_result(False, "invalid_license_or_account_identity")
+
+        key_hash = hashlib.sha256(license_key.encode("utf-8")).hexdigest()
+        terminal_fingerprint = hashlib.sha256(machine_identity.encode("utf-8")).hexdigest() if machine_identity else ""
         now = time.time()
-        installation_id = hashlib.sha256(
-            f"WIX-AUTO|{login}|{server}|{terminal_fingerprint}".encode("utf-8")
-        ).hexdigest()[:40]
         with db() as con:
-            existing = con.execute(
-                "SELECT * FROM wix_installations WHERE mt5_login=%s AND broker_server=%s AND terminal_fingerprint=%s ORDER BY updated_at DESC LIMIT 1 FOR UPDATE",
-                (login, server, terminal_fingerprint),
+            license_row = con.execute(
+                "SELECT * FROM wix_license_keys WHERE key_hash=%s FOR UPDATE", (key_hash,)
             ).fetchone()
-            if existing:
-                installation_id = existing["installation_id"]
-                # Convert an old key-bound record to the new owner-controlled
-                # installation model while preserving its history and block flag.
-                con.execute("""
-                    UPDATE wix_installations SET license_id=NULL,
-                        customer_email=COALESCE(NULLIF(%s,''),customer_email),
-                        broker_company=%s,symbol=%s,magic_number=%s,
-                        computer_name=COALESCE(NULLIF(%s,''),computer_name),
-                        operating_system=COALESCE(NULLIF(%s,''),operating_system),
-                        terminal_path=COALESCE(NULLIF(%s,''),terminal_path),
-                        ea_version=%s,connection_status='ONLINE',last_seen=%s,
-                        last_auth_at=%s,last_auth_reason=CASE WHEN blocked THEN 'installation_blocked' ELSE 'authorized' END,
-                        open_positions_count=COALESCE(%s,open_positions_count),updated_at=%s
-                    WHERE installation_id=%s
-                """, (customer_email, company, symbol, magic, computer_name, operating_system,
-                      terminal_path, str(data.get("ea_version", "unknown"))[:64], now, now,
-                      open_positions_count, now, installation_id))
-                blocked = bool(existing.get("blocked"))
-            else:
+            if not license_row:
+                return wix_public_result(False, "license_invalid_or_expired")
+
+            # Resolve an existing installation even when its licence has been
+            # revoked/expired. This keeps its heartbeat visible to the owner while
+            # correctly denying new entries.
+            existing = con.execute(
+                "SELECT * FROM wix_installations WHERE license_id=%s AND mt5_login=%s AND broker_server=%s AND terminal_fingerprint=%s FOR UPDATE",
+                (license_row["license_id"], login, server, terminal_fingerprint),
+            ).fetchone()
+            # Adopt a pre-upgrade record with no machine fingerprint on its first
+            # upgraded authorization, rather than creating a duplicate record.
+            if not existing and terminal_fingerprint:
+                existing = con.execute(
+                    "SELECT * FROM wix_installations WHERE license_id=%s AND mt5_login=%s AND broker_server=%s AND terminal_fingerprint='' FOR UPDATE",
+                    (license_row["license_id"], login, server),
+                ).fetchone()
+            if license_row["status"] != "active" or (license_row["expires_at"] is not None and float(license_row["expires_at"]) <= now):
+                reason = "license_revoked" if license_row["status"] != "active" else "license_expired"
+                if existing:
+                    con.execute("""
+                        UPDATE wix_installations
+                        SET computer_name=COALESCE(NULLIF(%s,''),computer_name),
+                            operating_system=COALESCE(NULLIF(%s,''),operating_system),
+                            terminal_path=COALESCE(NULLIF(%s,''),terminal_path),
+                            connection_status='ONLINE',last_seen=%s,last_auth_at=%s,
+                            last_auth_reason=%s,
+                            open_positions_count=COALESCE(%s,open_positions_count),updated_at=%s
+                        WHERE installation_id=%s
+                    """, (computer_name, operating_system, terminal_path, now, now,
+                          reason, open_positions_count, now, existing["installation_id"]))
+                    return wix_public_result(False, reason, existing["installation_id"], False)
+                return wix_public_result(False, reason)
+
+            # A WIX key is bound to the configured number of distinct MT5
+            # accounts, not the number of computers on which the EA is installed.
+            if not existing:
+                count_row = con.execute(
+                    "SELECT COUNT(DISTINCT (mt5_login, broker_server)) AS n FROM wix_installations WHERE license_id=%s",
+                    (license_row["license_id"],),
+                ).fetchone()
+                if int(count_row["n"] or 0) >= int(license_row["max_accounts"]):
+                    return wix_public_result(False, "license_account_limit_reached")
+                installation_id = hashlib.sha256(
+                    f"WIX|{license_row['license_id']}|{login}|{server}|{terminal_fingerprint or 'legacy-terminal'}".encode("utf-8")
+                ).hexdigest()[:40]
+                customer_id = license_row["customer_id"]
+                customer_email = license_row["customer_email"] or ""
+                if not customer_id and customer_email:
+                    customer = con.execute(
+                        "SELECT id,email FROM users WHERE LOWER(email)=LOWER(%s) LIMIT 1",
+                        (customer_email,),
+                    ).fetchone()
+                    if customer:
+                        customer_id = customer["id"]
+                        customer_email = customer["email"]
+                        con.execute("UPDATE wix_license_keys SET customer_id=%s WHERE license_id=%s",
+                                    (customer_id, license_row["license_id"]))
                 con.execute("""
                     INSERT INTO wix_installations
                     (installation_id,license_id,customer_id,customer_email,mt5_login,broker_server,
                      broker_company,symbol,magic_number,terminal_fingerprint,computer_name,
                      operating_system,terminal_path,ea_version,connection_status,last_seen,
                      last_auth_at,last_auth_reason,open_positions_count,created_at,updated_at)
-                    VALUES(%s,NULL,NULL,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'ONLINE',%s,%s,'authorized',%s,%s,%s)
-                """, (installation_id, customer_email, login, server, company, symbol, magic,
-                      terminal_fingerprint, computer_name, operating_system, terminal_path,
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'ONLINE',%s,%s,'authorized',%s,%s,%s)
+                """, (installation_id, license_row["license_id"], customer_id, customer_email,
+                      login, server, company, symbol, magic, terminal_fingerprint,
+                      computer_name, operating_system, terminal_path,
                       str(data.get("ea_version", "unknown"))[:64], now, now,
                       open_positions_count, now, now))
-                blocked = False
-            if blocked:
+                existing = {"installation_id": installation_id, "blocked": False}
+            else:
+                installation_id = existing["installation_id"]
+
+            if existing.get("blocked"):
+                con.execute("""
+                    UPDATE wix_installations
+                    SET terminal_fingerprint=%s,computer_name=COALESCE(NULLIF(%s,''),computer_name),
+                        operating_system=COALESCE(NULLIF(%s,''),operating_system),
+                        terminal_path=COALESCE(NULLIF(%s,''),terminal_path),
+                        connection_status='ONLINE',last_seen=%s,last_auth_at=%s,
+                        last_auth_reason='installation_blocked',
+                        open_positions_count=COALESCE(%s,open_positions_count),updated_at=%s
+                    WHERE installation_id=%s
+                """, (terminal_fingerprint, computer_name, operating_system, terminal_path,
+                      now, now, open_positions_count, now, installation_id))
                 return wix_public_result(False, "installation_blocked", installation_id, False)
+
+            con.execute("""
+                UPDATE wix_installations
+                SET broker_company=%s,symbol=%s,magic_number=%s,terminal_fingerprint=%s,
+                    computer_name=COALESCE(NULLIF(%s,''),computer_name),
+                    operating_system=COALESCE(NULLIF(%s,''),operating_system),
+                    terminal_path=COALESCE(NULLIF(%s,''),terminal_path),
+                    ea_version=%s,connection_status='ONLINE',last_seen=%s,
+                    last_auth_at=%s,last_auth_reason='authorized',
+                    open_positions_count=COALESCE(%s,open_positions_count),updated_at=%s
+                WHERE installation_id=%s
+            """, (company, symbol, magic, terminal_fingerprint, computer_name,
+                  operating_system, terminal_path, str(data.get("ea_version", "unknown"))[:64],
+                  now, now, open_positions_count, now, installation_id))
+
             return wix_public_result(True, "authorized", installation_id, True)
 
     @app.get("/api/admin/wix/overview")
@@ -2353,9 +2409,7 @@ def create_app():
                 FROM wix_admin_audit ORDER BY created_at DESC LIMIT 8
             """).fetchall()
         return jsonify({
-            "overview": {**dict(installation_counts), **dict(license_counts),
-                         "automatically_registered_installations": int(installation_counts["total_installations"] or 0),
-                         "allowed_installations": int(installation_counts["total_installations"] or 0) - int(installation_counts["blocked_installations"] or 0)},
+            "overview": {**dict(installation_counts), **dict(license_counts)},
             "recent_owner_actions": [dict(row) for row in recent],
             "online_threshold_seconds": 90,
             "generated_at": now,
@@ -2395,7 +2449,7 @@ def create_app():
                        i.created_at,i.updated_at,l.key_prefix,l.status AS license_status,
                        l.expires_at AS license_expires_at,l.max_accounts
                 FROM wix_installations i
-                LEFT JOIN wix_license_keys l ON l.license_id=i.license_id
+                JOIN wix_license_keys l ON l.license_id=i.license_id
                 ORDER BY i.updated_at DESC LIMIT 1000
             """).fetchall()
         installations = []
@@ -2407,12 +2461,9 @@ def create_app():
             item["connection_status"] = "ONLINE" if item["online"] else "OFFLINE"
             item["is_blocked"] = bool(item.pop("blocked"))
             item["license_expired"] = bool(item["license_expires_at"] is not None and float(item["license_expires_at"]) <= now)
-            # New installations are owner-controlled and allowed by default.
-            # Legacy license fields are retained only for historical records.
-            item["entries_allowed"] = bool(not item["is_blocked"])
-            key_prefix = item.pop("key_prefix", None)
-            item["license_code"] = (str(key_prefix) + "••••") if key_prefix else None
-            item["access_status"] = "BLOCKED" if item["is_blocked"] else "ALLOWED"
+            item["entries_allowed"] = bool(not item["is_blocked"] and item["license_status"] == "active"
+                                            and not item["license_expired"])
+            item["license_code"] = item.pop("key_prefix") + "••••"
             item["terminal_fingerprint_short"] = (str(item.get("terminal_fingerprint") or "")[:12] or None)
             item["license_expires_at"] = item["license_expires_at"]
             item["heartbeat_age_seconds"] = round(max(0.0, now - float(item["last_seen"])), 1) if item.get("last_seen") is not None else None
@@ -2469,9 +2520,104 @@ def create_app():
     def admin_wix_unblock_installation(installation_id):
         return wix_change_access(installation_id, False)
 
-    # Legacy WIX licence records and their database table are intentionally kept
-    # for historical compatibility. No WIX licence-generation, activation,
-    # revocation or restoration endpoint is exposed in the owner workflow.
+    @app.get("/api/admin/wix/licenses")
+    def admin_wix_licenses():
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        with db() as con:
+            rows = con.execute("""
+                SELECT l.license_id,l.key_prefix,l.customer_id,l.customer_email,l.status,
+                       l.expires_at,l.max_accounts,l.notes,l.created_at,l.created_by,l.revoked_at,
+                       COUNT(i.installation_id) AS installation_count
+                FROM wix_license_keys l LEFT JOIN wix_installations i ON i.license_id=l.license_id
+                GROUP BY l.license_id ORDER BY l.created_at DESC LIMIT 500
+            """).fetchall()
+        return jsonify({"licenses": [dict(r) for r in rows]})
+
+    @app.post("/api/admin/wix/licenses")
+    def admin_wix_create_license():
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        email = str(data.get("customer_email", "")).strip().lower()[:254]
+        notes = str(data.get("notes", "")).strip()[:500]
+        try:
+            max_accounts = max(1, min(int(data.get("max_accounts", 1)), 100))
+            expires_at = data.get("expires_at")
+            expires_at = float(expires_at) if expires_at not in (None, "") else None
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid max_accounts or expires_at."}), 400
+        if expires_at is not None and expires_at <= time.time():
+            return jsonify({"error": "License expiry must be in the future."}), 400
+        customer_id = None
+        if email:
+            with db() as con:
+                customer = con.execute("SELECT id FROM users WHERE LOWER(email)=LOWER(%s) AND role='customer' LIMIT 1", (email,)).fetchone()
+                customer_id = customer["id"] if customer else None
+        license_key = "WIX-" + secrets.token_urlsafe(32)
+        license_id = secrets.token_hex(16)
+        now = time.time()
+        with db() as con:
+            con.execute("""
+                INSERT INTO wix_license_keys
+                (license_id,key_hash,key_prefix,customer_id,customer_email,status,expires_at,max_accounts,notes,created_at,created_by)
+                VALUES(%s,%s,%s,%s,%s,'active',%s,%s,%s,%s,%s)
+            """, (license_id, hashlib.sha256(license_key.encode("utf-8")).hexdigest(),
+                  license_key[:12], customer_id, email, expires_at, max_accounts, notes, now, str(actor.id)))
+            record_owner_audit(con, actor, "wix_license_created", "wix_license", license_id,
+                               {"customer_email": email, "max_accounts": max_accounts, "expires_at": expires_at})
+        # The full key is returned once only. The database stores only its hash.
+        return jsonify({"ok": True, "license_id": license_id, "license_key": license_key,
+                        "customer_email": email, "max_accounts": max_accounts,
+                        "expires_at": expires_at, "warning": "Copy this key now; it cannot be retrieved later."}), 201
+
+    @app.post("/api/admin/wix/licenses/<license_id>/restore")
+    def admin_wix_restore_license(license_id):
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        reason = str(data.get("reason", "")).strip()[:500]
+        if len(reason) < 4:
+            return jsonify({"error": "A reason of at least four characters is required."}), 400
+        now = time.time()
+        with db() as con:
+            row = con.execute("SELECT license_id,status,expires_at FROM wix_license_keys WHERE license_id=%s FOR UPDATE", (license_id,)).fetchone()
+            if not row:
+                return jsonify({"error": "WIX license not found."}), 404
+            if row["expires_at"] is not None and float(row["expires_at"]) <= now:
+                return jsonify({"error": "This WIX license has expired. Create a new licence instead of restoring an expired one."}), 409
+            con.execute("UPDATE wix_license_keys SET status='active',revoked_at=NULL,revoked_by=NULL WHERE license_id=%s", (license_id,))
+            details = {"reason": reason, "scope": "WIX_ONLY"}
+            con.execute("INSERT INTO wix_admin_audit(id,actor_user_id,actor_email,license_id,action,reason,details,created_at) VALUES(%s,%s,%s,%s,'wix_license_restored',%s,%s::jsonb,%s)",
+                        (secrets.token_hex(16), str(actor.id), str(actor.email), license_id, reason,
+                         json.dumps(details, separators=(",", ":")), now))
+            record_owner_audit(con, actor, "wix_license_restored", "wix_license", license_id, details)
+        return jsonify({"ok": True, "license_id": license_id, "status": "active"})
+
+    @app.post("/api/admin/wix/licenses/<license_id>/revoke")
+    def admin_wix_revoke_license(license_id):
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        reason = str(data.get("reason", "")).strip()[:500]
+        if len(reason) < 4:
+            return jsonify({"error": "A reason of at least four characters is required."}), 400
+        now = time.time()
+        with db() as con:
+            row = con.execute("SELECT license_id FROM wix_license_keys WHERE license_id=%s FOR UPDATE", (license_id,)).fetchone()
+            if not row:
+                return jsonify({"error": "WIX license not found."}), 404
+            con.execute("UPDATE wix_license_keys SET status='revoked',revoked_at=%s,revoked_by=%s WHERE license_id=%s",
+                        (now, str(actor.id), license_id))
+            con.execute("INSERT INTO wix_admin_audit(id,actor_user_id,actor_email,license_id,action,reason,details,created_at) VALUES(%s,%s,%s,%s,'wix_license_revoked',%s,%s::jsonb,%s)",
+                        (secrets.token_hex(16), str(actor.id), str(actor.email), license_id, reason,
+                         json.dumps({"scope":"WIX_ONLY"}, separators=(",", ":")), now))
+            record_owner_audit(con, actor, "wix_license_revoked", "wix_license", license_id, {"reason": reason})
+        return jsonify({"ok": True, "license_id": license_id, "status": "revoked"})
 
     _start_whatsapp_worker(app)
 
