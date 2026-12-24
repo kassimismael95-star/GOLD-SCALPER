@@ -668,6 +668,9 @@ export default function App() {
     const [notice, setNotice] = useState('');
     const [noticeOk, setNoticeOk] = useState(false);
     const [busyAction, setBusyAction] = useState('');
+    // State updates render asynchronously. This synchronous lock closes the
+    // same-tick double-tap window before React can disable the button.
+    const busyActionLockRef = useRef(false);
     const [authNotice, setAuthNotice] = useState('');
     const [license, setLicense] = useState('');
     const [showCreate, setShowCreate] = useState(false);
@@ -843,8 +846,11 @@ export default function App() {
         say(`${code} ${allowed ? 'access allowed' : 'restricted'} for ${userId}.`, true);
     });
     const run = async (key: string, action: () => Promise<void>) => {
-        if (busyAction)
+        // Check and set the ref synchronously: rapid taps can arrive before
+        // the busyAction state update has caused a React re-render.
+        if (busyActionLockRef.current)
             return;
+        busyActionLockRef.current = true;
         setBusyAction(key);
         setNotice('');
         setError('');
@@ -856,6 +862,7 @@ export default function App() {
         }
         finally {
             setBusyAction('');
+            busyActionLockRef.current = false;
         }
     };
     const activateLicense = () => run('license', async () => {
@@ -1074,7 +1081,7 @@ export default function App() {
           {isTrialLicence && <div className="license-meta"><span>TRIAL TIME REMAINING</span><b>{hasEntitlement && secondsUntil(entitlement?.expires_at) > 0 ? countdown(secondsUntil(entitlement?.expires_at)) : 'EXPIRED'}</b><span>TRIAL ACTIVATIONS LEFT</span><b>{entitlement?.trial_uses_remaining ?? '—'}</b>{secondsUntil(entitlement?.trial_cooldown_until) > 0 && <><span>NEXT TRIAL AVAILABLE</span><b>{countdown(secondsUntil(entitlement?.trial_cooldown_until))}</b></>}</div>}
           {/* Always show the code field, including when another licence is active. */}
           <Field label={hasEntitlement ? 'ENTER ANOTHER LICENSE KEY' : 'LICENSE KEY'} value={license} onChange={setLicense} placeholder="Enter your license key"/>
-          <Button busy={busyAction === 'license'} disabled={Boolean(busyAction)} onClick={() => void activateLicense()} icon={<KeyRound size={18}/>}>{hasEntitlement ? 'Activate Another Licence' : 'Activate / Continue'}</Button>
+          <Button busy={busyAction === 'license'} disabled={Boolean(busyAction) || busyActionLockRef.current} onClick={() => void activateLicense()} icon={<KeyRound size={18}/>}>{busyAction === 'license' ? 'Activating… Please wait' : hasEntitlement ? 'Activate Another Licence' : 'Activate / Continue'}</Button>
           <p className="muted small">Your licence is verified by the server. Only authorized licence codes can be activated. Activating another code does not erase your trial history.</p>
         </div>
         {hasEntitlement && <>
