@@ -662,6 +662,7 @@ export default function App() {
     const [clockNow, setClockNow] = useState(Date.now());
     const activationAttemptRef = useRef<{ code: string; id: string } | null>(null);
     const [licenseUnlocked, setLicenseUnlocked] = useState(false);
+    const [licenceStatusUnavailable, setLicenceStatusUnavailable] = useState(false);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
@@ -694,14 +695,18 @@ export default function App() {
     }), [adminLicenceUsers]);
     const activeLicenceUserCount = licenceGroups.reduce((total, group) => total + group.activeCount, 0);
     const say = useCallback((text: string, ok = false) => { setNotice(text); setNoticeOk(ok); }, []);
-    const routeFromAccounts = useCallback((rows: Account[]) => {
+    const routeFromAccounts = useCallback((rows: Account[], status?: Entitlement | null, statusUnavailable = false) => {
         const runningAccount = rows.find(isAccountRunning);
-        if (runningAccount) {
+        // A running account returns to the dashboard only when its existing
+        // entitlement is confirmed active, or when status is temporarily
+        // unreachable (in which case preserve the session but keep trading
+        // controls gated). A stopped/no-running account sees the licence gate.
+        if (runningAccount && (status?.active === true || statusUnavailable)) {
             setSelectedId(runningAccount.id);
             setPage('home');
         }
         else {
-            setSelectedId(rows[0]?.id ?? null);
+            setSelectedId(runningAccount?.id ?? rows[0]?.id ?? null);
             setPage('activation');
         }
     }, []);
@@ -720,19 +725,23 @@ export default function App() {
             setAccounts(rows);
             setSelectedId(current => current !== null && rows.some(a => String(a.id) === String(current)) ? current : rows[0]?.id ?? null);
             if (licenceResult.status === 'rejected') {
-                setError(`Account information loaded, but license status could not be checked: ${getError(licenceResult.reason)}`);
+                // A failed status lookup is not proof of expiry/revocation. Preserve
+                // the last confirmed entitlement and show a service warning instead.
+                setLicenceStatusUnavailable(true);
+                setError(`Account information loaded, but license service is temporarily unavailable: ${getError(licenceResult.reason)}`);
                 if (initialRoutePendingRef.current) {
                     initialRoutePendingRef.current = false;
-                    routeFromAccounts(rows);
+                    routeFromAccounts(rows, entitlement, true);
                 }
                 return false;
             }
             const status = licenceResult.value;
+            setLicenceStatusUnavailable(false);
             setEntitlement(status);
             setLicenseUnlocked(status?.active === true);
             if (initialRoutePendingRef.current) {
                 initialRoutePendingRef.current = false;
-                routeFromAccounts(rows);
+                routeFromAccounts(rows, status, false);
             }
             return true;
         }
@@ -744,7 +753,7 @@ export default function App() {
             loadingRef.current = false;
             setLoading(false);
         }
-    }, [authenticated, routeFromAccounts]);
+    }, [authenticated, entitlement, routeFromAccounts]);
     useEffect(() => {
         let alive = true;
         (async () => {
@@ -847,11 +856,11 @@ export default function App() {
             setBusyAction('');
         }
     };
-    const navigateAfterEntitlement = async () => {
+    const navigateAfterEntitlement = async (status: Entitlement) => {
         const result = await api<any>('/api/accounts');
         const rows: Account[] = Array.isArray(result?.accounts) ? result.accounts.filter((a: Account) => a && !a.is_deleted) : [];
         setAccounts(rows);
-        routeFromAccounts(rows);
+        routeFromAccounts(rows, status, false);
     };
     const activateLicense = () => run('license', async () => {
         const code = license.trim().toUpperCase();
@@ -888,8 +897,9 @@ export default function App() {
         // and lifetime activation counts are displayed immediately after activation.
         const authoritativeStatus = await api<Entitlement>('/api/licences/status');
         setEntitlement(authoritativeStatus);
+        setLicenceStatusUnavailable(false);
         setLicenseUnlocked(authoritativeStatus?.active === true);
-        await navigateAfterEntitlement();
+        await navigateAfterEntitlement(authoritativeStatus);
         say(`License ${result.code || code} was accepted by the server.`, true);
     });
     const createAccount = () => run('account', async () => {
@@ -1067,7 +1077,9 @@ export default function App() {
       </section>}
       {page === 'home' && <section className="stack"><h1>Trading Dashboard</h1>
         {error && <Message text={error}/>}{notice && <Message text={notice} ok={noticeOk}/>}
-        {!hasEntitlement && <Message text="Your licence is inactive. New trading cannot be started until an authorized licence is active. Existing positions should continue to be managed by the execution system."/>}
+        {!hasEntitlement && (licenceStatusUnavailable
+          ? <Message text="The licence service is temporarily unavailable. Your previous licence has not been marked inactive. Reconnect or retry the status check before starting new trading."/>
+          : <Message text="No active licence is currently confirmed. Enter one of your existing licence keys to activate access. The three existing licence types and their original validity, trial and activation rules remain unchanged."/>)}
         <div className="metric-grid"><Metric label="MT5 Connection" value={!selected ? 'NO ACCOUNT' : loading ? 'CHECKING' : connected ? 'CONNECTED' : 'DISCONNECTED'} icon={<Plug />} good={connected}/><Metric label="Bot Status" value={!selected ? 'NO ACCOUNT' : botStatus} icon={<Bot />} good={entriesEnabled}/><Metric label="Balance" value={selected ? money(telemetry?.balance) : 'NO ACCOUNT'} icon={<Wallet />}/><Metric label="Equity" value={selected ? money(telemetry?.equity) : 'NO ACCOUNT'} icon={<TrendingUp />}/><Metric label="Open Positions" value={selected ? String(positionsCount ?? '—') : 'NO ACCOUNT'} icon={<Layers />} wide/></div>
         {accounts.length > 1 && <label className="field"><span>SELECT MT5 ACCOUNT</span><select value={selected?.id ?? ''} onChange={e => setSelectedId(e.target.value)}>{accounts.map(a => <option key={a.id} value={a.id}>{a.label} · {a.mode.toUpperCase()} · {a.login}</option>)}</select></label>}
         <div className="stack controls"><Button disabled={!selected || !hasEntitlement || running || Boolean(busyAction)} busy={busyAction === 'START'} onClick={() => void command('START')} icon={<Power size={19}/>}>Start Bot</Button><Button kind="outline" disabled={!selected || !running || Boolean(busyAction)} busy={busyAction === 'STOP'} onClick={() => void command('STOP')} icon={<Square size={18}/>}>Stop Bot</Button><Button kind="outline" disabled={!selected || !connected || Boolean(busyAction)} busy={busyAction === 'CLOSE_ALL'} onClick={() => void command('CLOSE_ALL')} icon={<Layers size={18}/>}>Close All Positions</Button><Button kind="outline" disabled={!selected || !hasEntitlement || Boolean(busyAction)} busy={busyAction === 'RESET'} onClick={() => void command('RESET')} icon={<RotateCcw size={18}/>}>Reset</Button></div>
