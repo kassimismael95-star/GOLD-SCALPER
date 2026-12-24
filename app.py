@@ -1345,13 +1345,29 @@ def create_app():
         try:
             with db() as con:
                 existing = con.execute(
-                    "SELECT 1 FROM users WHERE email = %s",
+                    "SELECT * FROM users WHERE email = %s",
                     (email,),
                 ).fetchone()
 
                 if existing:
+                    # A previous registration may have committed while its HTTP
+                    # response was lost. Recover the existing account only when
+                    # the supplied password proves ownership; never create a
+                    # second user or disclose whether an email exists.
+                    if (
+                        bool(existing.get("is_active"))
+                        and check_password_hash(existing["password_hash"], password)
+                    ):
+                        return jsonify({
+                            **issue_session(existing),
+                            "registered": True,
+                            "recovered": True,
+                            "verification_required": False,
+                            "email_verification_available": True,
+                            "message": "Your existing account has been recovered successfully.",
+                        }), 200
                     return jsonify({
-                        "error": "An account with this email already exists."
+                        "error": "An account with this email already exists. Sign in instead."
                     }), 409
 
                 con.execute(
@@ -1372,8 +1388,29 @@ def create_app():
                 )
 
         except pg_errors.UniqueViolation:
+            # Concurrent retry: the first request may have inserted the account
+            # after this request's initial lookup. Recover only with the correct
+            # password, matching the normal duplicate-email path above.
+            with db() as con:
+                existing = con.execute(
+                    "SELECT * FROM users WHERE email = %s",
+                    (email,),
+                ).fetchone()
+            if (
+                existing
+                and bool(existing.get("is_active"))
+                and check_password_hash(existing["password_hash"], password)
+            ):
+                return jsonify({
+                    **issue_session(existing),
+                    "registered": True,
+                    "recovered": True,
+                    "verification_required": False,
+                    "email_verification_available": True,
+                    "message": "Your existing account has been recovered successfully.",
+                }), 200
             return jsonify({
-                "error": "An account with this email already exists."
+                "error": "An account with this email already exists. Sign in instead."
             }), 409
 
         # Do not send email here.
