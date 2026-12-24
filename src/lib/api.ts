@@ -25,90 +25,80 @@ type RefreshResult = 'refreshed' | 'invalid' | 'unavailable';
  *
  * This is NOT the BOT service URL.
  */
-// WIX Gold Scalper WEB pool. These are the three existing WEB services.
-// They must all run the same app.py release and share the same DATABASE_URL.
-const API_BASE_URLS = [
+/*
+ * WEB backend pool. These public Render WEB URLs are deliberately embedded
+ * in the website source. No Cloudflare Pages environment variable is needed.
+ * Keep the primary first; recovered services regain priority automatically.
+ *
+ * Only safe GET requests automatically move to another WEB service after a
+ * network failure or gateway-unavailable response. Mutating requests are not
+ * replayed because the first server may have committed the operation before
+ * its response was lost.
+ */
+const DEFAULT_WEB_API_URLS = [
   'https://gold-scalper-ymvb.onrender.com',
   'https://gold-scalper-3924.onrender.com',
   'https://gold-scalper-us9e.onrender.com',
-] as const;
+];
 
-const HEALTH_CACHE_MS = 8000;
-let healthCache: { checkedAt: number; healthy: string[] } = { checkedAt: 0, healthy: [] };
-let poolCursor = Math.floor(Math.random() * API_BASE_URLS.length);
-
-function rotateBases(values: readonly string[]): string[] {
-  if (values.length < 2) return [...values];
-  const start = poolCursor++ % values.length;
-  return [...values.slice(start), ...values.slice(0, start)];
-}
-
-async function getHealthyBases(force = false): Promise<string[]> {
-  const now = Date.now();
-  if (!force && now - healthCache.checkedAt < HEALTH_CACHE_MS && healthCache.healthy.length) {
-    return rotateBases(healthCache.healthy);
+function normalizeApiBase(value: string): string | null {
+  const candidate = value.trim().replace(/\/+$/, '');
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password ||
+        parsed.search || parsed.hash || parsed.pathname !== '/') return null;
+    return parsed.origin;
+  } catch {
+    return null;
   }
-  const checks = await Promise.all(API_BASE_URLS.map(async base => {
-    try {
-      const response = await fetch(`${base}/api/health`, {
-        method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-store',
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!response.ok) return null;
-      const payload = await response.json() as Record<string, unknown>;
-      return String(payload.status || '').toLowerCase() === 'ok' &&
-        String(payload.database || '').toLowerCase() === 'connected' ? base : null;
-    } catch { return null; }
-  }));
-  const healthy: string[] = checks.filter((value): value is (typeof API_BASE_URLS)[number] => value !== null);
-  healthCache = { checkedAt: now, healthy };
-  return rotateBases(healthy);
 }
 
-function isRetryableUpstreamStatus(status: number): boolean {
-  return status === 502 || status === 503 || status === 504;
+const API_BASE_URLS = DEFAULT_WEB_API_URLS.map((url) => url.replace(/\/+$/, ''));
+const WEB_FAILURE_COOLDOWN_MS = 45000;
+const webUnhealthyUntil = new Map<string, number>();
+function orderedWebBases(_method: ApiMethod): string[] {
+  const now = Date.now();
+  // Preserve configured priority so the primary is automatically selected
+  // again as soon as its failure cooldown expires.
+  const ordered = API_BASE_URLS.filter((base) => (webUnhealthyUntil.get(base) || 0) <= now);
+  if (ordered.length) return ordered;
+  // When all are cooling down, probe the primary again.
+  return [API_BASE_URLS[0]];
 }
 
-// Mutations are sent only once, after selecting a healthy WEB. This prevents
-// duplicate registration, licence, account, or trading-control operations.
-// Safe GET requests may fail over after transport/502/503/504 failures.
-async function fetchFromWebPool(
+async function fetchWebApi(
   endpoint: string,
   init: RequestInit,
-  method: ApiMethod,
+  method: ApiMethod
 ): Promise<Response> {
-  let candidates = await getHealthyBases();
-  if (!candidates.length) {
-    throw new Error('All WIX WEB services are currently unavailable or their databases are disconnected.');
-  }
-  const safeRead = method === 'GET';
-  let lastError: unknown = null;
-  for (let index = 0; index < (safeRead ? candidates.length : 1); index++) {
+  const candidates = orderedWebBases(method);
+  const safeToRetry = method === 'GET';
+  let lastError: unknown;
+  for (let index = 0; index < (safeToRetry ? candidates.length : 1); index += 1) {
     const base = candidates[index];
     try {
       const response = await fetch(`${base}${endpoint}`, init);
-      if (safeRead && isRetryableUpstreamStatus(response.status) && index < candidates.length - 1) {
-        lastError = new Error(`WEB upstream returned HTTP ${response.status}`);
-        continue;
+      if ([502, 503, 504].includes(response.status)) {
+        webUnhealthyUntil.set(base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
+        if (safeToRetry && index + 1 < candidates.length) continue;
+      } else {
+        webUnhealthyUntil.delete(base);
       }
       return response;
     } catch (error) {
       lastError = error;
-      if (!safeRead || index >= candidates.length - 1) throw error;
+      webUnhealthyUntil.set(base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
+      diagnosticError('WEB_UPSTREAM_UNAVAILABLE', {
+        endpoint,
+        method,
+        upstreamIndex: API_BASE_URLS.indexOf(base),
+        retryingSafeRead: safeToRetry && index + 1 < candidates.length,
+      });
+      if (!safeToRetry || index + 1 >= candidates.length) throw error;
     }
   }
-  // One fresh health round is useful when the cached pool became stale.
-  if (safeRead) {
-    candidates = await getHealthyBases(true);
-    for (const base of candidates) {
-      try {
-        const response = await fetch(`${base}${endpoint}`, init);
-        if (!isRetryableUpstreamStatus(response.status)) return response;
-        lastError = new Error(`WEB upstream returned HTTP ${response.status}`);
-      } catch (error) { lastError = error; }
-    }
-  }
-  throw lastError instanceof Error ? lastError : new Error('No healthy WIX WEB service could complete the request.');
+  throw lastError instanceof Error ? lastError : new Error('All WEB services are unavailable.');
 }
 
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
@@ -475,11 +465,11 @@ async function performTokenRefresh(): Promise<RefreshResult> {
     endpoint,
     method: 'POST',
     requestType: 'TOKEN_REFRESH',
-    apiBases: API_BASE_URLS,
+    apiBasesConfigured: API_BASE_URLS.length,
   });
 
   try {
-    const response = await fetchFromWebPool(
+    const response = await fetchWebApi(
       endpoint,
       {
         method: 'POST',
@@ -584,7 +574,7 @@ async function refreshAccessToken(): Promise<RefreshResult> {
    MAIN API REQUEST
 ========================================================= */
 
-export async function api<T = any>(
+export async function api<T = unknown>(
   path: string,
   method: ApiMethod = 'GET',
   body?: unknown,
@@ -610,7 +600,7 @@ export async function api<T = any>(
     endpoint,
     method,
     authenticated,
-    apiBases: API_BASE_URLS,
+    apiBasesConfigured: API_BASE_URLS.length,
   });
 
   try {
@@ -660,7 +650,7 @@ export async function api<T = any>(
       }
     }
 
-    const response = await fetchFromWebPool(
+    const response = await fetchWebApi(
       endpoint,
       {
         method,
@@ -801,6 +791,19 @@ export async function api<T = any>(
     window.clearTimeout(timeout);
     releaseController(controller);
   }
+}
+
+/* Owner-only API wrapper. Authorization is still enforced by the WEB backend;
+   this helper only guarantees authenticated requests use the shared token/CSRF flow. */
+export function ownerAdminApi<T = unknown>(
+  path: string,
+  method: ApiMethod = 'GET',
+  body?: unknown
+): Promise<T> {
+  if (!path.startsWith('/api/admin/')) {
+    return Promise.reject(new Error('Owner administration requests must use /api/admin routes.'));
+  }
+  return api<T>(path, method, body, true);
 }
 
 /* =========================================================
@@ -989,20 +992,6 @@ export async function logout(): Promise<void> {
 
     diagnostic('LOGOUT_LOCAL_SESSION_CLEARED');
   }
-}
-
-/* =========================================================
-   OWNER ADMIN API COMPATIBILITY
-========================================================= */
-
-// The owner TSX uses this authenticated helper for all owner-only routes.
-// Authorization is still enforced by app.py; this wrapper does not grant roles.
-export async function ownerAdminApi<T = any>(
-  path: string,
-  method: ApiMethod = 'GET',
-  body?: unknown,
-): Promise<T> {
-  return api<T>(path, method, body, true);
 }
 
 /* =========================================================
