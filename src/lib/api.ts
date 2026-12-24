@@ -123,30 +123,12 @@ async function fetchWebApi(
   const externalSignal = init.signal;
   let attempts = safeToRetry ? candidates : candidates.slice(0, 1);
 
-  if (idempotentActivation) {
-    const health = await Promise.all(candidates.map(async (base) => ({
-      base,
-      healthy: await probeWebHealth(base, externalSignal),
-    })));
-    if (externalSignal?.aborted) throw new DOMException('Request cancelled.', 'AbortError');
-    const healthyBases = health.filter((item) => item.healthy).map((item) => item.base);
-    diagnostic('ACTIVATION_WEB_HEALTH_CHECK', {
-      checked: health.length,
-      healthy: healthyBases.length,
-      unhealthy: health.filter((item) => !item.healthy).map((item) => API_BASE_URLS.indexOf(item.base)),
-    });
-    for (const item of health) {
-      if (item.healthy) webUnhealthyUntil.delete(item.base);
-      else webUnhealthyUntil.set(item.base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
-    }
-    attempts = healthyBases;
-    if (attempts.length === 0) {
-      diagnosticError('ACTIVATION_ALL_WEB_SERVICES_UNHEALTHY', {
-        servicesChecked: health.length,
-      });
-      throw new Error('All licence services are currently unavailable. Please try again shortly.');
-    }
-  }
+  // Do not spend 8 seconds probing every Render service before starting the
+  // real operation. Start with the first eligible WEB service immediately.
+  // Activation retries reuse the same activation_id, so a lost response can
+  // safely be recovered by the next service without consuming another use.
+  if (idempotentActivation) attempts = [...candidates];
+
 
   for (let index = 0; index < attempts.length; index += 1) {
     if (externalSignal?.aborted) throw new DOMException('Request cancelled.', 'AbortError');
@@ -157,7 +139,7 @@ async function fetchWebApi(
     const attemptTimeout = window.setTimeout(() => attemptController.abort(), WEB_ATTEMPT_TIMEOUT_MS);
     try {
       const response = await fetch(`${base}${endpoint}`, { ...init, signal: attemptController.signal });
-      if ([500, 502, 503, 504].includes(response.status)) {
+      if ([429, 500, 502, 503, 504].includes(response.status)) {
         webUnhealthyUntil.set(base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
         if (safeToRetry && index + 1 < attempts.length) continue;
       } else {
@@ -185,7 +167,7 @@ async function fetchWebApi(
   }
   if (idempotentActivation && activationTimeouts === attempts.length && attempts.length > 0) {
     throw new Error(
-      'The WEB services passed their health checks, but none returned a licence activation confirmation within the response window. The activation may already have completed. Tap Activate again to safely retrieve the same activation result.'
+      'The activation confirmation is taking longer than expected. The server may still have completed it. Retry the same activation; the same activation ID will be reused so it will not consume another activation.'
     );
   }
   throw lastError instanceof Error ? lastError : new Error('All WEB services are unavailable.');
@@ -194,7 +176,7 @@ async function fetchWebApi(
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
 const REFRESH_TOKEN_KEY = 'gold_mobile_refresh_token';
 
-const REQUEST_TIMEOUT_MS = 50000; // 8s parallel health probes + 3 x 12s independent WEB activation attempts + response margin.
+const REQUEST_TIMEOUT_MS = 50000; // Allows ordered 12s idempotent WEB attempts plus response margin.
 const TOKEN_EXPIRY_MARGIN_SECONDS = 30;
 
 const activeRequests = new Set<AbortController>();
