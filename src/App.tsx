@@ -691,6 +691,7 @@ export default function App() {
     const [liveRiskAcknowledged, setLiveRiskAcknowledged] = useState(false);
     const [credentials, setCredentials] = useState<Credentials>(DEFAULT_CREDENTIALS);
     const loadingRef = useRef(false);
+    const lastLoadErrorRef = useRef('');
     const initialRoutePendingRef = useRef(false);
     const selected = useMemo(() => accounts.find(a => String(a.id) === String(selectedId)) || accounts[0] || null, [accounts, selectedId]);
     const hasEntitlement = Boolean(entitlement?.active && licenseUnlocked);
@@ -750,14 +751,22 @@ export default function App() {
         // If a periodic poll is already running, wait briefly for it instead of
         // making the manual Refresh action fail with a misleading message.
         if (loadingRef.current) {
-            for (let attempt = 0; attempt < 50 && loadingRef.current; attempt += 1)
+            // A background poll may already be fetching the same data. Wait for
+            // it to finish, then perform this requested refresh instead of
+            // failing after an arbitrary five-second window.
+            for (let attempt = 0; attempt < 300 && loadingRef.current; attempt += 1)
                 await new Promise<void>(resolve => window.setTimeout(resolve, 100));
-            if (loadingRef.current)
+            if (loadingRef.current) {
+                const message = 'The previous account refresh is still running. Please try Refresh again in a moment.';
+                lastLoadErrorRef.current = message;
+                setError(message);
                 return false;
+            }
         }
         loadingRef.current = true;
         setLoading(true);
         setError('');
+        lastLoadErrorRef.current = '';
         try {
             const [accountResult, licenceResult] = await Promise.allSettled([api<any>('/api/accounts'), api<Entitlement>('/api/licences/status')]);
             if (accountResult.status === 'rejected')
@@ -775,7 +784,10 @@ export default function App() {
                     initialRoutePendingRef.current = false;
                     routeFromAccounts(rows, entitlement, true, true);
                 }
-                return false;
+                // The account list did refresh successfully. Keep the licence
+                // service warning visible, but do not label the whole refresh
+                // as failed solely because the secondary status endpoint failed.
+                return true;
             }
             const status = licenceResult.value;
             setLicenceStatusUnavailable(false);
@@ -793,7 +805,9 @@ export default function App() {
             return true;
         }
         catch (e) {
-            setError(getError(e));
+            const message = getError(e);
+            lastLoadErrorRef.current = message;
+            setError(message);
             return false;
         }
         finally {
@@ -1127,10 +1141,12 @@ export default function App() {
         setAuthenticated(false);
         initialRoutePendingRef.current = false;
     };
-    const refresh = () => run('refresh', async () => { const ok = await loadData(true); if (ok)
+    const refresh = () => run('refresh', async () => {
+        const ok = await loadData(true);
+        if (!ok)
+            throw new Error(lastLoadErrorRef.current || 'Account information could not be refreshed. Please try again.');
         say('Information refreshed.', true);
-    else
-        say('Refresh could not complete. Please try again.', false); });
+    });
     if (checking)
         return <div className="loading-screen"><Loader2 className="spin"/>Loading GOLD MOBILE EA...</div>;
     if (!authenticated)
