@@ -295,16 +295,6 @@ def init_db():
                 revoked_by TEXT
             )
         """)
-        # Internal system entitlement for automatic WIX installation registration.
-        # This is not a customer-facing licence: no key is issued or entered.
-        auto_key_hash = hashlib.sha256(b"WIX_INTERNAL_AUTOMATIC_OWNER_ACCESS_V1").hexdigest()
-        con.execute("""
-            INSERT INTO wix_license_keys
-            (license_id,key_hash,key_prefix,customer_email,status,expires_at,max_accounts,notes,created_at,created_by)
-            VALUES('wix-auto-owner-access',%s,'AUTO','', 'active',NULL,100,
-                   'Internal entitlement used only by automatic WIX installation authorization; not customer-facing.',%s,'system:auto-access')
-            ON CONFLICT (license_id) DO NOTHING
-        """, (auto_key_hash, time.time()))
         con.execute("CREATE INDEX IF NOT EXISTS ix_wix_licenses_status ON wix_license_keys(status, expires_at)")
         con.execute("""
             CREATE TABLE IF NOT EXISTS wix_installations (
@@ -2252,11 +2242,12 @@ def create_app():
 
     @app.post("/api/wix/ea/authorize")
     def wix_ea_authorize():
-        # Public MT5 endpoint: installations register automatically without a
-        # customer-entered key. Owner block state is enforced per installation.
+        # This endpoint is public to MT5, but a random caller cannot register:
+        # a pre-issued, high-entropy WIX license key is mandatory.
         if not rate_limit("wix-authorize:" + (request.remote_addr or "unknown"), 60, 60):
             return wix_public_result(False, "rate_limited")
         data = request.get_json(silent=True) or {}
+        license_key = str(data.get("license_key", "")).strip()
         try:
             login = int(data.get("login", 0))
             magic = int(data.get("magic", 9924102))
@@ -2275,20 +2266,18 @@ def create_app():
             open_positions_count = None if raw_positions in (None, "") else max(0, min(int(raw_positions), 10000))
         except (TypeError, ValueError):
             return wix_public_result(False, "invalid_open_positions_count")
-        if login <= 0 or not server or not machine_identity:
-            return wix_public_result(False, "invalid_installation_or_account_identity")
+        if not (16 <= len(license_key) <= 256) or login <= 0 or not server:
+            return wix_public_result(False, "invalid_license_or_account_identity")
 
-        terminal_fingerprint = hashlib.sha256(machine_identity.encode("utf-8")).hexdigest()
+        key_hash = hashlib.sha256(license_key.encode("utf-8")).hexdigest()
+        terminal_fingerprint = hashlib.sha256(machine_identity.encode("utf-8")).hexdigest() if machine_identity else ""
         now = time.time()
         with db() as con:
-            # One internal system entitlement backs automatic registration.
-            # It is never exposed as a customer key and is not individually
-            # activated, renewed, revoked or entered by WIX customers.
             license_row = con.execute(
-                "SELECT * FROM wix_license_keys WHERE license_id='wix-auto-owner-access' FOR UPDATE"
+                "SELECT * FROM wix_license_keys WHERE key_hash=%s FOR UPDATE", (key_hash,)
             ).fetchone()
-            if not license_row or license_row["status"] != "active":
-                return wix_public_result(False, "wix_owner_access_service_unavailable")
+            if not license_row:
+                return wix_public_result(False, "license_invalid_or_expired")
 
             # Resolve an existing installation even when its licence has been
             # revoked/expired. This keeps its heartbeat visible to the owner while
@@ -2321,8 +2310,8 @@ def create_app():
                     return wix_public_result(False, reason, existing["installation_id"], False)
                 return wix_public_result(False, reason)
 
-            # Automatic WIX registration is bounded by the internal service
-            # entitlement's account ceiling, not by customer-issued keys.
+            # A WIX key is bound to the configured number of distinct MT5
+            # accounts, not the number of computers on which the EA is installed.
             if not existing:
                 count_row = con.execute(
                     "SELECT COUNT(DISTINCT (mt5_login, broker_server)) AS n FROM wix_installations WHERE license_id=%s",
