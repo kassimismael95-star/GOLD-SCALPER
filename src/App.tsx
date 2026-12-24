@@ -697,11 +697,13 @@ export default function App() {
     const say = useCallback((text: string, ok = false) => { setNotice(text); setNoticeOk(ok); }, []);
     const routeFromAccounts = useCallback((rows: Account[], status?: Entitlement | null, statusUnavailable = false) => {
         const runningAccount = rows.find(isAccountRunning);
-        // A running account returns to the dashboard only when its existing
-        // entitlement is confirmed active, or when status is temporarily
-        // unreachable (in which case preserve the session but keep trading
-        // controls gated). A stopped/no-running account sees the licence gate.
-        if (runningAccount && (status?.active === true || statusUnavailable)) {
+        // A saved account or a requested START is never sufficient. Only a
+        // broker-confirmed running account AND a previously confirmed active
+        // entitlement may pass the gateway. During a temporary status outage,
+        // preserve that entitlement only if this session already confirmed it.
+        const previouslyConfirmedActive = statusUnavailable && entitlement?.active === true && licenseUnlocked;
+        const activeEntitlement = status?.active === true || previouslyConfirmedActive;
+        if (runningAccount && activeEntitlement) {
             setSelectedId(runningAccount.id);
             setPage('home');
         }
@@ -709,7 +711,7 @@ export default function App() {
             setSelectedId(runningAccount?.id ?? rows[0]?.id ?? null);
             setPage('activation');
         }
-    }, []);
+    }, [entitlement, licenseUnlocked]);
     const loadData = useCallback(async (): Promise<boolean> => {
         if (!authenticated || loadingRef.current)
             return false;
