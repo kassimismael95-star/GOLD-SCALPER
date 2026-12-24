@@ -856,51 +856,59 @@ export default function App() {
             setBusyAction('');
         }
     };
-    const navigateAfterEntitlement = async (status: Entitlement) => {
-        const result = await api<any>('/api/accounts');
-        const rows: Account[] = Array.isArray(result?.accounts) ? result.accounts.filter((a: Account) => a && !a.is_deleted) : [];
-        setAccounts(rows);
-        routeFromAccounts(rows, status, false);
-    };
     const activateLicense = () => run('license', async () => {
         const code = license.trim().toUpperCase();
         if (!code)
             throw new Error('Enter your license key.');
-        // One stable idempotency key per user submission; retry transient network
-        // failures without ever creating a second activation request.
+        // Keep one stable key until success. The WEB bridge and BOT share this
+        // idempotency key across their own service failover/retry attempts.
         if (!activationAttemptRef.current || activationAttemptRef.current.code !== code) {
             const id = (typeof crypto !== 'undefined' && crypto.randomUUID)
                 ? crypto.randomUUID().replace(/-/g, '') : `${Date.now()}_${Math.random().toString(36).slice(2, 18)}`;
             activationAttemptRef.current = { code, id };
         }
         const activationId = activationAttemptRef.current.id;
-        let result: any = null;
-        let lastError: unknown = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
-            try {
-                result = await api<any>('/api/licences/activate', 'POST', { code, activation_id: activationId });
-                lastError = null; break;
-            } catch (e) {
-                lastError = e;
-                const message = getError(e).toLowerCase();
-                const transient = /temporar|unavailable|timeout|network|fetch|502|503|504|429|connection/.test(message);
-                if (!transient || attempt >= 2) break;
-                await new Promise(resolve => window.setTimeout(resolve, 250 * (2 ** attempt)));
-            }
-        }
-        if (lastError) throw lastError;
+        const result = await api<any>('/api/licences/activate', 'POST', { code, activation_id: activationId });
         if (result?.active !== true)
-            throw new Error(result?.error || result?.message || 'The server did not confirm an active license.');
+            throw new Error(result?.error || result?.message || 'The server did not confirm an active licence.');
+
+        // The activation response itself is authoritative proof of success.
+        // Follow-up reads refresh dates/countdowns when available, but a slow
+        // status/accounts endpoint cannot reverse or hide the successful result.
+        const confirmedStatus = result as Entitlement;
+        setEntitlement(confirmedStatus);
+        setLicenceStatusUnavailable(true);
+        setLicenseUnlocked(true);
         setLicense('');
         activationAttemptRef.current = null;
-        // Read back the authoritative BOT status so trial expiry/cooldown timestamps
-        // and lifetime activation counts are displayed immediately after activation.
-        const authoritativeStatus = await api<Entitlement>('/api/licences/status');
-        setEntitlement(authoritativeStatus);
-        setLicenceStatusUnavailable(false);
-        setLicenseUnlocked(authoritativeStatus?.active === true);
-        await navigateAfterEntitlement(authoritativeStatus);
-        say(`License ${result.code || code} was accepted by the server.`, true);
+
+        // Finish the user interaction immediately from the successful activation
+        // response. Status/account refreshes run in the background and cannot keep
+        // the button spinning or replace success with a timeout message.
+        routeFromAccounts(accounts, confirmedStatus, false);
+        say(`Licence ${result.code || code} activated successfully.`, true);
+        void (async () => {
+            const [statusResult, accountResult] = await Promise.allSettled([
+                api<Entitlement>('/api/licences/status'),
+                api<any>('/api/accounts'),
+            ]);
+            const freshStatus = statusResult.status === 'fulfilled' && statusResult.value?.active === true
+                ? statusResult.value : confirmedStatus;
+            if (statusResult.status === 'fulfilled' && statusResult.value?.active === true) {
+                setEntitlement(statusResult.value);
+                setLicenceStatusUnavailable(false);
+            } else {
+                setLicenceStatusUnavailable(true);
+            }
+            if (accountResult.status === 'fulfilled') {
+                const rows: Account[] = Array.isArray(accountResult.value?.accounts)
+                    ? accountResult.value.accounts.filter((a: Account) => a && !a.is_deleted && a.id !== undefined) : [];
+                setAccounts(rows);
+                routeFromAccounts(rows, freshStatus, statusResult.status === 'rejected');
+            } else {
+                routeFromAccounts(accounts, freshStatus, true);
+            }
+        })();
     });
     const createAccount = () => run('account', async () => {
         if (!hasEntitlement)
