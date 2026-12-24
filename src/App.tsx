@@ -1147,12 +1147,12 @@ export default function App() {
         <div className="page-heading"><Plug /><h1>Account Activation</h1></div>
         {error && <Message text={error}/>}{notice && <Message text={notice} ok={noticeOk}/>}
         <div className={`panel license-panel ${hasEntitlement ? 'active' : ''}`}>
-          <div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h2>{hasEntitlement ? 'License Active' : 'Enter License Key'}</h2><p className="muted">{hasEntitlement ? `Your ${entitlement?.code || 'license'} is active.` : entitlement?.active ? `Your previous ${entitlement.code || 'licence'} is still active. Enter that same licence to pass the gateway for this visit.` : 'Enter your VIP key or trial key.'}</p></div></div>
+          <div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h2>{hasEntitlement ? 'License Active' : 'Enter License Key'}</h2><p className="muted">{hasEntitlement ? `Your ${entitlement?.code || 'license'} is active.` : 'Enter a license key to continue.'}</p></div></div>
           {hasEntitlement && <div className="license-meta"><span>STATUS</span><b>ACTIVE</b><span>LICENSE</span><b>{entitlement?.code || 'ACTIVE'}</b><span>EXPIRES</span><b>{formatTime(entitlement?.expires_at)}</b></div>}
           {entitlement?.active && entitlement?.code?.toUpperCase() === 'BOSSMODE01D' && entitlement?.trial_uses_remaining !== undefined && <div className="license-meta"><span>TRIAL USES REMAINING</span><b>{entitlement.trial_uses_remaining}</b></div>}
           {isTrialLicence && <div className="license-meta"><span>TRIAL TIME REMAINING</span><b>{entitlement?.active && secondsUntil(entitlement?.expires_at) > 0 ? countdown(secondsUntil(entitlement?.expires_at)) : 'EXPIRED'}</b><span>TRIAL ACTIVATIONS LEFT</span><b>{entitlement?.trial_uses_remaining ?? '—'}</b>{secondsUntil(entitlement?.trial_cooldown_until) > 0 && <><span>NEXT TRIAL AVAILABLE</span><b>{countdown(secondsUntil(entitlement?.trial_cooldown_until))}</b></>}</div>}
           {/* Always show the code field, including when another licence is active. */}
-          <Field label={hasEntitlement ? 'ENTER ANOTHER LICENSE KEY' : 'LICENSE KEY'} value={license} onChange={setLicense} placeholder="Enter your license key"/>
+          <Field label="LICENSE KEY" value={license} onChange={setLicense} placeholder="Enter your license key"/>
           <Button busy={busyAction === 'license'} disabled={Boolean(busyAction) || busyActionLockRef.current} onClick={() => void activateLicense()} icon={<KeyRound size={18}/>}>{busyAction === 'license' ? 'Activating… Please wait' : hasEntitlement ? 'Activate Another Licence' : 'Activate / Continue'}</Button>
           <p className="muted small">Your licence is verified by the server. Only authorized licence codes can be activated. Activating another code does not erase your trial history.</p>
         </div>
