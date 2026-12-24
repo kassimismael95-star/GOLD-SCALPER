@@ -43,6 +43,11 @@ MAX_REQUEST_BYTES = 65536
 MAX_RESPONSE_BYTES = 1048576
 MAX_IDENTIFIER_LENGTH = 200
 TELEMETRY_MAX_AGE_SECONDS = 20.0
+DEFAULT_BOT_API_URLS = (
+    "https://gold-trading-bot-1-15n5.onrender.com",
+    "https://gold-trading-bot-1h2n.onrender.com",
+    "https://gold-trading-bot-lrqo.onrender.com",
+)
 
 ALLOWED_ROLES = {"customer", "admin"}
 ALLOWED_METHODS = {"GET", "POST", "PUT", "DELETE"}
@@ -79,14 +84,15 @@ class BotBridge:
     has already committed the operation.
     """
 
-    def __init__(self, base_url=None, secret=None, timeout=15, urls=None):
+    def __init__(self, base_url=None, secret=None, timeout=7, urls=None):
         if urls is not None:
             raw_urls = urls
         elif base_url is not None:
             raw_urls = [base_url]
         else:
             configured = os.environ.get("BOT_API_URLS", "").strip()
-            raw_urls = configured.split(",") if configured else [os.environ.get("BOT_API_URL", "")]
+            legacy = os.environ.get("BOT_API_URL", "").strip()
+            raw_urls = (configured.split(",") if configured else ([legacy] if legacy else [])) + list(DEFAULT_BOT_API_URLS)
 
         if isinstance(raw_urls, str):
             raw_urls = raw_urls.split(",")
@@ -119,17 +125,18 @@ class BotBridge:
         try:
             timeout = int(timeout)
         except (TypeError, ValueError):
-            timeout = 15
-        self.timeout = max(3, min(timeout, 60))
+            timeout = 7
+        self.timeout = max(3, min(timeout, 20))
         try:
-            cooldown = int(os.environ.get("BOT_FAILOVER_COOLDOWN_SECONDS", "60"))
+            cooldown = int(os.environ.get("BOT_FAILOVER_COOLDOWN_SECONDS", "20"))
         except (TypeError, ValueError):
-            cooldown = 60
-        self.cooldown = max(15, min(cooldown, 900))
+            cooldown = 20
+        self.cooldown = max(5, min(cooldown, 300))
         self._opener = build_opener(_NoRedirectHandler())
         self._lock = threading.Lock()
         self._unhealthy_until = {}
         self._last_failure = {}
+        self._probe_cursor = 0
 
     @staticmethod
     def _validate_path(path):
@@ -175,10 +182,13 @@ class BotBridge:
         now = time.monotonic()
         with self._lock:
             healthy = [u for u in self.base_urls if self._unhealthy_until.get(u, 0) <= now]
-            cooling = [u for u in self.base_urls if u not in healthy]
-            # Primary-first. If every endpoint is in cooldown, probe the primary
-            # again rather than declaring the whole cluster permanently dead.
-            return healthy + (cooling[:1] if not healthy else [])
+            if healthy:
+                return healthy
+            # All endpoints are cooling: rotate probes across the entire pool.
+            # This allows a recovered secondary to be rediscovered promptly.
+            start = self._probe_cursor % len(self.base_urls)
+            self._probe_cursor = (self._probe_cursor + 1) % len(self.base_urls)
+            return self.base_urls[start:] + self.base_urls[:start]
 
     def _mark_healthy(self, url):
         with self._lock:
