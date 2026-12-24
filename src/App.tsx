@@ -561,11 +561,41 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
             } catch (e) { setError(getError(e)); }
             finally { setBusy(false); }
           };
+          const saveWixSettings = async (item: any) => {
+            const id = String(item?.installation_id || item?.id || item?.wix_installation_id || '').trim();
+            if (!id) { setError('This WIX record has no installation ID.'); return; }
+            const read = (suffix: string) => document.getElementById(`wix-${suffix}-${id}`) as HTMLInputElement | null;
+            const numberValue = (suffix: string, fallback: number) => {
+              const el = read(suffix); const value = Number(el?.value);
+              return Number.isFinite(value) ? value : fallback;
+            };
+            const settings = {
+              enable_trading: read('enable-trading')?.checked ?? true,
+              enable_buy: read('enable-buy')?.checked ?? true,
+              enable_sell: read('enable-sell')?.checked ?? true,
+              max_positions: numberValue('max-positions', 18),
+              cooldown_seconds: numberValue('cooldown', 3),
+              add_position_move_usd: numberValue('add-move', 0.15),
+              base_sl_usd: numberValue('base-sl', 2.0),
+              base_tp_usd: numberValue('base-tp', 2.2),
+            };
+            if (settings.max_positions < 1 || settings.max_positions > 18 || settings.cooldown_seconds < 0 || settings.cooldown_seconds > 60 || settings.add_position_move_usd < 0.01 || settings.add_position_move_usd > 10 || settings.base_sl_usd < 1.5 || settings.base_sl_usd > 3 || settings.base_tp_usd < 1.8 || settings.base_tp_usd > 3.5) {
+              setError('One or more remote settings are outside the allowed safe range.'); return;
+            }
+            if (!window.confirm(`Save remote settings for WIX installation ${id}? These settings affect future entries only. Existing positions continue to be managed.`)) return;
+            setBusy(true); setError(''); setSuccess('');
+            try {
+              await ownerAdminApi(`/api/admin/wix/installations/${encodeURIComponent(id)}/settings`, 'PATCH', { settings });
+              await load('wix', true);
+              setSuccess(`Remote settings saved for WIX installation ${id}. They will apply at its next authorization heartbeat.`);
+            } catch (e) { setError(getError(e)); }
+            finally { setBusy(false); }
+          };
           const onlineCount = wixRows.filter((item: any) => item?.online === true || item?.active === true || String(item?.connection_status || '').toUpperCase() === 'ONLINE').length;
           const blockedCount = wixRows.filter(blocked).length;
           const allowedCount = wixRows.length - blockedCount;
           return <div className="admin-panel">
-            <div className="row-between"><div><h3>WIX customer & installation control</h3><p className="muted">Automatic registration is enabled. When a customer attaches your compiled EA, it contacts your WEB server and is allowed automatically unless you have blocked that installation.</p></div><span className="admin-status-chip success">AUTO-ALLOW ON</span></div>
+            <div className="row-between"><div><h3>WIX customer & installation control</h3><p className="muted">Automatic keyless registration is enabled. Each compiled EA installation receives its own owner-controlled record. You can pause new entries, restore permission, and change supported remote settings per installation.</p></div><span className="admin-status-chip success">AUTO-ALLOW ON</span></div>
             <div className="admin-kpi-grid">{[['All installations', wixRows.length], ['Online now', onlineCount], ['Allowed', allowedCount], ['Access removed', blockedCount], ['Offline', wixRows.filter((item: any) => item?.online === false || String(item?.connection_status || '').toUpperCase() === 'OFFLINE').length]].map(([label,value]) => <div className="admin-kpi" key={String(label)}><span>{String(label)}</span><b>{adminText(value)}</b></div>)}</div>
             <div className="admin-warning">REMOVE ACCESS only prevents NEW WIX entries. It must not close existing trades or stop the EA's existing-position management. A disconnected computer receives the change when it next contacts the server.</div>
             <div className="admin-action-grid"><input value={wixSearch} onChange={e => setWixSearch(e.target.value)} placeholder="Search customer, computer, MT5 login, broker, installation ID or EA version"/><button className="btn outline" onClick={() => setWixSearch('')}>Clear search</button><button className="btn outline" disabled={busy} onClick={() => void load('wix')}>↻ Refresh installations</button></div>
@@ -578,7 +608,22 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
                 <div className="row-between"><div><b>{item?.computer_name || 'WIX EA installation'}</b><p className="muted small" style={{margin:'4px 0 0'}}>{customer}</p><p className="muted small" style={{margin:'3px 0 0'}}>Installation: {id}</p></div><span className={`admin-status-chip ${isBlocked ? 'failed' : isOnline ? 'success' : 'pending'}`}>{isBlocked ? 'ACCESS REMOVED' : isOnline ? 'ALLOWED · ONLINE' : 'ALLOWED · OFFLINE'}</span></div>
                 <div className="admin-kpi-grid">{[['MT5 login', item?.mt5_login || item?.login], ['Broker server', item?.broker_server || item?.server], ['Broker company', item?.broker_company], ['Operating system', item?.operating_system], ['Terminal fingerprint', item?.terminal_fingerprint_short || item?.terminal_fingerprint], ['Terminal path', item?.terminal_path], ['EA version', item?.ea_version || item?.version], ['Last heartbeat', item?.last_heartbeat || item?.last_seen], ['Heartbeat age (seconds)', item?.heartbeat_age_seconds], ['Last authorization', item?.last_auth_at], ['Authorization result', item?.last_auth_reason], ['New entries allowed', item?.entries_allowed], ['Open positions (reported)', item?.open_positions_count ?? item?.positions_count], ['Magic number', item?.magic_number], ['Symbol', item?.symbol], ['Block reason', item?.block_reason]].map(([label,value]) => <div className="admin-kpi" key={String(label)}><span>{String(label)}</span><b>{adminText(value)}</b></div>)}</div>
                 <p className="muted small">This is an installation-level WIX control. Removing access does not affect other computers, Gold Scalper AI, or existing-position management.</p>
-                <div className="admin-button-row"><button className={isBlocked ? 'btn primary' : 'btn danger'} disabled={busy || !item?.installation_id && !item?.id && !item?.wix_installation_id} onClick={() => void changeWixAccess(item, !isBlocked)}>{isBlocked ? 'Restore access — allow trading' : 'Remove access — stop new entries'}</button></div>
+                <div className="admin-button-row"><button className={isBlocked ? 'btn primary' : 'btn danger'} disabled={busy || !item?.installation_id && !item?.id && !item?.wix_installation_id} onClick={() => void changeWixAccess(item, !isBlocked)}>{isBlocked ? 'Allow new trades' : 'Pause new trades'}</button></div>
+                <details style={{marginTop:12}}>
+                  <summary style={{cursor:'pointer',fontWeight:700}}>Remote EA settings · version {item?.settings_version || 1}</summary>
+                  <p className="muted small">These controls are per installation. They change future entries only; the position manager remains active for existing trades.</p>
+                  <div className="admin-control-form">
+                    <label><input id={`wix-enable-trading-${id}`} type="checkbox" defaultChecked={item?.remote_settings?.enable_trading !== false}/> Enable new trading</label>
+                    <label><input id={`wix-enable-buy-${id}`} type="checkbox" defaultChecked={item?.remote_settings?.enable_buy !== false}/> Allow BUY entries</label>
+                    <label><input id={`wix-enable-sell-${id}`} type="checkbox" defaultChecked={item?.remote_settings?.enable_sell !== false}/> Allow SELL entries</label>
+                    <label>Maximum positions <input id={`wix-max-positions-${id}`} type="number" min="1" max="18" step="1" defaultValue={item?.remote_settings?.max_positions ?? 18}/></label>
+                    <label>Cooldown seconds <input id={`wix-cooldown-${id}`} type="number" min="0" max="60" step="0.1" defaultValue={item?.remote_settings?.cooldown_seconds ?? 3}/></label>
+                    <label>Add-position move (USD) <input id={`wix-add-move-${id}`} type="number" min="0.01" max="10" step="0.01" defaultValue={item?.remote_settings?.add_position_move_usd ?? 0.15}/></label>
+                    <label>Base stop loss (USD) <input id={`wix-base-sl-${id}`} type="number" min="1.5" max="3" step="0.05" defaultValue={item?.remote_settings?.base_sl_usd ?? 2}/></label>
+                    <label>Base take profit (USD) <input id={`wix-base-tp-${id}`} type="number" min="1.8" max="3.5" step="0.05" defaultValue={item?.remote_settings?.base_tp_usd ?? 2.2}/></label>
+                  </div>
+                  <button className="btn primary" style={{marginTop:12}} disabled={busy} onClick={() => void saveWixSettings(item)}>Save remote settings</button>
+                </details>
               </div>;
             })}</div>}
             <p className="muted small">Showing {filteredWixRows.length} of {wixRows.length} installations. The dashboard refreshes every 15 seconds. Customer names, computer details and open-position counts appear only when reported by the EA.</p>
