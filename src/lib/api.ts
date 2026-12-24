@@ -76,7 +76,20 @@ async function fetchWebApi(
   method: ApiMethod
 ): Promise<Response> {
   const candidates = orderedWebBases(method);
-  const safeToRetry = method === 'GET';
+  // Licence activation is the one mutation allowed to fail over. Its stable
+  // activation_id is persisted by the BOT as an idempotency key, so retrying
+  // the same payload against another WEB instance cannot consume another use.
+  let idempotentActivation = false;
+  if (method === 'POST' && endpoint === '/api/licences/activate' && typeof init.body === 'string') {
+    try {
+      const activationPayload = JSON.parse(init.body);
+      idempotentActivation = typeof activationPayload?.activation_id === 'string' &&
+        activationPayload.activation_id.length > 0 && typeof activationPayload?.code === 'string';
+    } catch {
+      idempotentActivation = false;
+    }
+  }
+  const safeToRetry = method === 'GET' || idempotentActivation;
   let lastError: unknown;
   const externalSignal = init.signal;
   const attempts = safeToRetry ? candidates : candidates.slice(0, 1);
@@ -90,7 +103,7 @@ async function fetchWebApi(
     const attemptTimeout = window.setTimeout(() => attemptController.abort(), WEB_ATTEMPT_TIMEOUT_MS);
     try {
       const response = await fetch(`${base}${endpoint}`, { ...init, signal: attemptController.signal });
-      if ([502, 503, 504].includes(response.status)) {
+      if ([500, 502, 503, 504].includes(response.status)) {
         webUnhealthyUntil.set(base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
         if (safeToRetry && index + 1 < attempts.length) continue;
       } else {
@@ -770,7 +783,9 @@ export async function api<T = unknown>(
         });
 
         throw new Error(
-          'The request timed out or was cancelled.'
+          endpoint === '/api/licences/activate'
+            ? 'Activation is taking longer than expected. Your licence will not be charged twice; tap Activate again to safely check the same request.'
+            : 'The service did not respond in time. Please try again.'
         );
       }
 
