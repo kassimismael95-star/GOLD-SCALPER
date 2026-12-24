@@ -662,14 +662,6 @@ export default function App() {
     const [clockNow, setClockNow] = useState(Date.now());
     const activationAttemptRef = useRef<{ code: string; id: string } | null>(null);
     const [licenseUnlocked, setLicenseUnlocked] = useState(false);
-    // Explicit activation lets the user enter the dashboard to start a bot. This
-    // exception is session-only; automatic entry on a fresh visit still requires
-    // at least one server-confirmed running MT5 account.
-    const [manualDashboardAccess, setManualDashboardAccess] = useState(false);
-    const manualDashboardAccessRef = useRef(false);
-    const pageRef = useRef<Page>('activation');
-    const entitlementRef = useRef<Entitlement | null>(null);
-    const licenseUnlockedRef = useRef(false);
     const [licenceStatusUnavailable, setLicenceStatusUnavailable] = useState(false);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
@@ -689,11 +681,6 @@ export default function App() {
     const loadingRef = useRef(false);
     const initialRoutePendingRef = useRef(false);
     const selected = useMemo(() => accounts.find(a => String(a.id) === String(selectedId)) || accounts[0] || null, [accounts, selectedId]);
-    pageRef.current = page;
-    manualDashboardAccessRef.current = manualDashboardAccess;
-    entitlementRef.current = entitlement;
-    licenseUnlockedRef.current = licenseUnlocked;
-    const anyAccountRunning = accounts.some(isAccountRunning);
     const hasEntitlement = Boolean(entitlement?.active && licenseUnlocked);
     const isTrialLicence = String(entitlement?.code || '').toUpperCase() === 'BOSSMODE01D';
     const secondsUntil = (value?: string | null) => value ? Math.max(0, Math.ceil((new Date(value).getTime() - clockNow) / 1000)) : 0;
@@ -711,24 +698,23 @@ export default function App() {
     }), [adminLicenceUsers]);
     const activeLicenceUserCount = licenceGroups.reduce((total, group) => total + group.activeCount, 0);
     const say = useCallback((text: string, ok = false) => { setNotice(text); setNoticeOk(ok); }, []);
-    const routeFromAccounts = useCallback((rows: Account[], status?: Entitlement | null) => {
+    const routeFromAccounts = useCallback((rows: Account[], status?: Entitlement | null, statusUnavailable = false) => {
         const runningAccount = rows.find(isAccountRunning);
         // A saved account or a requested START is never sufficient. Only a
-        // broker-confirmed running account AND an active entitlement may pass.
-        const activeEntitlement = status?.active === true;
+        // broker-confirmed running account AND a previously confirmed active
+        // entitlement may pass the gateway. During a temporary status outage,
+        // preserve that entitlement only if this session already confirmed it.
+        const previouslyConfirmedActive = statusUnavailable && entitlement?.active === true && licenseUnlocked;
+        const activeEntitlement = status?.active === true || previouslyConfirmedActive;
         if (runningAccount && activeEntitlement) {
-            manualDashboardAccessRef.current = false;
-            setManualDashboardAccess(false);
             setSelectedId(runningAccount.id);
             setPage('home');
         }
         else {
-            manualDashboardAccessRef.current = false;
-            setManualDashboardAccess(false);
             setSelectedId(runningAccount?.id ?? rows[0]?.id ?? null);
             setPage('activation');
         }
-    }, []);
+    }, [entitlement, licenseUnlocked]);
     const loadData = useCallback(async (): Promise<boolean> => {
         if (!authenticated || loadingRef.current)
             return false;
@@ -748,24 +734,9 @@ export default function App() {
                 // the last confirmed entitlement and show a service warning instead.
                 setLicenceStatusUnavailable(true);
                 setError(`Account information loaded, but license service is temporarily unavailable: ${getError(licenceResult.reason)}`);
-                const previouslyLicensedRunningAccount = entitlementRef.current?.active === true && licenseUnlockedRef.current
-                    ? rows.find(isAccountRunning) : undefined;
                 if (initialRoutePendingRef.current) {
                     initialRoutePendingRef.current = false;
-                    routeFromAccounts(rows, entitlementRef.current);
-                } else if (previouslyLicensedRunningAccount) {
-                    if (manualDashboardAccessRef.current) {
-                        manualDashboardAccessRef.current = false;
-                        setManualDashboardAccess(false);
-                    }
-                    if (pageRef.current === 'activation') {
-                        setSelectedId(previouslyLicensedRunningAccount.id);
-                        setPage('home');
-                    }
-                } else if (pageRef.current === 'home' && !manualDashboardAccessRef.current) {
-                    // Even if licence status is temporarily unavailable, zero
-                    // confirmed-running accounts means the gate must be shown.
-                    setPage('activation');
+                    routeFromAccounts(rows, entitlement, true);
                 }
                 return false;
             }
@@ -773,33 +744,9 @@ export default function App() {
             setLicenceStatusUnavailable(false);
             setEntitlement(status);
             setLicenseUnlocked(status?.active === true);
-            const runningAccount = status?.active === true ? rows.find(isAccountRunning) : undefined;
             if (initialRoutePendingRef.current) {
                 initialRoutePendingRef.current = false;
-                routeFromAccounts(rows, status);
-            }
-            else if (runningAccount) {
-                // A genuine runtime now proves the automatic gate condition.
-                // The temporary post-activation exception is no longer needed.
-                if (manualDashboardAccessRef.current) {
-                    manualDashboardAccessRef.current = false;
-                    setManualDashboardAccess(false);
-                }
-                if (pageRef.current === 'activation') {
-                    setSelectedId(runningAccount.id);
-                    setPage('home');
-                }
-            }
-            else if (pageRef.current === 'home' && (status?.active !== true || !manualDashboardAccessRef.current)) {
-                // An inactive entitlement always returns to the gate. With an
-                // active entitlement, the only temporary exception is the same
-                // visit immediately after the user explicitly activated it so
-                // they can start a bot. Once no runtime remains after that, gate.
-                if (status?.active !== true) {
-                    manualDashboardAccessRef.current = false;
-                    setManualDashboardAccess(false);
-                }
-                setPage('activation');
+                routeFromAccounts(rows, status, false);
             }
             return true;
         }
@@ -811,7 +758,7 @@ export default function App() {
             loadingRef.current = false;
             setLoading(false);
         }
-    }, [authenticated, routeFromAccounts]);
+    }, [authenticated, entitlement, routeFromAccounts]);
     useEffect(() => {
         let alive = true;
         (async () => {
@@ -922,36 +869,6 @@ export default function App() {
         const code = license.trim().toUpperCase();
         if (!code)
             throw new Error('Enter your license key.');
-        // The user must explicitly enter and submit the code while at the gate.
-        // If it matches the currently-active entitlement, restore that entitlement
-        // without inserting a second activation (especially important for trials).
-        let currentStatus: Entitlement | null = entitlement?.active === true ? entitlement : null;
-        if (!currentStatus) {
-            try { currentStatus = await api<Entitlement>('/api/licences/status'); }
-            catch { currentStatus = null; } // Activation itself remains available during a status-read outage.
-        }
-        if (currentStatus?.active === true && String(currentStatus.code || '').toUpperCase() === code) {
-            setEntitlement(currentStatus);
-            setLicenceStatusUnavailable(false);
-            setLicenseUnlocked(true);
-            setLicense('');
-            let rows: Account[] = accounts;
-            try {
-                const accountResult = await api<any>('/api/accounts');
-                rows = Array.isArray(accountResult?.accounts)
-                    ? accountResult.accounts.filter((a: Account) => a && !a.is_deleted && a.id !== undefined) : [];
-                setAccounts(rows);
-            } catch {
-                // The existing active licence can still be restored while the
-                // account-list endpoint recovers; the dashboard will refresh later.
-            }
-            setSelectedId(current => current !== null && rows.some(a => String(a.id) === String(current)) ? current : rows[0]?.id ?? null);
-            manualDashboardAccessRef.current = true;
-            setManualDashboardAccess(true);
-            setPage('home');
-            say(`Your existing ${code} licence was restored. No new activation was created.`, true);
-            return;
-        }
         // Keep one stable key until success. The WEB bridge and BOT share this
         // idempotency key across their own service failover/retry attempts.
         if (!activationAttemptRef.current || activationAttemptRef.current.code !== code) {
@@ -977,9 +894,7 @@ export default function App() {
         // Finish the user interaction immediately from the successful activation
         // response. Status/account refreshes run in the background and cannot keep
         // the button spinning or replace success with a timeout message.
-        manualDashboardAccessRef.current = true;
-        setManualDashboardAccess(true);
-        setPage('home');
+        routeFromAccounts(accounts, confirmedStatus, false);
         say(`Licence ${result.code || code} activated successfully.`, true);
         void (async () => {
             const [statusResult, accountResult] = await Promise.allSettled([
@@ -998,17 +913,9 @@ export default function App() {
                 const rows: Account[] = Array.isArray(accountResult.value?.accounts)
                     ? accountResult.value.accounts.filter((a: Account) => a && !a.is_deleted && a.id !== undefined) : [];
                 setAccounts(rows);
-                const confirmedRunning = freshStatus?.active === true ? rows.find(isAccountRunning) : undefined;
-                if (confirmedRunning) {
-                    manualDashboardAccessRef.current = false;
-                    setManualDashboardAccess(false);
-                    setSelectedId(confirmedRunning.id);
-                    setPage('home');
-                } else if (!manualDashboardAccessRef.current) {
-                    routeFromAccounts(rows, freshStatus);
-                }
-            } else if (!manualDashboardAccessRef.current) {
-                routeFromAccounts(accounts, freshStatus);
+                routeFromAccounts(rows, freshStatus, statusResult.status === 'rejected');
+            } else {
+                routeFromAccounts(accounts, freshStatus, true);
             }
         })();
     });
@@ -1084,25 +991,22 @@ export default function App() {
         await waitForCommand(accountId, commandId);
         await loadData();
         if (name === 'STOP') {
-            // Evaluate every saved account, not only the selected account.
+            // STOP must not force the user back to the licence gate immediately.
+            // Refresh authoritative runtime state and switch to another confirmed-running
+            // account if one exists. If none remain, keep this dashboard open for the
+            // current visit; the next full web entry/session restore will show activation.
             const fresh = await api<any>('/api/accounts');
-            const rows: Account[] = Array.isArray(fresh?.accounts) ? fresh.accounts.filter((a: Account) => a && !a.is_deleted && a.id !== undefined) : [];
+            const rows: Account[] = Array.isArray(fresh?.accounts) ? fresh.accounts.filter((a: Account) => a && !a.is_deleted) : [];
             setAccounts(rows);
             const otherRunning = rows.find(a => String(a.id) !== String(accountId) && isAccountRunning(a));
             if (otherRunning) {
-                manualDashboardAccessRef.current = false;
-                setManualDashboardAccess(false);
                 setSelectedId(otherRunning.id);
                 setPage('home');
-                say('STOP was confirmed. At least one other MT5 account is still running, so dashboard access remains available.', true);
             }
             else {
-                manualDashboardAccessRef.current = false;
-                setManualDashboardAccess(false);
                 setSelectedId(rows.find(a => String(a.id) === String(accountId))?.id ?? rows[0]?.id ?? null);
-                setPage('activation');
-                say('STOP was confirmed. No MT5 account is running now, so the licence gate is displayed.', true);
             }
+            say('STOP was confirmed. New entries are disabled; existing positions remain under position management. The licence gate will be checked the next time you enter the web.', true);
         }
         else if (name === 'START')
             say('START was confirmed by the BOT command service and connector.', true);
@@ -1117,8 +1021,6 @@ export default function App() {
         setAccounts([]);
         setEntitlement(null);
         setLicenseUnlocked(false);
-        manualDashboardAccessRef.current = false;
-        setManualDashboardAccess(false);
         setSelectedId(null);
         setPage('activation');
         setNotice('');
@@ -1130,8 +1032,6 @@ export default function App() {
         setAccounts([]);
         setEntitlement(null);
         setLicenseUnlocked(false);
-        manualDashboardAccessRef.current = false;
-        setManualDashboardAccess(false);
         setSelectedId(null);
         setNotice('');
         setError('');
@@ -1147,7 +1047,7 @@ export default function App() {
         return <div className="loading-screen"><Loader2 className="spin"/>Loading GOLD MOBILE EA...</div>;
     if (!authenticated)
         return <div className="app-frame"><Auth initialNotice={authNotice} onAuthed={() => { setAuthNotice(''); initialRoutePendingRef.current = true; setAuthenticated(true); setPage('activation'); }}/></div>;
-    if (page === 'admin') return <AdminPortal onClose={() => { window.history.pushState({}, '', '/'); setPage((hasEntitlement && anyAccountRunning) || manualDashboardAccessRef.current ? 'home' : 'activation'); }} onSignOut={() => void doLogout()}/>;
+    if (page === 'admin') return <AdminPortal onClose={() => { window.history.pushState({}, '', '/'); setPage('home'); }} onSignOut={() => void doLogout()}/>;
     const telemetry = selected?.telemetry;
     const connected = Boolean(telemetry?.connected_to_broker ?? telemetry?.mt5_connected);
     const entriesEnabled = Boolean(telemetry?.entries_enabled);
@@ -1172,15 +1072,16 @@ export default function App() {
     <main className="main-content">
       {page === 'activation' && <section className="stack">
         <div className="page-heading"><Plug /><h1>Account Activation</h1></div>
-        <p className="muted">No MT5 bot is currently confirmed running. Enter the licence you want to use and activate or restore it to continue.</p>
+        <p className="muted">Activate your license before connecting your MT5 account.</p>
         {error && <Message text={error}/>}{notice && <Message text={notice} ok={noticeOk}/>}
-        <div className="panel license-panel">
-          <div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h2>Enter License Key</h2><p className="muted">Enter your VIP key or trial key. If this is the same licence already active on your account, it will be restored without creating a duplicate activation.</p></div></div>
+        <div className={`panel license-panel ${hasEntitlement ? 'active' : ''}`}>
+          <div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h2>{hasEntitlement ? 'License Active' : 'Enter License Key'}</h2><p className="muted">{hasEntitlement ? `Your ${entitlement?.code || 'license'} is active.` : 'Enter your VIP key or trial key.'}</p></div></div>
+          {hasEntitlement && <div className="license-meta"><span>STATUS</span><b>ACTIVE</b><span>LICENSE</span><b>{entitlement?.code || 'ACTIVE'}</b><span>EXPIRES</span><b>{formatTime(entitlement?.expires_at)}</b></div>}
           {hasEntitlement && entitlement?.code?.toUpperCase() === 'BOSSMODE01D' && entitlement?.trial_uses_remaining !== undefined && <div className="license-meta"><span>TRIAL USES REMAINING</span><b>{entitlement.trial_uses_remaining}</b></div>}
           {isTrialLicence && <div className="license-meta"><span>TRIAL TIME REMAINING</span><b>{hasEntitlement && secondsUntil(entitlement?.expires_at) > 0 ? countdown(secondsUntil(entitlement?.expires_at)) : 'EXPIRED'}</b><span>TRIAL ACTIVATIONS LEFT</span><b>{entitlement?.trial_uses_remaining ?? '—'}</b>{secondsUntil(entitlement?.trial_cooldown_until) > 0 && <><span>NEXT TRIAL AVAILABLE</span><b>{countdown(secondsUntil(entitlement?.trial_cooldown_until))}</b></>}</div>}
           {/* Always show the code field, including when another licence is active. */}
-          <Field label="LICENSE KEY" value={license} onChange={setLicense} placeholder="Enter your license key" disabled={Boolean(busyAction) || busyActionLockRef.current}/>
-          <Button busy={busyAction === 'license'} disabled={Boolean(busyAction) || busyActionLockRef.current} onClick={() => void activateLicense()} icon={<KeyRound size={18}/>}>{busyAction === 'license' ? 'Activating… Please wait' : 'Activate / Continue'}</Button>
+          <Field label={hasEntitlement ? 'ENTER ANOTHER LICENSE KEY' : 'LICENSE KEY'} value={license} onChange={setLicense} placeholder="Enter your license key"/>
+          <Button busy={busyAction === 'license'} disabled={Boolean(busyAction) || busyActionLockRef.current} onClick={() => void activateLicense()} icon={<KeyRound size={18}/>}>{busyAction === 'license' ? 'Activating… Please wait' : hasEntitlement ? 'Activate Another Licence' : 'Activate / Continue'}</Button>
           <p className="muted small">Your licence is verified by the server. Only authorized licence codes can be activated. Activating another code does not erase your trial history.</p>
         </div>
         {hasEntitlement && <>
@@ -1188,6 +1089,7 @@ export default function App() {
           {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3>{accounts.map(a => <button type="button" key={a.id} className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onClick={() => setSelectedId(a.id)}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>)}<Button kind="outline" onClick={() => { const next = !showCreate; setShowCreate(next); if (next) { setAccountMode('demo'); setLiveRiskAcknowledged(false); setCredentials(DEFAULT_CREDENTIALS); } }}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
           {(!selected || showCreate) && renderAccountForm(selected ? 'Add MT5 Account' : 'Connect MT5 Account')}
           {selected && !showCreate && <div className="panel stack"><h3>Selected MT5 Account</h3><Info label="LOGIN ID" value={selected.login}/><Info label="SERVER" value={selected.server}/><Info label="SYMBOL" value={selected.symbol}/><Info label="MODE" value={selected.mode.toUpperCase()}/><Info label="CONNECTION" value={connected ? 'CONNECTED' : 'WAITING FOR MT5'}/><p className="muted small">The BOT API allows password updates on an existing account. To change the MT5 login, server or symbol, register the correct account separately.</p><Field label="NEW MT5 PASSWORD" value={credentials.password} onChange={v => updateCredential('password', v)} secret placeholder="Enter new password"/><Button kind="outline" busy={busyAction === 'credentials'} disabled={Boolean(busyAction)} onClick={() => void saveCredentials()}>Update MT5 Password</Button></div>}
+          <Button kind="outline" onClick={() => setPage('home')} icon={<House size={18}/>}>Open Dashboard</Button>
         </>}
       </section>}
       {page === 'home' && <section className="stack"><h1>Trading Dashboard</h1>
@@ -1203,9 +1105,9 @@ export default function App() {
       </section>}
       {page === 'settings' && <section className="stack"><h1>Settings</h1>{ownerAdminAuthorized && <div className="panel stack"><div className="row"><span className="icon-bubble"><ShieldCheck/></span><div><h3>OWNER ADMINISTRATION</h3><p className="muted small">Private control center for your GOLD SCALPER platform.</p></div></div><button type="button" className="btn primary" onClick={() => { window.history.pushState({}, '', '/admin'); setPage('admin'); }}><Settings size={18}/> USER ADMIN SETTINGS</button><OwnerMfaSetup/></div>}<div className="panel stack"><h3>ACCOUNT</h3><Info label="Email session" value="Authenticated"/><Info label="License" value={entitlement?.code || 'NONE'}/><Info label="License status" value={hasEntitlement ? 'ACTIVE' : 'INACTIVE'}/><Info label="Expiry" value={formatTime(entitlement?.expires_at)}/></div><PasswordChangeForm onChanged={handlePasswordChanged}/><div className="panel stack"><h3>MT5 ACCOUNT</h3><Info label="Login ID" value={selected?.login || '—'}/><Info label="Broker server" value={selected?.server || '—'}/><Info label="Mode" value={selected?.mode?.toUpperCase() || '—'}/></div>{false && ownerAdminAuthorized && connectors !== null && <div className="panel stack"><button type="button" className="btn outline" aria-expanded={adminUserSettingsOpen} onClick={() => setAdminUserSettingsOpen(v => !v)} style={{display:"flex",alignItems:"center",justifyContent:"space-between",width:"100%"}}><span style={{display:"flex",alignItems:"center",gap:10,fontWeight:850}}><Settings size={18}/><span style={{display:'inline-block',width:9,height:9,borderRadius:99,background:(activeConnectorCount > 0 || activeLicenceUserCount > 0) ? '#16a34a' : '#8b929c',boxShadow:(activeConnectorCount > 0 || activeLicenceUserCount > 0) ? '0 0 0 3px rgba(22,163,74,.14)' : 'none'}}/><span>ADMIN USER SETTINGS</span></span></button>{adminUserSettingsOpen && <><div className="panel stack"><h3>CONNECTORS</h3><button type="button" className="btn outline" onClick={() => { setConnectorsOpen(v => !v); void loadConnectors(); }}><Monitor size={18}/><span style={{fontWeight:800,color:activeConnectorCount ? '#16834a' : '#2369b5'}}>{activeConnectorCount ? 'ACTIVE' : 'INACTIVE'}</span><span> · {connectors.length} registered computer{connectors.length === 1 ? '' : 's'}</span></button>{connectorsOpen && <div className="stack">{connectors.length === 0 ? <p className="muted">No connector computers have registered yet.</p> : connectors.map(c => { const connectorIssue = c.info?.connector_issue; const displayConnectorLogs = connectorLogHistory[c.id]?.loaded ? connectorLogHistory[c.id].logs.map(row => `[${row.source}] ${row.content}`) : (c.info?.connector_logs || []); const activeAccountIssues = (c.info?.account_issues || []).filter(issue => issue.status === 'ACTIVE'); const inactiveReason = c.revoked ? 'This connector installation was revoked by the administrator.' : connectorIssue?.status === 'ACTIVE' ? `${connectorIssue.category || 'Connector error'}: ${connectorIssue.message || 'No diagnostic message supplied'}` : activeAccountIssues.length ? activeAccountIssues.map(issue => `${issue.account_login || issue.account_id || 'MT5 account'}: ${issue.category || 'connection error'} — ${issue.message || 'No diagnostic message supplied'}`).join(' | ') : c.last_seen == null ? 'The connector has registered, but the server has never received a successful heartbeat. The computer may be offline, the connector may not have started, or its network/API configuration may be incorrect.' : !c.active ? `No fresh heartbeat has reached the server for ${c.last_heartbeat_age_seconds == null ? 'an unknown period' : `${Math.floor(c.last_heartbeat_age_seconds)} seconds`}. The computer may be offline, Windows may be asleep, the connector may have stopped, or the network may be unavailable. ${connectorIssue?.message ? `Last reported diagnostic: ${connectorIssue.message}` : 'No more specific error was received before it went offline.'}` : ''; return <div className="subtle-card" key={c.id}><div className="row-between"><b>{c.hostname || 'Windows computer'}</b><span className={`pill ${c.active && !c.revoked ? 'pill-green' : ''}`}>{c.active && !c.revoked ? 'ACTIVE' : 'INACTIVE'}</span></div><Info label="COMPUTER / CONNECTOR ID" value={c.installation_id || c.id}/><Info label="CONNECTOR VERSION" value={c.version || 'Unknown'}/><Info label="LAST SUCCESSFUL RENDER HEARTBEAT" value={c.last_seen ? formatTime(new Date(c.last_seen * 1000).toISOString()) : 'Never received'}/><Info label="HEARTBEAT AGE" value={c.last_heartbeat_age_seconds == null ? 'Never received' : `${Math.floor(c.last_heartbeat_age_seconds)} seconds ago`}/><Info label="ASSIGNED ACCOUNTS" value={String(c.assigned_account_count ?? 0)}/>{(!c.active || c.revoked) && <div className="subtle-card" style={{borderColor:'#d69a32'}}><b style={{color:'#a96b12'}}>WHY THIS CONNECTOR IS INACTIVE</b><p className="small" style={{marginBottom:0}}>{inactiveReason}</p></div>}{connectorIssue && <div className="subtle-card"><div className="row-between"><b>{connectorIssue.status === 'ACTIVE' ? 'CONNECTOR CONNECTION ISSUE' : 'LAST CONNECTOR ISSUE'}</b><span className={`pill ${connectorIssue.status === 'RESOLVED' ? 'pill-green' : ''}`}>{connectorIssue.status || 'REPORTED'}</span></div><Info label="ERROR CATEGORY" value={connectorIssue.category || 'unknown'}/><Info label="EXACT DIAGNOSTIC" value={connectorIssue.message || 'No diagnostic message supplied'}/><Info label="FIRST REPORTED" value={connectorIssue.occurred_at ? formatTime(new Date(connectorIssue.occurred_at * 1000).toISOString()) : '—'}/>{connectorIssue.resolved_at && <Info label="RECOVERED" value={formatTime(new Date(connectorIssue.resolved_at * 1000).toISOString())}/>}</div>}{(c.info?.account_issues || []).map((issue, idx) => <div className="subtle-card" key={`${issue.account_id || issue.account_login || 'account'}-${idx}`}><div className="row-between"><b>{issue.status === 'RESOLVED' ? 'LAST MT5 ACCOUNT ISSUE' : 'MT5 ACCOUNT ISSUE'}</b><span className={`pill ${issue.status === 'RESOLVED' ? 'pill-green' : ''}`}>{issue.status || 'ACTIVE'}</span></div><Info label="ACCOUNT" value={`${issue.account_login || 'Unknown login'} · ${issue.broker_server || 'Unknown server'}`}/><Info label="ERROR CATEGORY" value={issue.category || 'unknown'}/><Info label="EXACT DIAGNOSTIC" value={issue.message || 'No diagnostic message supplied'}/><Info label="FIRST REPORTED" value={issue.occurred_at ? formatTime(new Date(issue.occurred_at * 1000).toISOString()) : '—'}/>{issue.resolved_at && <Info label="RECOVERED" value={formatTime(new Date(issue.resolved_at * 1000).toISOString())}/>}</div>)}<details className="subtle-card" style={{marginTop:10}}><summary style={{cursor:'pointer',fontWeight:850,display:'flex',alignItems:'center',justifyContent:'space-between',gap:8}}>CONNECTOR LOGS · {displayConnectorLogs.length} synced lines</summary><div style={{maxHeight:280,overflowY:'auto',marginTop:10,padding:8,borderRadius:8,background:'rgba(0,0,0,.16)'}}>{displayConnectorLogs.length ? <div style={{display:'grid',gap:6}}>{displayConnectorLogs.map((line, logIndex) => <div key={`${c.id}-log-${logIndex}`} style={{fontFamily:'ui-monospace,SFMono-Regular,monospace',fontSize:11,lineHeight:1.45,whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{line}</div>)}</div> : <p className="small" style={{margin:0}}>No remote logs have arrived yet. The connector must complete a successful Render heartbeat before its local logs can be uploaded. On Windows, open the Gold Scalper AI notification-area icon and choose “Open connector logs”.</p>}</div>{c.info?.connector_logs_generated_at ? <p className="muted" style={{fontSize:11,margin:'6px 0 0'}}>Log snapshot: {formatTime(new Date(c.info.connector_logs_generated_at * 1000).toISOString())}</p> : null}</details><button type="button" className="btn outline" disabled={Boolean(connectorLogHistory[c.id]?.loading) || (connectorLogHistory[c.id]?.loaded && connectorLogHistory[c.id]?.before == null)} onClick={() => void loadConnectorLogHistory(c.id)}>{connectorLogHistory[c.id]?.loading ? 'Loading logs…' : connectorLogHistory[c.id]?.loaded ? (connectorLogHistory[c.id]?.before == null ? 'All retained logs loaded' : 'Load older logs') : 'Load full replicated log history'}</button>{(c.assigned_accounts || []).map(a => <div className="subtle-card" key={a.account_id}><Info label="CUSTOMER USER ID" value={a.user_id}/><Info label="MT5 ACCOUNT" value={`${a.broker || 'MT5'} · ${a.login} · ${a.mode?.toUpperCase()}`}/><Info label="BROKER SERVER" value={a.server}/></div>)}</div>; })}</div>}</div><div className="panel stack"><h3>LICENSE USERS</h3><button type="button" className="btn outline" onClick={() => { setLicenceUsersOpen(v => !v); void loadConnectors(); }}><span style={{fontWeight:800,color:activeLicenceUserCount ? '#16834a' : '#14a9c7'}}>LICENSE USERS</span><span> · {activeLicenceUserCount} active user{activeLicenceUserCount === 1 ? '' : 's'}</span></button>{licenceUsersOpen && <div className="stack">{licenceGroups.map(group => <div className="subtle-card" key={group.code}><button type="button" className="btn outline" onClick={() => setExpandedLicenceCode(current => current === group.code ? null : group.code)}><span style={{fontWeight:800,color:group.activeCount ? '#16834a' : '#14a9c7'}}>{group.code}</span><span> · {group.activeCount} active / {group.users.length} registered</span></button>{expandedLicenceCode === group.code && <div className="stack" style={{marginTop:10}}>{group.users.length === 0 ? <p className="muted">No users have activated this licence yet.</p> : group.users.map(user => <div className="subtle-card" key={`${group.code}-${user.user_id}`}><div className="row-between"><b>{user.user_email || 'SIGN-IN EMAIL NOT AVAILABLE'}</b><span className={`pill ${user.active ? 'pill-green' : ''}`}>{user.active ? 'ACTIVE' : user.status || 'INACTIVE'}</span></div><Info label="SIGN-IN EMAIL" value={user.user_email || 'Not supplied by the trusted WEB sign-in identity yet'}/><Info label="ACCOUNT USER ID" value={user.user_id}/><Info label="LICENSE" value={group.code}/><Info label="ACTIVATED" value={user.activated_at ? formatTime(new Date(user.activated_at * 1000).toISOString()) : '—'}/><Info label="EXPIRES" value={user.expires_at ? formatTime(new Date(user.expires_at * 1000).toISOString()) : 'Never'}/><div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="outline" busy={busyAction === `licence-user-${user.user_id}-${group.code}`} disabled={Boolean(busyAction) || user.active} onClick={() => void setLicenceUserAccess(user.user_id, group.code, true)}>Allow this user</Button><Button kind="outline" busy={busyAction === `licence-user-${user.user_id}-${group.code}`} disabled={Boolean(busyAction) || !user.active} onClick={() => { if (window.confirm(`Restrict ${user.user_email || user.user_id} from using ${group.code}? Other users of this licence will not be affected.`)) void setLicenceUserAccess(user.user_id, group.code, false); }}>Restrict access</Button></div></div>)}</div>}</div>)}</div>}</div></>}</div>}<Button kind="outline" busy={busyAction === 'logout'} disabled={Boolean(busyAction)} onClick={() => void doLogout()} icon={<LogOut size={18}/>}>Sign Out</Button>{notice && <Message text={notice} ok={noticeOk}/>}</section>}
     </main>
-    <nav className="bottom-nav"><button className={page === 'home' ? 'active' : ''} onClick={() => { if ((hasEntitlement && anyAccountRunning) || manualDashboardAccessRef.current)
+    <nav className="bottom-nav"><button className={page === 'home' ? 'active' : ''} onClick={() => { if (selected && isAccountRunning(selected))
         setPage('home');
     else
-        setPage('activation'); }}><House /><span>Home</span></button><button className={page === 'activation' ? 'active' : ''} onClick={() => { manualDashboardAccessRef.current = false; setManualDashboardAccess(false); setPage('activation'); }}><Plug /><span>Activation</span></button><button className={page === 'settings' ? 'active' : ''} onClick={() => setPage('settings')}><Settings /><span>Settings</span></button><div className="nav-brand">GOLD MOBILE EA</div></nav>
+        setPage('activation'); }}><House /><span>Home</span></button><button className={page === 'activation' ? 'active' : ''} onClick={() => setPage('activation')}><Plug /><span>Activation</span></button><button className={page === 'settings' ? 'active' : ''} onClick={() => setPage('settings')}><Settings /><span>Settings</span></button><div className="nav-brand">GOLD MOBILE EA</div></nav>
   </div>;
 }
