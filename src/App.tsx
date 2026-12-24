@@ -693,6 +693,38 @@ export default function App() {
     const loadingRef = useRef(false);
     const lastLoadErrorRef = useRef('');
     const initialRoutePendingRef = useRef(false);
+    // Preserve the exact last screen for short absences. Only absences of
+    // ten minutes or longer trigger the existing account/licence re-entry rule.
+    const UI_RESUME_KEY = 'gold_mobile_ea_ui_resume_v1';
+    const UI_RESUME_LIMIT_MS = 10 * 60 * 1000;
+    type UiResumeSnapshot = { page: Page; selectedId: string | number | null; licenseUnlocked: boolean; awayAt: number };
+    const resumeCandidateRef = useRef<UiResumeSnapshot | null | undefined>(undefined);
+    if (resumeCandidateRef.current === undefined) {
+        resumeCandidateRef.current = null;
+        try {
+            const raw = window.localStorage.getItem(UI_RESUME_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw) as Partial<UiResumeSnapshot>;
+                const age = Date.now() - Number(parsed.awayAt);
+                const validPage = ['activation', 'home', 'settings', 'admin'].includes(String(parsed.page));
+                if (validPage && Number.isFinite(age) && age >= 0 && age < UI_RESUME_LIMIT_MS) {
+                    resumeCandidateRef.current = {
+                        page: parsed.page as Page,
+                        selectedId: parsed.selectedId ?? null,
+                        licenseUnlocked: parsed.licenseUnlocked === true,
+                        awayAt: Number(parsed.awayAt),
+                    };
+                } else {
+                    window.localStorage.removeItem(UI_RESUME_KEY);
+                }
+            }
+        } catch {
+            resumeCandidateRef.current = null;
+        }
+    }
+    const awayAtRef = useRef<number | null>(null);
+    const currentUiRef = useRef<{ page: Page; selectedId: string | number | null; licenseUnlocked: boolean }>({ page, selectedId, licenseUnlocked });
+    currentUiRef.current = { page, selectedId, licenseUnlocked };
     const selected = useMemo(() => accounts.find(a => String(a.id) === String(selectedId)) || accounts[0] || null, [accounts, selectedId]);
     const hasEntitlement = Boolean(entitlement?.active && licenseUnlocked);
     const isTrialLicence = String(entitlement?.code || '').toUpperCase() === 'BOSSMODE01D';
@@ -821,8 +853,25 @@ export default function App() {
             try {
                 const valid = await restoreSession();
                 if (alive) {
-                    if (valid)
-                        initialRoutePendingRef.current = true;
+                    if (valid) {
+                        const resume = resumeCandidateRef.current;
+                        const resumeAge = resume ? Date.now() - resume.awayAt : Number.POSITIVE_INFINITY;
+                        if (resume && resumeAge >= 0 && resumeAge < UI_RESUME_LIMIT_MS) {
+                            // Short absence: restore the previous screen exactly;
+                            // do not run the ten-minute licence-gateway decision.
+                            initialRoutePendingRef.current = false;
+                            setPage(resume.page);
+                            setSelectedId(resume.selectedId);
+                            setLicenseUnlocked(resume.licenseUnlocked);
+                        } else {
+                            initialRoutePendingRef.current = true;
+                        }
+                        resumeCandidateRef.current = null;
+                        try { window.localStorage.removeItem(UI_RESUME_KEY); } catch { /* storage may be unavailable */ }
+                    } else {
+                        resumeCandidateRef.current = null;
+                        try { window.localStorage.removeItem(UI_RESUME_KEY); } catch { /* storage may be unavailable */ }
+                    }
                     setAuthenticated(valid);
                 }
             }
@@ -883,31 +932,57 @@ export default function App() {
         const interval = window.setInterval(() => { void loadData(); if (ownerAdminAuthorized) void loadConnectors(); }, 15000);
         return () => window.clearInterval(interval);
     }, [authenticated, ownerAdminAuthorized, loadData, loadConnectors]);
-    // A return check is triggered only after the document was actually hidden
-    // or the page was left. Ordinary focus changes (for example, closing a
-    // browser dialog) must not unexpectedly send an active user to the gate.
-    // Authentication tokens and the saved sign-in session are never cleared.
+    // A short absence (under ten minutes) restores the exact last screen.
+    // At ten minutes or longer, run the established account-based gateway
+    // decision: any running account opens the dashboard; none opens activation.
+    // This never clears authentication or changes the server-side licence.
     const wasAwayRef = useRef(false);
     const returnCheckTimerRef = useRef<number | null>(null);
     useEffect(() => {
         if (!authenticated)
             return;
+        const persistLastScreen = (awayAt: number) => {
+            const snapshot = currentUiRef.current;
+            const record: UiResumeSnapshot = {
+                page: snapshot.page,
+                selectedId: snapshot.selectedId,
+                licenseUnlocked: snapshot.licenseUnlocked,
+                awayAt,
+            };
+            try { window.localStorage.setItem(UI_RESUME_KEY, JSON.stringify(record)); } catch { /* storage may be unavailable */ }
+        };
         const markAway = () => {
+            if (wasAwayRef.current)
+                return;
             wasAwayRef.current = true;
+            awayAtRef.current = Date.now();
+            persistLastScreen(awayAtRef.current);
         };
         const reconcileOnReturn = () => {
             if (!wasAwayRef.current)
                 return;
             wasAwayRef.current = false;
-            initialRoutePendingRef.current = true;
+            const awayAt = awayAtRef.current ?? Date.now();
+            const awayDuration = Math.max(0, Date.now() - awayAt);
+            awayAtRef.current = null;
             if (returnCheckTimerRef.current !== null)
                 window.clearTimeout(returnCheckTimerRef.current);
-            returnCheckTimerRef.current = window.setTimeout(() => {
-                returnCheckTimerRef.current = null;
-                // If a periodic refresh is already in flight, loadData leaves
-                // the pending route check set; the next refresh will complete it.
-                void loadData();
-            }, 250);
+            if (awayDuration >= UI_RESUME_LIMIT_MS) {
+                initialRoutePendingRef.current = true;
+                returnCheckTimerRef.current = window.setTimeout(() => {
+                    returnCheckTimerRef.current = null;
+                    // The existing route check applies only after ten minutes away.
+                    void loadData();
+                }, 250);
+            } else {
+                // Keep the current page and selection for brief app switches.
+                // Refresh account data without changing the current route.
+                try { window.localStorage.removeItem(UI_RESUME_KEY); } catch { /* storage may be unavailable */ }
+                returnCheckTimerRef.current = window.setTimeout(() => {
+                    returnCheckTimerRef.current = null;
+                    void loadData(false);
+                }, 250);
+            }
         };
         const onVisibilityChange = () => {
             if (document.visibilityState === 'hidden')
@@ -1119,6 +1194,8 @@ export default function App() {
     });
     const doLogout = () => run('logout', async () => {
         await logout();
+        try { window.localStorage.removeItem(UI_RESUME_KEY); } catch { /* storage may be unavailable */ }
+        resumeCandidateRef.current = null;
         setAuthenticated(false);
         setAccounts([]);
         setEntitlement(null);
