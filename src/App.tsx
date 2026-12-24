@@ -84,15 +84,22 @@ const formatTime = (value?: string | null): string => {
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
 };
 const getError = (e: unknown): string => e instanceof Error ? e.message : 'Something went wrong. Please try again.';
-// A requested START or enabled-entry flag is not proof that the trading engine is
-// running. Only accept the server-computed runtime confirmation, which requires a
-// fresh broker-connected snapshot, broker reconciliation and engine_state=RUNNING.
+// The web app's Start/Stop controls are driven by the account's persisted
+// desired/actual bot state. Do not gate the UI on terminal runtime telemetry:
+// once START has been accepted and the account state is RUNNING, Stop replaces
+// Start and this account is eligible to reopen the dashboard on a later visit.
 const isAccountRunning = (a: Account): boolean => {
-    // A server-confirmed RUNNING state is required. Explicitly stale telemetry
-    // must never reopen the dashboard, even if an older confirmation remains.
-    if (a.runtime_fresh === false || a.telemetry?.runtime_fresh === false)
-        return false;
-    return a.runtime_confirmed === true || a.telemetry?.runtime_confirmed === true;
+    const normalize = (value: unknown): string => String(value ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+    const desired = normalize(a.desired_state);
+    const actual = normalize(a.actual_state);
+    const runningStates = new Set(['RUNNING', 'START', 'STARTED', 'ACTIVE', 'ON', 'ENABLED']);
+    const stoppedStates = new Set(['STOPPED', 'STOP', 'STOPPED_BY_USER', 'INACTIVE', 'OFF', 'DISABLED']);
+
+    // An explicit persisted STOP request wins over an older actual-state value.
+    if (stoppedStates.has(desired)) return false;
+    if (runningStates.has(desired)) return true;
+    if (stoppedStates.has(actual)) return false;
+    return runningStates.has(actual);
 };
 function BrandMark() {
     return <span className="brand-icon" aria-label="GOLD MOBILE EA logo"><svg viewBox="0 0 48 48" role="img" aria-hidden="true" width="30" height="30" fill="none"><path d="M24 3.5 43 14.25v19.5L24 44.5 5 33.75v-19.5L24 3.5Z" fill="#123F68" stroke="#E6BD62" strokeWidth="2"/><path d="m13 29 7-10 5 6 4-5 6 9" stroke="#FFE3A0" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/><path d="M13 34h22" stroke="#FFE3A0" strokeWidth="2.5" strokeLinecap="round"/><path d="m20 19 4-5 4 5" stroke="#E6BD62" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/></svg></span>;
@@ -737,9 +744,17 @@ export default function App() {
         setSelectedId(rows[0]?.id ?? null);
         setPage('activation');
     }, [entitlement, licenseUnlocked]);
-    const loadData = useCallback(async (): Promise<boolean> => {
-        if (!authenticated || loadingRef.current)
+    const loadData = useCallback(async (routeCheck = false): Promise<boolean> => {
+        if (!authenticated)
             return false;
+        // If a periodic poll is already running, wait briefly for it instead of
+        // making the manual Refresh action fail with a misleading message.
+        if (loadingRef.current) {
+            for (let attempt = 0; attempt < 50 && loadingRef.current; attempt += 1)
+                await new Promise<void>(resolve => window.setTimeout(resolve, 100));
+            if (loadingRef.current)
+                return false;
+        }
         loadingRef.current = true;
         setLoading(true);
         setError('');
@@ -756,7 +771,7 @@ export default function App() {
                 // the last confirmed entitlement and show a service warning instead.
                 setLicenceStatusUnavailable(true);
                 setError(`Account information loaded, but license service is temporarily unavailable: ${getError(licenceResult.reason)}`);
-                if (initialRoutePendingRef.current) {
+                if (initialRoutePendingRef.current || routeCheck) {
                     initialRoutePendingRef.current = false;
                     routeFromAccounts(rows, entitlement, true, true);
                 }
@@ -771,7 +786,7 @@ export default function App() {
             // remains the other way to unlock the current visit.
             if (status?.active !== true)
                 setLicenseUnlocked(false);
-            if (initialRoutePendingRef.current) {
+            if (initialRoutePendingRef.current || routeCheck) {
                 initialRoutePendingRef.current = false;
                 routeFromAccounts(rows, status, false, true);
             }
@@ -1112,10 +1127,10 @@ export default function App() {
         setAuthenticated(false);
         initialRoutePendingRef.current = false;
     };
-    const refresh = () => run('refresh', async () => { const ok = await loadData(); if (ok)
+    const refresh = () => run('refresh', async () => { const ok = await loadData(true); if (ok)
         say('Information refreshed.', true);
     else
-        say('Refresh was not completed. Check the error message.', false); });
+        say('Refresh could not complete. Please try again.', false); });
     if (checking)
         return <div className="loading-screen"><Loader2 className="spin"/>Loading GOLD MOBILE EA...</div>;
     if (!authenticated)
