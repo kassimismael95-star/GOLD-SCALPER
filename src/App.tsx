@@ -706,7 +706,8 @@ export default function App() {
     const routeFromAccounts = useCallback((
         rows: Account[],
         status?: Entitlement | null,
-        statusUnavailable = false
+        statusUnavailable = false,
+        entryCheck = false
     ) => {
         // The number of saved accounts is unrestricted. A single account with
         // fresh, server-confirmed RUNNING telemetry is enough to reopen the
@@ -726,10 +727,13 @@ export default function App() {
             return;
         }
 
-        // No account is running: show the existing licence gateway again.
-        // Do NOT clear the server-confirmed entitlement here. This preserves
-        // the user's normal automatic recognition of their last active licence;
-        // it is a display/access gate, not licence deactivation or reactivation.
+        // On a fresh visit or return check, no running account means the
+        // licence gateway must be shown again, even when the server still
+        // reports the previously activated licence as active. This only locks
+        // this visit's UI; it does not revoke or deactivate the server licence.
+        if (entryCheck)
+            setLicenseUnlocked(false);
+
         setSelectedId(rows[0]?.id ?? null);
         setPage('activation');
     }, [entitlement, licenseUnlocked]);
@@ -754,20 +758,22 @@ export default function App() {
                 setError(`Account information loaded, but license service is temporarily unavailable: ${getError(licenceResult.reason)}`);
                 if (initialRoutePendingRef.current) {
                     initialRoutePendingRef.current = false;
-                    routeFromAccounts(rows, entitlement, true);
+                    routeFromAccounts(rows, entitlement, true, true);
                 }
                 return false;
             }
             const status = licenceResult.value;
             setLicenceStatusUnavailable(false);
             setEntitlement(status);
-            // Mirror the existing server-confirmed licence status exactly.
-            // The gateway may be displayed while this remains true, so the
-            // previous licence is recognized without asking for its key again.
-            setLicenseUnlocked(status?.active === true);
+            // An active server entitlement alone must NOT unlock this visit.
+            // A returning user passes automatically only when a saved account
+            // has fresh, server-confirmed RUNNING telemetry. Manual activation
+            // remains the other way to unlock the current visit.
+            if (status?.active !== true)
+                setLicenseUnlocked(false);
             if (initialRoutePendingRef.current) {
                 initialRoutePendingRef.current = false;
-                routeFromAccounts(rows, status, false);
+                routeFromAccounts(rows, status, false, true);
             }
             return true;
         }
@@ -1139,7 +1145,6 @@ export default function App() {
     <main className="main-content">
       {page === 'activation' && <section className="stack">
         <div className="page-heading"><Plug /><h1>Account Activation</h1></div>
-        <p className="muted">Your sign-in is still saved. Continue through your licence gateway before using the saved MT5 accounts. If at least one account is already running, the dashboard opens automatically.</p>
         {error && <Message text={error}/>}{notice && <Message text={notice} ok={noticeOk}/>}
         <div className={`panel license-panel ${hasEntitlement ? 'active' : ''}`}>
           <div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h2>{hasEntitlement ? 'License Active' : 'Enter License Key'}</h2><p className="muted">{hasEntitlement ? `Your ${entitlement?.code || 'license'} is active.` : entitlement?.active ? `Your previous ${entitlement.code || 'licence'} is still active. Enter that same licence to pass the gateway for this visit.` : 'Enter your VIP key or trial key.'}</p></div></div>
