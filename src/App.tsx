@@ -698,15 +698,13 @@ export default function App() {
     }), [adminLicenceUsers]);
     const activeLicenceUserCount = licenceGroups.reduce((total, group) => total + group.activeCount, 0);
     const say = useCallback((text: string, ok = false) => { setNotice(text); setNoticeOk(ok); }, []);
-    const routeFromAccounts = useCallback((rows: Account[], status?: Entitlement | null, statusUnavailable = false) => {
+    const routeFromAccounts = useCallback((rows: Account[], status?: Entitlement | null) => {
+        // Automatic access requires BOTH a genuinely broker-confirmed running
+        // account and a currently confirmed active licence. Check every saved
+        // account; one running account is sufficient, but saved accounts,
+        // desired_state, and START requests are not runtime proof.
         const runningAccount = rows.find(isAccountRunning);
-        // A saved account or a requested START is never sufficient. Only a
-        // broker-confirmed running account AND a previously confirmed active
-        // entitlement may pass the gateway. During a temporary status outage,
-        // preserve that entitlement only if this session already confirmed it.
-        const previouslyConfirmedActive = statusUnavailable && entitlement?.active === true && licenseUnlocked;
-        const activeEntitlement = status?.active === true || previouslyConfirmedActive;
-        if (runningAccount && activeEntitlement) {
+        if (runningAccount && status?.active === true) {
             setSelectedId(runningAccount.id);
             setPage('home');
         }
@@ -714,7 +712,7 @@ export default function App() {
             setSelectedId(runningAccount?.id ?? rows[0]?.id ?? null);
             setPage('activation');
         }
-    }, [entitlement, licenseUnlocked]);
+    }, []);
     const loadData = useCallback(async (): Promise<boolean> => {
         if (!authenticated || loadingRef.current)
             return false;
@@ -730,13 +728,18 @@ export default function App() {
             setAccounts(rows);
             setSelectedId(current => current !== null && rows.some(a => String(a.id) === String(current)) ? current : rows[0]?.id ?? null);
             if (licenceResult.status === 'rejected') {
-                // A failed status lookup is not proof of expiry/revocation. Preserve
-                // the last confirmed entitlement and show a service warning instead.
+                // A failed status lookup cannot confirm current licence validity, so
+                // automatic dashboard access fails closed to the existing gate.
                 setLicenceStatusUnavailable(true);
                 setError(`Account information loaded, but license service is temporarily unavailable: ${getError(licenceResult.reason)}`);
                 if (initialRoutePendingRef.current) {
                     initialRoutePendingRef.current = false;
-                    routeFromAccounts(rows, entitlement, true);
+                    routeFromAccounts(rows, null);
+                }
+                else if (page === 'home') {
+                    // If the licence service cannot confirm access, do not keep
+                    // automatic dashboard access based only on an old browser state.
+                    routeFromAccounts(rows, null);
                 }
                 return false;
             }
@@ -746,7 +749,13 @@ export default function App() {
             setLicenseUnlocked(status?.active === true);
             if (initialRoutePendingRef.current) {
                 initialRoutePendingRef.current = false;
-                routeFromAccounts(rows, status, false);
+                routeFromAccounts(rows, status);
+            }
+            else if (page === 'home') {
+                // Re-check the dashboard on each refresh. If one account stops,
+                // another confirmed-running account can keep access; if none do,
+                // return to the existing licence activation panel.
+                routeFromAccounts(rows, status);
             }
             return true;
         }
@@ -758,7 +767,7 @@ export default function App() {
             loadingRef.current = false;
             setLoading(false);
         }
-    }, [authenticated, entitlement, routeFromAccounts]);
+    }, [authenticated, page, routeFromAccounts]);
     useEffect(() => {
         let alive = true;
         (async () => {
@@ -894,7 +903,7 @@ export default function App() {
         // Finish the user interaction immediately from the successful activation
         // response. Status/account refreshes run in the background and cannot keep
         // the button spinning or replace success with a timeout message.
-        routeFromAccounts(accounts, confirmedStatus, false);
+        routeFromAccounts(accounts, confirmedStatus);
         say(`Licence ${result.code || code} activated successfully.`, true);
         void (async () => {
             const [statusResult, accountResult] = await Promise.allSettled([
@@ -913,9 +922,9 @@ export default function App() {
                 const rows: Account[] = Array.isArray(accountResult.value?.accounts)
                     ? accountResult.value.accounts.filter((a: Account) => a && !a.is_deleted && a.id !== undefined) : [];
                 setAccounts(rows);
-                routeFromAccounts(rows, freshStatus, statusResult.status === 'rejected');
+                routeFromAccounts(rows, freshStatus);
             } else {
-                routeFromAccounts(accounts, freshStatus, true);
+                routeFromAccounts(accounts, freshStatus);
             }
         })();
     });
