@@ -56,8 +56,10 @@ function normalizeApiBase(value: string): string | null {
 
 const API_BASE_URLS = DEFAULT_WEB_API_URLS.map((url) => url.replace(/\/+$/, ''));
 const WEB_FAILURE_COOLDOWN_MS = 20000;
-const WEB_ATTEMPT_TIMEOUT_MS = 6000;
-const WEB_HEALTH_TIMEOUT_MS = 2500;
+const WEB_ATTEMPT_TIMEOUT_MS = 12000;
+// Render health checks include a database round-trip; allow a waking service
+// enough time to answer before classifying it as unhealthy.
+const WEB_HEALTH_TIMEOUT_MS = 8000;
 const webUnhealthyUntil = new Map<string, number>();
 let webProbeCursor = 0;
 function orderedWebBases(_method: ApiMethod): string[] {
@@ -117,6 +119,7 @@ async function fetchWebApi(
   const safeToRetry = method === 'GET' || idempotentActivation;
   if (idempotentActivation) candidates = [...API_BASE_URLS]; // Always health-check every WEB service, including those in cooldown.
   let lastError: unknown;
+  let activationTimeouts = 0;
   const externalSignal = init.signal;
   let attempts = safeToRetry ? candidates : candidates.slice(0, 1);
 
@@ -164,10 +167,14 @@ async function fetchWebApi(
     } catch (error) {
       lastError = error;
       if (externalSignal?.aborted) throw new DOMException('Request cancelled.', 'AbortError');
+      if (idempotentActivation && error instanceof Error && error.name === 'AbortError') {
+        activationTimeouts += 1;
+      }
       webUnhealthyUntil.set(base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
       diagnosticError('WEB_UPSTREAM_UNAVAILABLE', {
         endpoint, method, upstreamIndex: API_BASE_URLS.indexOf(base),
-        retryingSafeRead: safeToRetry && index + 1 < attempts.length,
+        retryingIdempotentRequest: safeToRetry && index + 1 < attempts.length,
+        activationAttemptTimedOut: idempotentActivation && error instanceof Error && error.name === 'AbortError',
         error: error instanceof Error ? error.message : 'Unknown network failure',
       });
       if (!safeToRetry || index + 1 >= attempts.length) throw error;
@@ -176,13 +183,18 @@ async function fetchWebApi(
       externalSignal?.removeEventListener('abort', abortFromParent);
     }
   }
+  if (idempotentActivation && activationTimeouts === attempts.length && attempts.length > 0) {
+    throw new Error(
+      'The WEB services passed their health checks, but none returned a licence activation confirmation within the response window. The activation may already have completed. Tap Activate again to safely retrieve the same activation result.'
+    );
+  }
   throw lastError instanceof Error ? lastError : new Error('All WEB services are unavailable.');
 }
 
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
 const REFRESH_TOKEN_KEY = 'gold_mobile_refresh_token';
 
-const REQUEST_TIMEOUT_MS = 23000; // Covers parallel WEB health probes plus three independent activation attempts.
+const REQUEST_TIMEOUT_MS = 50000; // 8s parallel health probes + 3 x 12s independent WEB activation attempts + response margin.
 const TOKEN_EXPIRY_MARGIN_SECONDS = 30;
 
 const activeRequests = new Set<AbortController>();
@@ -835,7 +847,7 @@ export async function api<T = unknown>(
 
         throw new Error(
           endpoint === '/api/licences/activate'
-            ? 'Licence activation could not be completed because all healthy-service attempts timed out. No duplicate activation will be created. Please try again.'
+            ? 'The activation request exceeded the maximum wait time. The server may still have processed it. Tap Activate again to safely check the same activation; it will not consume another activation.'
             : 'The service did not respond in time. Please try again.'
         );
       }
