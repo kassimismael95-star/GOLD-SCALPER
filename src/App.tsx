@@ -668,9 +668,6 @@ export default function App() {
     const [notice, setNotice] = useState('');
     const [noticeOk, setNoticeOk] = useState(false);
     const [busyAction, setBusyAction] = useState('');
-    // State updates render asynchronously. This synchronous lock closes the
-    // same-tick double-tap window before React can disable the button.
-    const busyActionLockRef = useRef(false);
     const [authNotice, setAuthNotice] = useState('');
     const [license, setLicense] = useState('');
     const [showCreate, setShowCreate] = useState(false);
@@ -698,13 +695,15 @@ export default function App() {
     }), [adminLicenceUsers]);
     const activeLicenceUserCount = licenceGroups.reduce((total, group) => total + group.activeCount, 0);
     const say = useCallback((text: string, ok = false) => { setNotice(text); setNoticeOk(ok); }, []);
-    const routeFromAccounts = useCallback((rows: Account[], status?: Entitlement | null) => {
-        // Automatic access requires BOTH a genuinely broker-confirmed running
-        // account and a currently confirmed active licence. Check every saved
-        // account; one running account is sufficient, but saved accounts,
-        // desired_state, and START requests are not runtime proof.
+    const routeFromAccounts = useCallback((rows: Account[], status?: Entitlement | null, statusUnavailable = false) => {
         const runningAccount = rows.find(isAccountRunning);
-        if (runningAccount && status?.active === true) {
+        // A saved account or a requested START is never sufficient. Only a
+        // broker-confirmed running account AND a previously confirmed active
+        // entitlement may pass the gateway. During a temporary status outage,
+        // preserve that entitlement only if this session already confirmed it.
+        const previouslyConfirmedActive = statusUnavailable && entitlement?.active === true && licenseUnlocked;
+        const activeEntitlement = status?.active === true || previouslyConfirmedActive;
+        if (runningAccount && activeEntitlement) {
             setSelectedId(runningAccount.id);
             setPage('home');
         }
@@ -712,7 +711,7 @@ export default function App() {
             setSelectedId(runningAccount?.id ?? rows[0]?.id ?? null);
             setPage('activation');
         }
-    }, []);
+    }, [entitlement, licenseUnlocked]);
     const loadData = useCallback(async (): Promise<boolean> => {
         if (!authenticated || loadingRef.current)
             return false;
@@ -728,18 +727,13 @@ export default function App() {
             setAccounts(rows);
             setSelectedId(current => current !== null && rows.some(a => String(a.id) === String(current)) ? current : rows[0]?.id ?? null);
             if (licenceResult.status === 'rejected') {
-                // A failed status lookup cannot confirm current licence validity, so
-                // automatic dashboard access fails closed to the existing gate.
+                // A failed status lookup is not proof of expiry/revocation. Preserve
+                // the last confirmed entitlement and show a service warning instead.
                 setLicenceStatusUnavailable(true);
                 setError(`Account information loaded, but license service is temporarily unavailable: ${getError(licenceResult.reason)}`);
                 if (initialRoutePendingRef.current) {
                     initialRoutePendingRef.current = false;
-                    routeFromAccounts(rows, null);
-                }
-                else if (page === 'home') {
-                    // If the licence service cannot confirm access, do not keep
-                    // automatic dashboard access based only on an old browser state.
-                    routeFromAccounts(rows, null);
+                    routeFromAccounts(rows, entitlement, true);
                 }
                 return false;
             }
@@ -749,13 +743,7 @@ export default function App() {
             setLicenseUnlocked(status?.active === true);
             if (initialRoutePendingRef.current) {
                 initialRoutePendingRef.current = false;
-                routeFromAccounts(rows, status);
-            }
-            else if (page === 'home') {
-                // Re-check the dashboard on each refresh. If one account stops,
-                // another confirmed-running account can keep access; if none do,
-                // return to the existing licence activation panel.
-                routeFromAccounts(rows, status);
+                routeFromAccounts(rows, status, false);
             }
             return true;
         }
@@ -767,7 +755,7 @@ export default function App() {
             loadingRef.current = false;
             setLoading(false);
         }
-    }, [authenticated, page, routeFromAccounts]);
+    }, [authenticated, entitlement, routeFromAccounts]);
     useEffect(() => {
         let alive = true;
         (async () => {
@@ -855,11 +843,8 @@ export default function App() {
         say(`${code} ${allowed ? 'access allowed' : 'restricted'} for ${userId}.`, true);
     });
     const run = async (key: string, action: () => Promise<void>) => {
-        // Check and set the ref synchronously: rapid taps can arrive before
-        // the busyAction state update has caused a React re-render.
-        if (busyActionLockRef.current)
+        if (busyAction)
             return;
-        busyActionLockRef.current = true;
         setBusyAction(key);
         setNotice('');
         setError('');
@@ -871,7 +856,6 @@ export default function App() {
         }
         finally {
             setBusyAction('');
-            busyActionLockRef.current = false;
         }
     };
     const activateLicense = () => run('license', async () => {
@@ -903,7 +887,7 @@ export default function App() {
         // Finish the user interaction immediately from the successful activation
         // response. Status/account refreshes run in the background and cannot keep
         // the button spinning or replace success with a timeout message.
-        routeFromAccounts(accounts, confirmedStatus);
+        routeFromAccounts(accounts, confirmedStatus, false);
         say(`Licence ${result.code || code} activated successfully.`, true);
         void (async () => {
             const [statusResult, accountResult] = await Promise.allSettled([
@@ -922,9 +906,9 @@ export default function App() {
                 const rows: Account[] = Array.isArray(accountResult.value?.accounts)
                     ? accountResult.value.accounts.filter((a: Account) => a && !a.is_deleted && a.id !== undefined) : [];
                 setAccounts(rows);
-                routeFromAccounts(rows, freshStatus);
+                routeFromAccounts(rows, freshStatus, statusResult.status === 'rejected');
             } else {
-                routeFromAccounts(accounts, freshStatus);
+                routeFromAccounts(accounts, freshStatus, true);
             }
         })();
     });
@@ -1090,7 +1074,7 @@ export default function App() {
           {isTrialLicence && <div className="license-meta"><span>TRIAL TIME REMAINING</span><b>{hasEntitlement && secondsUntil(entitlement?.expires_at) > 0 ? countdown(secondsUntil(entitlement?.expires_at)) : 'EXPIRED'}</b><span>TRIAL ACTIVATIONS LEFT</span><b>{entitlement?.trial_uses_remaining ?? '—'}</b>{secondsUntil(entitlement?.trial_cooldown_until) > 0 && <><span>NEXT TRIAL AVAILABLE</span><b>{countdown(secondsUntil(entitlement?.trial_cooldown_until))}</b></>}</div>}
           {/* Always show the code field, including when another licence is active. */}
           <Field label={hasEntitlement ? 'ENTER ANOTHER LICENSE KEY' : 'LICENSE KEY'} value={license} onChange={setLicense} placeholder="Enter your license key"/>
-          <Button busy={busyAction === 'license'} disabled={Boolean(busyAction) || busyActionLockRef.current} onClick={() => void activateLicense()} icon={<KeyRound size={18}/>}>{busyAction === 'license' ? 'Activating… Please wait' : hasEntitlement ? 'Activate Another Licence' : 'Activate / Continue'}</Button>
+          <Button busy={busyAction === 'license'} disabled={Boolean(busyAction)} onClick={() => void activateLicense()} icon={<KeyRound size={18}/>}>{hasEntitlement ? 'Activate Another Licence' : 'Activate / Continue'}</Button>
           <p className="muted small">Your licence is verified by the server. Only authorized licence codes can be activated. Activating another code does not erase your trial history.</p>
         </div>
         {hasEntitlement && <>
