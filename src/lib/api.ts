@@ -56,7 +56,8 @@ function normalizeApiBase(value: string): string | null {
 
 const API_BASE_URLS = DEFAULT_WEB_API_URLS.map((url) => url.replace(/\/+$/, ''));
 const WEB_FAILURE_COOLDOWN_MS = 20000;
-const WEB_ATTEMPT_TIMEOUT_MS = 7500;
+const WEB_ATTEMPT_TIMEOUT_MS = 6000;
+const WEB_HEALTH_TIMEOUT_MS = 2500;
 const webUnhealthyUntil = new Map<string, number>();
 let webProbeCursor = 0;
 function orderedWebBases(_method: ApiMethod): string[] {
@@ -70,15 +71,39 @@ function orderedWebBases(_method: ApiMethod): string[] {
   return [...API_BASE_URLS.slice(start), ...API_BASE_URLS.slice(0, start)];
 }
 
+async function probeWebHealth(base: string, parentSignal?: AbortSignal | null): Promise<boolean> {
+  if (parentSignal?.aborted) return false;
+  const controller = new AbortController();
+  const abortFromParent = () => controller.abort();
+  parentSignal?.addEventListener('abort', abortFromParent, { once: true });
+  const timeout = window.setTimeout(() => controller.abort(), WEB_HEALTH_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${base}/api/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!response.ok) return false;
+    const payload = await response.json().catch(() => null) as { status?: unknown; database?: unknown } | null;
+    return payload?.status === 'ok' && payload?.database === 'connected';
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeout);
+    parentSignal?.removeEventListener('abort', abortFromParent);
+  }
+}
+
 async function fetchWebApi(
   endpoint: string,
   init: RequestInit,
   method: ApiMethod
 ): Promise<Response> {
-  const candidates = orderedWebBases(method);
-  // Licence activation is the one mutation allowed to fail over. Its stable
-  // activation_id is persisted by the BOT as an idempotency key, so retrying
-  // the same payload against another WEB instance cannot consume another use.
+  let candidates = orderedWebBases(method);
+  // Activation is retried only with its stable idempotency key. First probe
+  // every candidate's real WEB health endpoint concurrently, then attempt
+  // activation only against healthy services, in the configured priority order.
   let idempotentActivation = false;
   if (method === 'POST' && endpoint === '/api/licences/activate' && typeof init.body === 'string') {
     try {
@@ -90,9 +115,35 @@ async function fetchWebApi(
     }
   }
   const safeToRetry = method === 'GET' || idempotentActivation;
+  if (idempotentActivation) candidates = [...API_BASE_URLS]; // Always health-check every WEB service, including those in cooldown.
   let lastError: unknown;
   const externalSignal = init.signal;
-  const attempts = safeToRetry ? candidates : candidates.slice(0, 1);
+  let attempts = safeToRetry ? candidates : candidates.slice(0, 1);
+
+  if (idempotentActivation) {
+    const health = await Promise.all(candidates.map(async (base) => ({
+      base,
+      healthy: await probeWebHealth(base, externalSignal),
+    })));
+    if (externalSignal?.aborted) throw new DOMException('Request cancelled.', 'AbortError');
+    const healthyBases = health.filter((item) => item.healthy).map((item) => item.base);
+    diagnostic('ACTIVATION_WEB_HEALTH_CHECK', {
+      checked: health.length,
+      healthy: healthyBases.length,
+      unhealthy: health.filter((item) => !item.healthy).map((item) => API_BASE_URLS.indexOf(item.base)),
+    });
+    for (const item of health) {
+      if (item.healthy) webUnhealthyUntil.delete(item.base);
+      else webUnhealthyUntil.set(item.base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
+    }
+    attempts = healthyBases;
+    if (attempts.length === 0) {
+      diagnosticError('ACTIVATION_ALL_WEB_SERVICES_UNHEALTHY', {
+        servicesChecked: health.length,
+      });
+      throw new Error('All licence services are currently unavailable. Please try again shortly.');
+    }
+  }
 
   for (let index = 0; index < attempts.length; index += 1) {
     if (externalSignal?.aborted) throw new DOMException('Request cancelled.', 'AbortError');
@@ -131,7 +182,7 @@ async function fetchWebApi(
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
 const REFRESH_TOKEN_KEY = 'gold_mobile_refresh_token';
 
-const REQUEST_TIMEOUT_MS = 26000; // Allows three independent 7.5-second safe-read attempts.
+const REQUEST_TIMEOUT_MS = 23000; // Covers parallel WEB health probes plus three independent activation attempts.
 const TOKEN_EXPIRY_MARGIN_SECONDS = 30;
 
 const activeRequests = new Set<AbortController>();
@@ -784,7 +835,7 @@ export async function api<T = unknown>(
 
         throw new Error(
           endpoint === '/api/licences/activate'
-            ? 'Activation is taking longer than expected. Your licence will not be charged twice; tap Activate again to safely check the same request.'
+            ? 'Licence activation could not be completed because all healthy-service attempts timed out. No duplicate activation will be created. Please try again.'
             : 'The service did not respond in time. Please try again.'
         );
       }
