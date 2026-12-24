@@ -1139,7 +1139,6 @@ export default function App() {
     <main className="main-content">
       {page === 'activation' && <section className="stack">
         <div className="page-heading"><Plug /><h1>Account Activation</h1></div>
-        <p className="muted">Your sign-in is still saved. Continue through your licence gateway before using the saved MT5 accounts. If at least one account is already running, the dashboard opens automatically.</p>
         {error && <Message text={error}/>}{notice && <Message text={notice} ok={noticeOk}/>}
         <div className={`panel license-panel ${hasEntitlement ? 'active' : ''}`}>
           <div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h2>{hasEntitlement ? 'License Active' : 'Enter License Key'}</h2><p className="muted">{hasEntitlement ? `Your ${entitlement?.code || 'license'} is active.` : entitlement?.active ? `Your previous ${entitlement.code || 'licence'} is still active. Enter that same licence to pass the gateway for this visit.` : 'Enter your VIP key or trial key.'}</p></div></div>
