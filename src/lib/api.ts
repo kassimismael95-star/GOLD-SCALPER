@@ -55,16 +55,19 @@ function normalizeApiBase(value: string): string | null {
 }
 
 const API_BASE_URLS = DEFAULT_WEB_API_URLS.map((url) => url.replace(/\/+$/, ''));
-const WEB_FAILURE_COOLDOWN_MS = 45000;
+const WEB_FAILURE_COOLDOWN_MS = 20000;
+const WEB_ATTEMPT_TIMEOUT_MS = 7500;
 const webUnhealthyUntil = new Map<string, number>();
+let webProbeCursor = 0;
 function orderedWebBases(_method: ApiMethod): string[] {
   const now = Date.now();
-  // Preserve configured priority so the primary is automatically selected
-  // again as soon as its failure cooldown expires.
-  const ordered = API_BASE_URLS.filter((base) => (webUnhealthyUntil.get(base) || 0) <= now);
-  if (ordered.length) return ordered;
-  // When all are cooling down, probe the primary again.
-  return [API_BASE_URLS[0]];
+  const healthy = API_BASE_URLS.filter((base) => (webUnhealthyUntil.get(base) || 0) <= now);
+  if (healthy.length) return healthy;
+  // If every service is cooling down, probe each in rotating order rather than
+  // repeatedly pinning the primary and leaving a recovered secondary unused.
+  const start = webProbeCursor % API_BASE_URLS.length;
+  webProbeCursor = (webProbeCursor + 1) % API_BASE_URLS.length;
+  return [...API_BASE_URLS.slice(start), ...API_BASE_URLS.slice(0, start)];
 }
 
 async function fetchWebApi(
@@ -75,27 +78,38 @@ async function fetchWebApi(
   const candidates = orderedWebBases(method);
   const safeToRetry = method === 'GET';
   let lastError: unknown;
-  for (let index = 0; index < (safeToRetry ? candidates.length : 1); index += 1) {
-    const base = candidates[index];
+  const externalSignal = init.signal;
+  const attempts = safeToRetry ? candidates : candidates.slice(0, 1);
+
+  for (let index = 0; index < attempts.length; index += 1) {
+    if (externalSignal?.aborted) throw new DOMException('Request cancelled.', 'AbortError');
+    const base = attempts[index];
+    const attemptController = new AbortController();
+    const abortFromParent = () => attemptController.abort();
+    externalSignal?.addEventListener('abort', abortFromParent, { once: true });
+    const attemptTimeout = window.setTimeout(() => attemptController.abort(), WEB_ATTEMPT_TIMEOUT_MS);
     try {
-      const response = await fetch(`${base}${endpoint}`, init);
+      const response = await fetch(`${base}${endpoint}`, { ...init, signal: attemptController.signal });
       if ([502, 503, 504].includes(response.status)) {
         webUnhealthyUntil.set(base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
-        if (safeToRetry && index + 1 < candidates.length) continue;
+        if (safeToRetry && index + 1 < attempts.length) continue;
       } else {
         webUnhealthyUntil.delete(base);
       }
       return response;
     } catch (error) {
       lastError = error;
+      if (externalSignal?.aborted) throw new DOMException('Request cancelled.', 'AbortError');
       webUnhealthyUntil.set(base, Date.now() + WEB_FAILURE_COOLDOWN_MS);
       diagnosticError('WEB_UPSTREAM_UNAVAILABLE', {
-        endpoint,
-        method,
-        upstreamIndex: API_BASE_URLS.indexOf(base),
-        retryingSafeRead: safeToRetry && index + 1 < candidates.length,
+        endpoint, method, upstreamIndex: API_BASE_URLS.indexOf(base),
+        retryingSafeRead: safeToRetry && index + 1 < attempts.length,
+        error: error instanceof Error ? error.message : 'Unknown network failure',
       });
-      if (!safeToRetry || index + 1 >= candidates.length) throw error;
+      if (!safeToRetry || index + 1 >= attempts.length) throw error;
+    } finally {
+      window.clearTimeout(attemptTimeout);
+      externalSignal?.removeEventListener('abort', abortFromParent);
     }
   }
   throw lastError instanceof Error ? lastError : new Error('All WEB services are unavailable.');
@@ -104,7 +118,7 @@ async function fetchWebApi(
 const ACCESS_TOKEN_KEY = 'gold_mobile_access_token';
 const REFRESH_TOKEN_KEY = 'gold_mobile_refresh_token';
 
-const REQUEST_TIMEOUT_MS = 20000;
+const REQUEST_TIMEOUT_MS = 26000; // Allows three independent 7.5-second safe-read attempts.
 const TOKEN_EXPIRY_MARGIN_SECONDS = 30;
 
 const activeRequests = new Set<AbortController>();
