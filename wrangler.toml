@@ -1,6 +1,10 @@
 name = "wix-gold-scalper-gateway"
 main = "worker.js"
 compatibility_date = "2026-12-24"
+workers_dev = true
+
+[observability]
+enabled = true
 
 [vars]
 WIX_WEB1_ORIGIN = "https://gold-scalper-ymvb.onrender.com"
