@@ -40,6 +40,7 @@ from psycopg import errors as pg_errors
 from flask import Flask, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
+from cryptography.fernet import Fernet, InvalidToken
 
 from web_bot_bridge import BotBridge, BotBridgeError, create_blueprint
 
@@ -143,6 +144,23 @@ def init_db():
             ALTER TABLE users
             ADD COLUMN IF NOT EXISTS notification_eligible BOOLEAN NOT NULL DEFAULT TRUE
         """)
+        # Owner-only authenticator MFA. Secrets are encrypted at rest; recovery
+        # codes are stored only as SHA-256 hashes and are single-use.
+        con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_mfa_enabled BOOLEAN NOT NULL DEFAULT FALSE")
+        con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_mfa_secret_enc TEXT")
+        con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_mfa_pending_secret_enc TEXT")
+        con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_mfa_last_counter BIGINT NOT NULL DEFAULT -1")
+        con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_mfa_enabled_at DOUBLE PRECISION")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS owner_mfa_recovery_codes (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                code_hash TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL,
+                used_at DOUBLE PRECISION,
+                PRIMARY KEY (user_id, code_hash)
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS ix_owner_mfa_recovery_user ON owner_mfa_recovery_codes(user_id, used_at)")
 
         con.execute("""
             CREATE TABLE IF NOT EXISTS whatsapp_notification_outbox (
@@ -669,6 +687,58 @@ def _start_whatsapp_worker(app):
 
 def token_hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def owner_mfa_cipher() -> Fernet:
+    """Derive a stable Fernet key from the existing high-entropy JWT secret."""
+    if len(JWT_SECRET) < 32:
+        raise RuntimeError("WEB_JWT_SECRET is not strong enough to protect owner MFA secrets.")
+    raw = hmac.new(JWT_SECRET.encode(), b"gold-scalper-owner-mfa-encryption-v1", hashlib.sha256).digest()
+    return Fernet(base64.urlsafe_b64encode(raw))
+
+
+def encrypt_owner_mfa_secret(secret: str) -> str:
+    return owner_mfa_cipher().encrypt(secret.encode("ascii")).decode("ascii")
+
+
+def decrypt_owner_mfa_secret(ciphertext: str) -> str:
+    try:
+        return owner_mfa_cipher().decrypt(ciphertext.encode("ascii")).decode("ascii")
+    except (InvalidToken, ValueError, UnicodeError) as exc:
+        raise ValueError("Stored owner MFA secret cannot be decrypted. Check that WEB_JWT_SECRET has not changed.") from exc
+
+
+def generate_totp_secret() -> str:
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _totp_code(secret: str, counter: int) -> str:
+    key = base64.b32decode(secret + "=" * ((8 - len(secret) % 8) % 8), casefold=True)
+    digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{binary % 1000000:06d}"
+
+
+def verify_totp(secret: str, supplied: str, now: float | None = None) -> int | None:
+    code = re.sub(r"\s+", "", str(supplied or ""))
+    if not re.fullmatch(r"\d{6}", code):
+        return None
+    current = int((time.time() if now is None else now) // 30)
+    for counter in (current - 1, current, current + 1):
+        if counter >= 0 and hmac.compare_digest(_totp_code(secret, counter), code):
+            return counter
+    return None
+
+
+def generate_owner_recovery_codes(count: int = 10) -> list[str]:
+    return [secrets.token_hex(4).upper() + "-" + secrets.token_hex(4).upper() for _ in range(count)]
+
+
+def owner_is_configured_admin(user) -> bool:
+    owner_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+    return bool(user and user.get("role") == "admin" and owner_email
+                and str(user.get("email", "")).strip().lower() == owner_email)
 
 
 def make_token(user, kind: str, ttl: int, csrf: str = "") -> str:
@@ -1459,6 +1529,40 @@ def create_app():
         if not row["is_active"]:
             return jsonify({"error": "This account is disabled."}), 403
 
+        # Enforce MFA only for the configured owner administrator. Existing
+        # customer and non-owner admin sign-in behavior remains unchanged.
+        if owner_is_configured_admin(row) and bool(row.get("owner_mfa_enabled")):
+            supplied_mfa = str(data.get("mfa_code", "")).strip()
+            if not supplied_mfa:
+                return jsonify({"error": "Owner multi-factor authentication is enabled. Enter your 6-digit authenticator code or an unused recovery code."}), 401
+            accepted = False
+            if re.fullmatch(r"\d{6}", supplied_mfa):
+                encrypted = row.get("owner_mfa_secret_enc")
+                if encrypted:
+                    try:
+                        secret = decrypt_owner_mfa_secret(encrypted)
+                        counter = verify_totp(secret, supplied_mfa)
+                    except ValueError:
+                        counter = None
+                    if counter is not None:
+                        with db() as con:
+                            cur = con.execute(
+                                "UPDATE users SET owner_mfa_last_counter=%s WHERE id=%s AND owner_mfa_last_counter < %s AND owner_mfa_enabled=TRUE",
+                                (counter, row["id"], counter),
+                            )
+                            accepted = cur.rowcount == 1
+            if not accepted:
+                normalized_recovery = supplied_mfa.upper().replace(" ", "")
+                recovery_hash = token_hash(normalized_recovery)
+                with db() as con:
+                    cur = con.execute(
+                        "UPDATE owner_mfa_recovery_codes SET used_at=%s WHERE user_id=%s AND code_hash=%s AND used_at IS NULL",
+                        (time.time(), row["id"], recovery_hash),
+                    )
+                    accepted = cur.rowcount == 1
+            if not accepted:
+                return jsonify({"error": "The authenticator or recovery code is invalid or has already been used."}), 401
+
         if row["role"] == "customer":
             with db() as con:
                 controls = con.execute(
@@ -1976,9 +2080,15 @@ def create_app():
         actor, denied = owner_admin_or_response()
         if denied:
             return denied
+        with db() as con:
+            mfa_row = con.execute("SELECT owner_mfa_enabled,owner_mfa_enabled_at FROM users WHERE id=%s", (str(actor.id),)).fetchone()
+            recovery_row = con.execute("SELECT COUNT(*) AS remaining FROM owner_mfa_recovery_codes WHERE user_id=%s AND used_at IS NULL", (str(actor.id),)).fetchone()
         return jsonify({
             "authorized": True,
             "owner": {"id": str(actor.id), "email": str(actor.email), "role": str(actor.role)},
+            "mfa_enabled": bool(mfa_row and mfa_row["owner_mfa_enabled"]),
+            "mfa_enabled_at": mfa_row["owner_mfa_enabled_at"] if mfa_row else None,
+            "recovery_codes_remaining": int(recovery_row["remaining"] or 0) if recovery_row else 0,
             "generated_at": time.time(),
         })
 
@@ -1991,6 +2101,61 @@ def create_app():
              target_type, str(target_id)[:200] if target_id is not None else None,
              json.dumps(details or {}, separators=(",", ":")), time.time()),
         )
+
+    # Owner MFA setup and activation. These endpoints require an authenticated
+    # owner session; setup secrets are returned once and encrypted in PostgreSQL.
+    @app.get("/api/auth/mfa/setup")
+    def owner_mfa_setup():
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        with db() as con:
+            row = con.execute("SELECT owner_mfa_enabled FROM users WHERE id=%s", (str(actor.id),)).fetchone()
+            if row and row["owner_mfa_enabled"]:
+                return jsonify({"error": "Owner MFA is already enabled."}), 409
+            secret = generate_totp_secret()
+            con.execute("UPDATE users SET owner_mfa_pending_secret_enc=%s WHERE id=%s",
+                        (encrypt_owner_mfa_secret(secret), str(actor.id)))
+        owner_email = str(actor.email)
+        label = f"Gold Scalper:{owner_email}"
+        issuer = "Gold Scalper"
+        uri = f"otpauth://totp/{__import__('urllib.parse', fromlist=['quote']).quote(label)}?secret={secret}&issuer={__import__('urllib.parse', fromlist=['quote']).quote(issuer)}&algorithm=SHA1&digits=6&period=30"
+        return jsonify({"secret": secret, "otpauth_uri": uri, "issuer": issuer, "account": owner_email, "period_seconds": 30})
+
+    @app.post("/api/auth/mfa/enable")
+    def owner_mfa_enable():
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        supplied = str(data.get("code", "")).strip()
+        with db() as con:
+            row = con.execute("SELECT owner_mfa_enabled,owner_mfa_pending_secret_enc FROM users WHERE id=%s FOR UPDATE", (str(actor.id),)).fetchone()
+            if not row:
+                return jsonify({"error": "Owner account was not found."}), 404
+            if row["owner_mfa_enabled"]:
+                return jsonify({"error": "Owner MFA is already enabled."}), 409
+            if not row["owner_mfa_pending_secret_enc"]:
+                return jsonify({"error": "Start MFA setup again to generate a fresh authenticator secret."}), 400
+            try:
+                secret = decrypt_owner_mfa_secret(row["owner_mfa_pending_secret_enc"])
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 500
+            counter = verify_totp(secret, supplied)
+            if counter is None:
+                return jsonify({"error": "The authenticator code is incorrect or expired. Wait for the next code and try again."}), 400
+            recovery_codes = generate_owner_recovery_codes()
+            con.execute("UPDATE users SET owner_mfa_enabled=TRUE,owner_mfa_secret_enc=%s,owner_mfa_pending_secret_enc=NULL,owner_mfa_last_counter=%s,owner_mfa_enabled_at=%s WHERE id=%s",
+                        (encrypt_owner_mfa_secret(secret), counter, time.time(), str(actor.id)))
+            con.execute("DELETE FROM owner_mfa_recovery_codes WHERE user_id=%s", (str(actor.id),))
+            for recovery in recovery_codes:
+                con.execute("INSERT INTO owner_mfa_recovery_codes(user_id,code_hash,created_at) VALUES(%s,%s,%s)",
+                            (str(actor.id), token_hash(recovery), time.time()))
+            # Invalidate sessions created before MFA was enabled. The current
+            # setup session remains usable until its access token expires.
+            con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (str(actor.id),))
+            record_owner_audit(con, actor, "owner_mfa_enabled", "owner", str(actor.id), {"recovery_codes_generated": len(recovery_codes)})
+        return jsonify({"ok": True, "mfa_enabled": True, "recovery_codes": recovery_codes, "recovery_codes_remaining": len(recovery_codes)})
 
     @app.get("/api/admin/owner/overview")
     def owner_admin_overview():
@@ -2165,7 +2330,9 @@ def create_app():
             attempts = con.execute("SELECT COUNT(*) AS attempts_15m FROM auth_attempts WHERE attempted_at>%s", (time.time()-900,)).fetchone()
             sessions = con.execute("SELECT COUNT(*) AS live_refresh_sessions FROM refresh_tokens WHERE expires_at>%s", (time.time(),)).fetchone()
             recent = con.execute("SELECT id,actor_email,action,target_type,target_id,created_at FROM owner_admin_audit ORDER BY created_at DESC LIMIT 30").fetchall()
-        return jsonify({"flagged_customers":[dict(r) for r in flagged],"auth_attempts_15m":int(attempts["attempts_15m"] or 0),"live_refresh_sessions":int(sessions["live_refresh_sessions"] or 0),"recent_admin_actions":[dict(r) for r in recent],"mfa_enabled":False,"mfa_status":"Not implemented; owner access is restricted by configured email and database admin role."})
+            mfa_row = con.execute("SELECT owner_mfa_enabled FROM users WHERE id=%s", (str(actor.id),)).fetchone()
+        mfa_enabled = bool(mfa_row and mfa_row["owner_mfa_enabled"])
+        return jsonify({"flagged_customers":[dict(r) for r in flagged],"auth_attempts_15m":int(attempts["attempts_15m"] or 0),"live_refresh_sessions":int(sessions["live_refresh_sessions"] or 0),"recent_admin_actions":[dict(r) for r in recent],"mfa_enabled":mfa_enabled,"mfa_status":"Owner authenticator MFA is enabled and required at sign-in." if mfa_enabled else "Owner authenticator MFA has not been enabled yet."})
 
     @app.get("/api/admin/live-activity")
     def owner_admin_live_activity():
@@ -2205,6 +2372,8 @@ def create_app():
         actor, denied = owner_admin_or_response()
         if denied: return denied
         smtp_configured = bool(os.environ.get("SMTP_HOST") and os.environ.get("SMTP_FROM"))
+        with db() as con:
+            owner_mfa_row = con.execute("SELECT owner_mfa_enabled FROM users WHERE id=%s", (str(actor.id),)).fetchone()
         config = {
             "service": APP_NAME, "environment": os.environ.get("RENDER_SERVICE_NAME", "unknown"),
             "database_configured": bool(DATABASE_URL),
@@ -2221,7 +2390,7 @@ def create_app():
             "owner_email_configured": bool(os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip()),
             "smtp_configured": smtp_configured, "whatsapp_configured": _whatsapp_is_configured(),
             "cors_origins_configured": bool(os.environ.get("CORS_ORIGINS", "").strip()),
-            "mfa_enabled": False,
+            "mfa_enabled": bool(owner_mfa_row and owner_mfa_row["owner_mfa_enabled"]),
             "secret_values_exposed": False,
         }
         return jsonify({"configuration": config})
