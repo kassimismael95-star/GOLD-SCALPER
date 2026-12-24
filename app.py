@@ -47,6 +47,13 @@ from web_bot_bridge import BotBridge, BotBridgeError, create_blueprint
 
 APP_NAME = "Gold Scalper WEB API"
 
+DEFAULT_BOT_API_URLS = (
+    "https://gold-trading-bot-1-15n5.onrender.com",
+    "https://gold-trading-bot-1h2n.onrender.com",
+    "https://gold-trading-bot-lrqo.onrender.com",
+)
+BOT_REQUEST_TIMEOUT_SECONDS = max(3, min(20, int(os.environ.get("BOT_REQUEST_TIMEOUT_SECONDS", "7"))))
+
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 JWT_SECRET = os.environ.get("WEB_JWT_SECRET", "")
 
@@ -939,16 +946,23 @@ def create_app():
         value.strip() for value in os.environ.get("BOT_API_URLS", "").split(",")
         if value.strip()
     ]
-    if not configured_bot_urls:
-        legacy_bot_url = os.environ.get("BOT_API_URL", "").strip()
-        if legacy_bot_url:
-            configured_bot_urls = [legacy_bot_url]
-    if (not configured_bot_urls
-            or any(not value.startswith("https://") for value in configured_bot_urls)):
-        raise RuntimeError(
-            "BOT_API_URLS must contain comma-separated HTTPS BOT service URLs "
-            "(or configure the legacy BOT_API_URL)."
-        )
+    legacy_bot_url = os.environ.get("BOT_API_URL", "").strip()
+    configured_bot_urls = ([legacy_bot_url] if legacy_bot_url else []) + configured_bot_urls + list(DEFAULT_BOT_API_URLS)
+    # Validate the same complete pool that the bridge will use. Do not silently
+    # accept malformed URLs or fall back to a single primary service.
+    from urllib.parse import urlsplit
+    normalized_bot_urls = []
+    for value in configured_bot_urls:
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment
+                or parsed.path not in ("", "/")):
+            raise RuntimeError("BOT_API_URLS must contain valid HTTPS BOT base URLs.")
+        normalized = parsed.scheme + "://" + parsed.netloc
+        if normalized not in normalized_bot_urls:
+            normalized_bot_urls.append(normalized)
+    os.environ["BOT_API_URLS"] = ",".join(normalized_bot_urls)
+    os.environ.setdefault("BOT_FAILOVER_COOLDOWN_SECONDS", "20")
 
     if not DATABASE_URL:
         raise RuntimeError(
@@ -1764,11 +1778,12 @@ def create_app():
     app.register_blueprint(
         create_blueprint(
             get_bridge_identity,
+            bridge=BotBridge(timeout=BOT_REQUEST_TIMEOUT_SECONDS),
             on_licence_activated=on_licence_activated,
         )
     )
     # Reuse the same validated signed BOT client for owner-only account/user controls.
-    bot_admin_client = BotBridge()
+    bot_admin_client = BotBridge(timeout=BOT_REQUEST_TIMEOUT_SECONDS)
 
     # Admin-only notification controls. The global auth/CSRF middleware above
     # protects these routes; authorization is checked against the DB-backed role.
