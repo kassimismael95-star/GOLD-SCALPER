@@ -1954,6 +1954,9 @@ def create_app():
             # and must remain reachable by the dashboard, connector and EA.
             "/api/wave/current",
             "/api/wave/readiness",
+            # Temporary public access to non-mutating coordinator diagnostics.
+            # This endpoint must never expose credentials or allow state changes.
+            "/api/wave/coordinator/status",
             "/api/auth/register",
             "/api/auth/login",
             "/api/auth/verify-email",
@@ -2350,8 +2353,41 @@ def create_app():
                                 "status": "not_started"}), 200
             checked = state.get("last_check_at")
             state["last_check_at"] = checked.isoformat() if checked else None
-            # Do not disclose service IDs, API credentials, or internal exception details.
-            state["last_error"] = ("coordinator_check_failed" if state.get("last_error") else None)
+            # TEMPORARY DIAGNOSTIC MODE: expose the actual coordinator error
+            # message, but redact credentials before returning it publicly.
+            # This route is read-only; all admin and mutation routes remain protected.
+            raw_error = str(state.get("last_error") or "")
+            if raw_error:
+                diagnostic = raw_error[:1200]
+                diagnostic = re.sub(
+                    r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+",
+                    r"\1[REDACTED]", diagnostic,
+                )
+                diagnostic = re.sub(
+                    r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/-]+=*",
+                    r"\1[REDACTED]", diagnostic,
+                )
+                diagnostic = re.sub(
+                    r"(?i)(api[_ -]?key|secret|password|token)(\s*[:=]\s*)[^\s,;]+",
+                    r"\1\2[REDACTED]", diagnostic,
+                )
+                diagnostic = re.sub(
+                    r"(?i)(https?://)[^/@\s]+@", r"\1[REDACTED]@", diagnostic,
+                )
+                # Also mask any configured secret value if an upstream exception
+                # accidentally includes it in its message.
+                for secret_name in (
+                    "DATABASE_URL", "WEB_JWT_SECRET", "WEB_SHARED_SECRET",
+                    "RENDER_API_KEY_WAVE_1", "RENDER_API_KEY_WAVE_2",
+                    "RENDER_API_KEY_WAVE_3",
+                ):
+                    secret_value = os.environ.get(secret_name, "")
+                    if len(secret_value) >= 6:
+                        diagnostic = diagnostic.replace(secret_value, "[REDACTED]")
+                state["last_error"] = diagnostic
+            else:
+                state["last_error"] = None
+            state["diagnostic_mode"] = "temporary_read_only"
             return _wave_response_headers(jsonify({"ok": True, **state})), 200
         except Exception:
             app.logger.exception("WAVE_COORDINATOR_STATUS_READ_FAILED")
