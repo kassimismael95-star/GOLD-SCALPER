@@ -10,7 +10,11 @@ Required environment variables:
     DATABASE_URL
     WEB_JWT_SECRET
     WEB_SHARED_SECRET
-    BOT_API_URLS (comma-separated, primary first; BOT_API_URL remains supported)
+    BOT_API_URLS (comma-separated; BOT_API_URL remains supported)
+    Optional automatic wave coordinator:
+        RENDER_API_KEY (read-only service access)
+        GS_RENDER_WEB_SERVICE_ID_WAVE_1/2/3
+        GS_RENDER_BOT_SERVICE_ID_WAVE_1/2/3
 """
 
 from __future__ import annotations
@@ -127,6 +131,8 @@ except (TypeError, ValueError):
 
 _whatsapp_worker_started = False
 _whatsapp_worker_lock = threading.Lock()
+_wave_coordinator_worker_started = False
+_wave_coordinator_worker_lock = threading.Lock()
 
 
 def b64u(raw: bytes) -> str:
@@ -513,6 +519,32 @@ def init_db():
             CREATE TRIGGER trg_gs_wave_audit_append_only
             BEFORE UPDATE OR DELETE ON gs_wave_switch_audit
             FOR EACH ROW EXECUTE FUNCTION reject_gs_wave_audit_mutation()
+        """)
+        # Cross-process coordinator lease and last-known status. The lease is
+        # database-backed so Gunicorn workers and all three WEB deployments
+        # cannot run competing automatic wave transitions.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS gs_wave_coordinator_lock (
+                lock_id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (lock_id = 1),
+                lease_owner TEXT,
+                lease_until TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        con.execute("""
+            INSERT INTO gs_wave_coordinator_lock(lock_id, lease_owner, lease_until)
+            VALUES (1, NULL, NOW()) ON CONFLICT (lock_id) DO NOTHING
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS gs_wave_coordinator_status (
+                control_id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (control_id = 1),
+                enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                last_check_at TIMESTAMPTZ,
+                last_signal TEXT,
+                last_action TEXT,
+                last_error TEXT,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
         """)
 
 
@@ -1012,6 +1044,438 @@ def _start_whatsapp_worker(app):
         _whatsapp_worker_started = True
         app.logger.info("WHATSAPP_WORKER_STARTED")
 
+
+
+# ---------------------------------------------------------------------------
+# Automatic Render wave coordinator
+# ---------------------------------------------------------------------------
+# Render's service API exposes an authoritative `suspended` field. We use only
+# that exact platform signal for automatic failover. HTTP health failures,
+# timeouts, CPU, memory, and guessed quota calculations never trigger a switch.
+# Render does not expose remaining free instance-hours in the documented
+# service object, so this coordinator cannot predict exhaustion in advance.
+
+_WAVE_COORDINATOR_LEASE_SECONDS = 180
+_WAVE_COORDINATOR_DEFAULT_POLL_SECONDS = 45
+_RENDER_API_BASE = "https://api.render.com/v1"
+
+
+def _wave_coordinator_local_wave():
+    raw = (os.environ.get("GS_WEB_WAVE_ID") or os.environ.get("GS_WAVE_ID") or "").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value in (1, 2, 3) else None
+
+
+def _wave_coordinator_refresh_local_readiness(wave_id):
+    """Refresh only this WEB deployment's exact paired BOT attestation."""
+    if wave_id not in (1, 2, 3) or _wave_coordinator_local_wave() != wave_id:
+        raise WaveAuthorityError("This WEB process cannot attest another wave")
+    service_id = os.environ.get("GS_WEB_SERVICE_ID", "").strip().upper()
+    if not service_id:
+        service_id = f"WEB{wave_id}"
+    if service_id != f"WEB{wave_id}":
+        raise WaveAuthorityError("Local WEB service identity does not match configured wave")
+    pair = configured_wave_bot_pair(wave_id)
+    expected_bot = f"BOT{wave_id}"
+    req = urllib.request.Request(
+        pair["base_url"].rstrip("/") + "/api/v1/wave/identity",
+        headers={"Accept": "application/json", "Cache-Control": "no-cache"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=BOT_REQUEST_TIMEOUT_SECONDS) as response:
+            if int(getattr(response, "status", 200)) != 200:
+                raise WaveAuthorityError("Paired BOT readiness probe returned a non-200 status")
+            raw = response.read(65537)
+        if len(raw) > 65536:
+            raise WaveAuthorityError("Paired BOT readiness response exceeded the size limit")
+        payload = json.loads(raw.decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WaveAuthorityError("Paired BOT is unavailable or returned invalid readiness data") from exc
+    bot_ready = bool(
+        isinstance(payload, dict) and payload.get("ok") is True
+        and payload.get("service") == "BOT" and payload.get("service_id") == expected_bot
+        and payload.get("configured_wave") == wave_id
+        and payload.get("expected_service_id") == expected_bot
+        and payload.get("identity_ok") is True and payload.get("database_ready") is True
+        and payload.get("ready") is True
+        and payload.get("readiness_scope") == "BOT_API_AND_DATABASE_ONLY"
+    )
+    if not bot_ready:
+        raise WaveAuthorityError("Paired BOT identity or database readiness check failed")
+    ttl = payload.get("readiness_ttl_seconds", 45)
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
+        ttl = 45
+    ttl = max(10, min(int(ttl), 90))
+    detail = {
+        "web_probe": "identity_and_database",
+        "bot_probe": "identity_and_database",
+        "bot_version": str(payload.get("bot_version") or "")[:80],
+        "bot_readiness_scope": "BOT_API_AND_DATABASE_ONLY",
+    }
+    with db() as con:
+        con.execute(
+            """INSERT INTO gs_wave_readiness
+                   (wave_id, web_service_id, bot_service_id, web_ready, bot_ready,
+                    observed_at, expires_at, web_revision, bot_revision, detail)
+               VALUES (%s, %s, %s, TRUE, TRUE, NOW(),
+                       NOW() + (%s * INTERVAL '1 second'), %s, %s, %s)
+               ON CONFLICT (wave_id) DO UPDATE SET
+                   web_service_id = EXCLUDED.web_service_id,
+                   bot_service_id = EXCLUDED.bot_service_id,
+                   web_ready = TRUE, bot_ready = TRUE, observed_at = NOW(),
+                   expires_at = EXCLUDED.expires_at,
+                   web_revision = EXCLUDED.web_revision,
+                   bot_revision = EXCLUDED.bot_revision, detail = EXCLUDED.detail""",
+            (wave_id, f"WEB{wave_id}", expected_bot, ttl,
+             os.environ.get("RENDER_GIT_COMMIT", "")[:120],
+             str(payload.get("bot_version") or "")[:80],
+             json.dumps(detail, separators=(",", ":"))),
+        )
+    return {"wave_id": wave_id, "web_service_id": f"WEB{wave_id}",
+            "bot_service_id": expected_bot, "web_ready": True, "bot_ready": True,
+            "readiness_ttl_seconds": ttl, "bot_version": detail["bot_version"]}
+
+
+def _wave_coordinator_service_ids():
+    """Load explicit Render service IDs; infer only this process's own WEB ID."""
+    local_wave = _wave_coordinator_local_wave()
+    result = {"web": {}, "bot": {}}
+    for wave_id in (1, 2, 3):
+        web_id = (os.environ.get(f"GS_RENDER_WEB_SERVICE_ID_WAVE_{wave_id}") or
+                  os.environ.get(f"RENDER_WEB_SERVICE_ID_WAVE_{wave_id}") or "").strip()
+        if not web_id and local_wave == wave_id:
+            web_id = os.environ.get("RENDER_SERVICE_ID", "").strip()
+        bot_id = (os.environ.get(f"GS_RENDER_BOT_SERVICE_ID_WAVE_{wave_id}") or
+                 os.environ.get(f"RENDER_BOT_SERVICE_ID_WAVE_{wave_id}") or "").strip()
+        for kind, service_id in (("web", web_id), ("bot", bot_id)):
+            if service_id and not re.fullmatch(r"[A-Za-z0-9_-]{5,100}", service_id):
+                raise RuntimeError(f"Invalid Render {kind.upper()}{wave_id} service ID configuration")
+            if service_id:
+                result[kind][wave_id] = service_id
+    return result
+
+
+def _wave_coordinator_is_configured():
+    if os.environ.get("GS_WAVE_COORDINATOR_ENABLED", "true").strip().lower() not in ("1", "true", "yes", "on"):
+        return False, "disabled_by_configuration"
+    if not os.environ.get("RENDER_API_KEY", "").strip():
+        return False, "RENDER_API_KEY_missing"
+    ids = _wave_coordinator_service_ids()
+    missing = [f"WEB{w}" for w in (1, 2, 3) if w not in ids["web"]]
+    missing += [f"BOT{w}" for w in (1, 2, 3) if w not in ids["bot"]]
+    if missing:
+        return False, "Render service IDs missing: " + ",".join(missing)
+    all_ids = [ids[kind][wave] for kind in ("web", "bot") for wave in (1, 2, 3)]
+    if len(set(all_ids)) != 6:
+        return False, "Render service IDs must identify six distinct services"
+    return True, "configured"
+
+
+def _render_service_snapshot(service_id):
+    """Retrieve one service's authenticated Render suspension state.
+
+    Unknown/malformed API responses raise and never become an availability
+    guess. The returned service ID must exactly match the requested ID.
+    """
+    from urllib.parse import quote
+    api_key = os.environ.get("RENDER_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Render API key is not configured")
+    if not isinstance(service_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{5,100}", service_id):
+        raise RuntimeError("Render service ID is invalid")
+    url = _RENDER_API_BASE + "/services/" + quote(service_id, safe="")
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/json",
+        "Authorization": "Bearer " + api_key,
+        "User-Agent": "GoldScalperAI-WaveCoordinator/1",
+    }, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=8) as response:
+            if int(getattr(response, "status", 200)) != 200:
+                raise RuntimeError("Render service lookup returned a non-200 response")
+            raw = response.read(131073)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Render service lookup failed with HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError("Render service status could not be verified") from exc
+    if len(raw) > 131072:
+        raise RuntimeError("Render service response exceeded the safety limit")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Render service response was not valid JSON") from exc
+    if not isinstance(payload, dict) or payload.get("id") != service_id:
+        raise RuntimeError("Render service response identity did not match the requested service")
+    if payload.get("type") != "web_service":
+        raise RuntimeError("Configured Render service is not a web service")
+    suspended = payload.get("suspended")
+    if suspended not in ("suspended", "not_suspended"):
+        raise RuntimeError("Render service response omitted a recognized suspension state")
+    return {
+        "service_id": service_id,
+        "suspended": suspended == "suspended",
+        "suspension_state": suspended,
+        "suspenders": [str(x)[:80] for x in payload.get("suspenders", [])[:10]]
+            if isinstance(payload.get("suspenders", []), list) else [],
+        "service_type": str(payload.get("type") or "")[:40],
+    }
+
+
+def _render_wave_pair_state(wave_id, service_ids=None):
+    """Verify the exact WEBn/BOTn pair via Render's authenticated service API."""
+    if wave_id not in (1, 2, 3):
+        raise ValueError("Invalid wave ID")
+    service_ids = service_ids or _wave_coordinator_service_ids()
+    web_id = service_ids["web"].get(wave_id)
+    bot_id = service_ids["bot"].get(wave_id)
+    if not web_id or not bot_id:
+        raise RuntimeError(f"Render IDs for WEB{wave_id}/BOT{wave_id} are not configured")
+    web = _render_service_snapshot(web_id)
+    bot = _render_service_snapshot(bot_id)
+    return {
+        "wave_id": wave_id,
+        "web": web,
+        "bot": bot,
+        "pair_suspended": bool(web["suspended"] or bot["suspended"]),
+        "pair_available": bool(not web["suspended"] and not bot["suspended"]),
+    }
+
+
+def _wave_readiness_is_fresh(wave_id):
+    with db() as con:
+        row = con.execute(
+            """SELECT wave_id, web_service_id, bot_service_id, web_ready, bot_ready,
+                      (observed_at <= NOW() AND expires_at > NOW()) AS fresh
+                 FROM gs_wave_readiness WHERE wave_id = %s""",
+            (wave_id,),
+        ).fetchone()
+    readiness = _wave_row_dict(row)
+    return bool(
+        readiness
+        and readiness.get("web_service_id") == f"WEB{wave_id}"
+        and readiness.get("bot_service_id") == f"BOT{wave_id}"
+        and readiness.get("web_ready") is True
+        and readiness.get("bot_ready") is True
+        and readiness.get("fresh") is True
+    )
+
+
+def _wave_coordinator_acquire_lease(owner_token):
+    with db() as con:
+        row = con.execute(
+            """UPDATE gs_wave_coordinator_lock
+                  SET lease_owner = %s,
+                      lease_until = NOW() + (%s * INTERVAL '1 second'),
+                      updated_at = NOW()
+                WHERE lock_id = 1 AND lease_until <= NOW()
+                RETURNING lease_owner""",
+            (owner_token, _WAVE_COORDINATOR_LEASE_SECONDS),
+        ).fetchone()
+    return bool(row and _wave_row_dict(row).get("lease_owner") == owner_token)
+
+
+def _wave_coordinator_release_lease(owner_token):
+    with db() as con:
+        con.execute(
+            """UPDATE gs_wave_coordinator_lock
+                  SET lease_owner = NULL, lease_until = NOW(), updated_at = NOW()
+                WHERE lock_id = 1 AND lease_owner = %s""",
+            (owner_token,),
+        )
+
+
+def _wave_coordinator_record_status(enabled, signal, action=None, error=None):
+    with db() as con:
+        con.execute(
+            """INSERT INTO gs_wave_coordinator_status
+                   (control_id, enabled, last_check_at, last_signal, last_action, last_error, updated_at)
+               VALUES (1, %s, NOW(), %s, %s, %s, NOW())
+               ON CONFLICT (control_id) DO UPDATE SET
+                   enabled = EXCLUDED.enabled,
+                   last_check_at = NOW(),
+                   last_signal = EXCLUDED.last_signal,
+                   last_action = EXCLUDED.last_action,
+                   last_error = EXCLUDED.last_error,
+                   updated_at = NOW()""",
+            (bool(enabled), str(signal or "")[:300],
+             str(action or "")[:300] if action else None,
+             str(error or "")[:500] if error else None),
+        )
+
+
+def _wave_coordinator_try_monthly_return(authority):
+    """Return to Wave 1 once per database month, only after Render+pair readiness."""
+    if authority.get("state") != "ACTIVE":
+        return None
+    if authority.get("active_wave") == 1:
+        return None
+    try:
+        window_hours = int(os.environ.get("GS_WAVE_MONTHLY_RETURN_WINDOW_HOURS", "36"))
+    except (TypeError, ValueError):
+        window_hours = 36
+    window_hours = max(1, min(window_hours, 72))
+    with db() as con:
+        row = con.execute(
+            """SELECT to_char(date_trunc('month', NOW()), 'YYYY-MM') AS month_key,
+                      (NOW() < date_trunc('month', NOW()) + (%s * INTERVAL '1 hour')) AS window_open""",
+            (window_hours,),
+        ).fetchone()
+        month_data = _wave_row_dict(row)
+        month_key = month_data.get("month_key") if month_data else None
+        if not month_key:
+            raise WaveAuthorityError("Database month could not be established")
+        if month_data.get("window_open") is not True:
+            return None
+        marker = f"AUTO_MONTHLY_RETURN:{month_key}"
+        prior = con.execute(
+            "SELECT event_id FROM gs_wave_switch_audit WHERE reason = %s AND result = 'COMMITTED' LIMIT 1",
+            (marker,),
+        ).fetchone()
+    if prior:
+        return None
+    wave_one = _render_wave_pair_state(1)
+    if not wave_one["pair_available"] or not _wave_readiness_is_fresh(1):
+        return {"action": "monthly_return_waiting_for_wave1", "marker": marker}
+    result = transition_wave_authority(
+        target_wave=1, expected_epoch=int(authority["epoch"]),
+        actor="render-wave-coordinator", reason=marker,
+    )
+    return {"action": "monthly_return_to_wave1", **result}
+
+
+def _wave_coordinator_cycle(app):
+    """One fail-closed coordinator pass; only verified Render suspension can fail over."""
+    enabled, config_detail = _wave_coordinator_is_configured()
+    if not enabled:
+        _wave_coordinator_record_status(False, config_detail, action="monitoring_only")
+        return
+
+    owner_token = uuid.uuid4().hex
+    if not _wave_coordinator_acquire_lease(owner_token):
+        return
+    try:
+        authority = read_wave_authority()
+        active_wave = int(authority["active_wave"])
+        active_pair = _render_wave_pair_state(active_wave)
+        signal = "render_suspended" if active_pair["pair_suspended"] else "render_not_suspended"
+        action = None
+
+        # Only recover automatically from a BLOCKED state that this coordinator
+        # itself created after a verified Render suspension. A manual owner block
+        # is never overridden by background automation.
+        auto_block = (authority.get("state") == "BLOCKED" and
+                      str(authority.get("last_error") or "").startswith("AUTO_RENDER_SUSPENSION:"))
+
+        if active_pair["pair_suspended"] or auto_block:
+            # If a previously suspended active pair has recovered, restore that
+            # same pair first. This avoids skipping forward merely because an
+            # earlier automatic block is still recorded in the authority row.
+            if (auto_block and not active_pair["pair_suspended"]
+                    and _wave_readiness_is_fresh(active_wave)):
+                result = transition_wave_authority(
+                    target_wave=active_wave, expected_epoch=int(authority["epoch"]),
+                    actor="render-wave-coordinator",
+                    reason=f"AUTO_RENDER_RESUMED:WAVE{active_wave}",
+                )
+                action = f"restored_wave_{active_wave}:{'changed' if result.get('changed') else 'no_change'}"
+            else:
+                next_wave = active_wave + 1
+                if next_wave <= 3:
+                    target_pair = _render_wave_pair_state(next_wave)
+                    if target_pair["pair_available"] and _wave_readiness_is_fresh(next_wave):
+                        result = transition_wave_authority(
+                            target_wave=next_wave, expected_epoch=int(authority["epoch"]),
+                            actor="render-wave-coordinator",
+                            reason=f"AUTO_RENDER_SUSPENSION:WAVE{active_wave}_TO_WAVE{next_wave}",
+                        )
+                        action = f"failover_to_wave_{next_wave}:{'changed' if result.get('changed') else 'no_change'}"
+                    else:
+                        reason = (f"AUTO_RENDER_SUSPENSION:WAVE{active_wave}; "
+                                  f"WAVE{next_wave}_NOT_VERIFIED_READY")
+                        if authority.get("state") != "BLOCKED":
+                            result = block_wave_authority(
+                                expected_epoch=int(authority["epoch"]),
+                                actor="render-wave-coordinator", reason=reason,
+                            )
+                            action = "routing_blocked_waiting_for_next_pair"
+                        else:
+                            action = "routing_remains_blocked_waiting_for_next_pair"
+                else:
+                    reason = f"AUTO_RENDER_SUSPENSION:WAVE{active_wave}; NO_NEXT_WAVE_CONFIGURED"
+                    if authority.get("state") != "BLOCKED":
+                        block_wave_authority(
+                            expected_epoch=int(authority["epoch"]),
+                            actor="render-wave-coordinator", reason=reason,
+                        )
+                    action = "routing_blocked_no_next_wave"
+        else:
+            # Do not react to ordinary health-check failures or unverified usage.
+            # Monthly return is the only non-suspension transition.
+            monthly = _wave_coordinator_try_monthly_return(authority)
+            if monthly:
+                action = monthly.get("action")
+
+        _wave_coordinator_record_status(True, signal, action=action or "no_transition_required")
+    except WaveAuthorityConflict as exc:
+        app.logger.warning("WAVE_COORDINATOR_EPOCH_CONFLICT: %s", str(exc)[:200])
+        _wave_coordinator_record_status(True, "authority_epoch_conflict", error=str(exc))
+    except Exception as exc:
+        # An API error, missing ID, malformed payload, DB error, or stale
+        # readiness signal must never cause a guessed failover.
+        app.logger.exception("WAVE_COORDINATOR_CYCLE_FAILED")
+        try:
+            _wave_coordinator_record_status(True, "signal_unverified", error=type(exc).__name__ + ": " + str(exc)[:350])
+        except Exception:
+            app.logger.exception("WAVE_COORDINATOR_STATUS_WRITE_FAILED")
+    finally:
+        try:
+            _wave_coordinator_release_lease(owner_token)
+        except Exception:
+            app.logger.exception("WAVE_COORDINATOR_LEASE_RELEASE_FAILED")
+
+
+def _wave_coordinator_worker_loop(app):
+    poll_seconds = os.environ.get("GS_WAVE_COORDINATOR_POLL_SECONDS", "45")
+    try:
+        poll_seconds = max(20, min(300, int(poll_seconds)))
+    except (TypeError, ValueError):
+        poll_seconds = _WAVE_COORDINATOR_DEFAULT_POLL_SECONDS
+    local_wave = _wave_coordinator_local_wave()
+    while True:
+        # Each WEB process attests only its own exact WEBn/BOTn pair. This is
+        # what allows a surviving target WEB to refresh its own readiness.
+        if local_wave in (1, 2, 3):
+            try:
+                _wave_coordinator_refresh_local_readiness(local_wave)
+            except Exception as exc:
+                app.logger.warning("WAVE_LOCAL_READINESS_REFRESH_FAILED wave=%s error_type=%s",
+                                   local_wave, type(exc).__name__)
+        try:
+            _wave_coordinator_cycle(app)
+        except Exception:
+            app.logger.exception("WAVE_COORDINATOR_WORKER_UNHANDLED")
+        time.sleep(poll_seconds)
+
+
+def _start_wave_coordinator_worker(app):
+    """Start one coordinator/readiness thread per process; DB lease is global."""
+    global _wave_coordinator_worker_started
+    with _wave_coordinator_worker_lock:
+        if _wave_coordinator_worker_started:
+            return
+        worker = threading.Thread(
+            target=_wave_coordinator_worker_loop,
+            args=(app,),
+            name="gold-scalper-wave-coordinator",
+            daemon=True,
+        )
+        worker.start()
+        _wave_coordinator_worker_started = True
+        app.logger.info("WAVE_COORDINATOR_WORKER_STARTED")
 
 def token_hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
@@ -1860,6 +2324,28 @@ def create_app():
             "readiness_ttl_seconds": ttl,
             "bot_version": detail["bot_version"],
         }
+
+    @app.get("/api/wave/coordinator/status")
+    def wave_coordinator_status():
+        """Expose non-secret coordinator state for operations monitoring."""
+        try:
+            with db() as con:
+                row = con.execute(
+                    """SELECT enabled, last_check_at, last_signal, last_action, last_error
+                         FROM gs_wave_coordinator_status WHERE control_id = 1"""
+                ).fetchone()
+            state = _wave_row_dict(row)
+            if not state:
+                return jsonify({"ok": True, "configured": False,
+                                "status": "not_started"}), 200
+            checked = state.get("last_check_at")
+            state["last_check_at"] = checked.isoformat() if checked else None
+            # Do not disclose service IDs, API credentials, or internal exception details.
+            state["last_error"] = ("coordinator_check_failed" if state.get("last_error") else None)
+            return _wave_response_headers(jsonify({"ok": True, **state})), 200
+        except Exception:
+            app.logger.exception("WAVE_COORDINATOR_STATUS_READ_FAILED")
+            return jsonify({"ok": False, "status": "unavailable"}), 503
 
     # Owner-only wave authority controls. The global authentication middleware
     # requires a valid access JWT, verifies the DB-backed owner identity for all
@@ -3643,6 +4129,7 @@ def create_app():
         return jsonify({"ok": True, "license_id": license_id, "status": "revoked"})
 
     _start_whatsapp_worker(app)
+    _start_wave_coordinator_worker(app)
 
     @app.errorhandler(BotBridgeError)
     def bot_bridge_failure(error):
