@@ -12,7 +12,7 @@ Required environment variables:
     WEB_SHARED_SECRET
     BOT_API_URLS (comma-separated; BOT_API_URL remains supported)
     Optional automatic wave coordinator:
-        RENDER_API_KEY (read-only service access)
+        RENDER_API_KEY_WAVE_1/2/3 (read-only service access, one key per Render workspace)
         GS_RENDER_WEB_SERVICE_ID_WAVE_1/2/3
         GS_RENDER_BOT_SERVICE_ID_WAVE_1/2/3
 """
@@ -1159,11 +1159,23 @@ def _wave_coordinator_service_ids():
     return result
 
 
+def _render_api_key_for_wave(wave_id):
+    """Return the API key for the Render workspace that owns this wave."""
+    if isinstance(wave_id, bool) or wave_id not in (1, 2, 3):
+        raise ValueError("Invalid Render wave ID")
+    api_key = os.environ.get(f"RENDER_API_KEY_WAVE_{wave_id}", "").strip()
+    if not api_key:
+        raise RuntimeError(f"RENDER_API_KEY_WAVE_{wave_id}_missing")
+    return api_key
+
+
 def _wave_coordinator_is_configured():
     if os.environ.get("GS_WAVE_COORDINATOR_ENABLED", "true").strip().lower() not in ("1", "true", "yes", "on"):
         return False, "disabled_by_configuration"
-    if not os.environ.get("RENDER_API_KEY", "").strip():
-        return False, "RENDER_API_KEY_missing"
+    missing_keys = [f"RENDER_API_KEY_WAVE_{w}" for w in (1, 2, 3)
+                    if not os.environ.get(f"RENDER_API_KEY_WAVE_{w}", "").strip()]
+    if missing_keys:
+        return False, "Render API keys missing: " + ",".join(missing_keys)
     ids = _wave_coordinator_service_ids()
     missing = [f"WEB{w}" for w in (1, 2, 3) if w not in ids["web"]]
     missing += [f"BOT{w}" for w in (1, 2, 3) if w not in ids["bot"]]
@@ -1175,16 +1187,14 @@ def _wave_coordinator_is_configured():
     return True, "configured"
 
 
-def _render_service_snapshot(service_id):
-    """Retrieve one service's authenticated Render suspension state.
+def _render_service_snapshot(service_id, wave_id):
+    """Retrieve a service state using the API key for its owning wave.
 
     Unknown/malformed API responses raise and never become an availability
     guess. The returned service ID must exactly match the requested ID.
     """
     from urllib.parse import quote
-    api_key = os.environ.get("RENDER_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("Render API key is not configured")
+    api_key = _render_api_key_for_wave(wave_id)
     if not isinstance(service_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{5,100}", service_id):
         raise RuntimeError("Render service ID is invalid")
     url = _RENDER_API_BASE + "/services/" + quote(service_id, safe="")
@@ -1234,8 +1244,8 @@ def _render_wave_pair_state(wave_id, service_ids=None):
     bot_id = service_ids["bot"].get(wave_id)
     if not web_id or not bot_id:
         raise RuntimeError(f"Render IDs for WEB{wave_id}/BOT{wave_id} are not configured")
-    web = _render_service_snapshot(web_id)
-    bot = _render_service_snapshot(bot_id)
+    web = _render_service_snapshot(web_id, wave_id)
+    bot = _render_service_snapshot(bot_id, wave_id)
     return {
         "wave_id": wave_id,
         "web": web,
