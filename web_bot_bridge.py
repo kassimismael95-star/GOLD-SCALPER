@@ -84,7 +84,11 @@ class BotBridge:
     has already committed the operation.
     """
 
-    def __init__(self, base_url=None, secret=None, timeout=7, urls=None):
+    def __init__(self, base_url=None, secret=None, timeout=7, urls=None, route_resolver=None):
+        # In production the WEB app supplies a resolver backed by the shared
+        # Neon wave authority. When present, it is the sole source of routing;
+        # the legacy multi-upstream pool is never consulted as a fallback.
+        self.route_resolver = route_resolver
         if urls is not None:
             raw_urls = urls
         elif base_url is not None:
@@ -179,6 +183,43 @@ class BotBridge:
         return result
 
     def _ordered_urls(self):
+        if self.route_resolver is None:
+            raise BotBridgeError(503, "Shared wave authority is required; BOT routing is blocked.")
+        if self.route_resolver is not None:
+            try:
+                route = self.route_resolver()
+            except BotBridgeError:
+                raise
+            except Exception as exc:
+                raise BotBridgeError(503, "Shared wave authority is unavailable; BOT routing is blocked.") from exc
+            if not isinstance(route, dict):
+                raise BotBridgeError(503, "Shared wave authority returned an invalid BOT route.")
+            wave = route.get("active_wave")
+            epoch = route.get("epoch")
+            state = route.get("state")
+            service_id = route.get("service_id")
+            base_url = route.get("base_url")
+            if (isinstance(wave, bool) or wave not in (1, 2, 3)
+                    or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
+                    or state != "ACTIVE" or service_id != "BOT%d" % wave
+                    or not isinstance(base_url, str) or not base_url):
+                raise BotBridgeError(503, "Shared wave authority is blocked or has an invalid BOT pairing.")
+            try:
+                parsed = urlsplit(base_url)
+                port = parsed.port
+            except ValueError as exc:
+                raise BotBridgeError(503, "The active wave BOT endpoint is invalid.") from exc
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+                    or parsed.password or parsed.query or parsed.fragment
+                    or parsed.path not in ("", "/")
+                    or (port is not None and not (1 <= port <= 65535))):
+                raise BotBridgeError(503, "The active wave BOT endpoint is invalid.")
+            # Exactly one candidate: GET retry and mutation retry cannot drift
+            # to a different wave or BOT service.
+            self._active_route_log = (wave, epoch, service_id)
+            self._active_route_identity = (str(wave), str(epoch))
+            return [base_url.rstrip("/")]
+
         now = time.monotonic()
         with self._lock:
             healthy = [u for u in self.base_urls if self._unhealthy_until.get(u, 0) <= now]
@@ -224,18 +265,30 @@ class BotBridge:
         if len(raw) > MAX_REQUEST_BYTES:
             raise BotBridgeError(413, "Request payload is too large.")
 
+        urls = self._ordered_urls()
+        route_identity = getattr(self, "_active_route_identity", None)
+        if not route_identity or len(route_identity) != 2:
+            raise BotBridgeError(503, "Shared wave authority identity is unavailable; BOT routing is blocked.")
+        wave_id, wave_epoch = route_identity
         timestamp = "%.6f" % time.time()
         canonical = "\n".join((timestamp, method, target, actor, role,
-                                hashlib.sha256(raw).hexdigest()))
+                                hashlib.sha256(raw).hexdigest(), wave_id, wave_epoch))
         signature = hmac.new(self.secret.encode("utf-8"), canonical.encode("utf-8"),
                              hashlib.sha256).hexdigest()
         headers = {
             "Accept": "application/json", "Content-Type": "application/json",
             "X-Web-Timestamp": timestamp, "X-Web-Actor": actor,
             "X-Web-Role": role, "X-Web-Signature": signature,
+            "X-GS-Wave-ID": wave_id, "X-GS-Wave-Epoch": wave_epoch,
         }
 
-        urls = self._ordered_urls()
+        if self.route_resolver is not None:
+            route_info = getattr(self, "_active_route_log", None)
+            if route_info:
+                logging.getLogger("gold_scalper.web_bot_bridge").debug(
+                    "BOT_WAVE_ROUTE wave=%s epoch=%s service=%s method=%s path=%s",
+                    route_info[0], route_info[1], route_info[2], method, path
+                )
         if not urls:
             urls = [self.base_urls[0]]
         # Reads are safe to retry. Mutations are sent to exactly one upstream;
