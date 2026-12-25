@@ -55,6 +55,117 @@ function normalizeApiBase(value: string): string | null {
 }
 
 const API_BASE_URLS = DEFAULT_WEB_API_URLS.map((url) => url.replace(/\/+$/, ''));
+
+/** Snapshot returned by the shared Neon-backed wave authority. */
+export interface WaveAuthoritySnapshot {
+  active_wave: 1 | 2 | 3;
+  epoch: number;
+  state: 'ACTIVE' | 'BLOCKED';
+  pending_wave: number | null;
+  changed_at: string | null;
+  routing_allowed: boolean;
+  local_web: {
+    service_id: string;
+    configured_wave: number | null;
+    is_active_wave_instance: boolean;
+  };
+}
+
+const WAVE_AUTHORITY_ENDPOINT = '/api/wave/current';
+const WAVE_AUTHORITY_CACHE_MS = 2500;
+const WAVE_AUTHORITY_FAILURE_CACHE_MS = 500;
+const WAVE_AUTHORITY_TIMEOUT_MS = 3500;
+let cachedWaveAuthority: WaveAuthoritySnapshot | null = null;
+let cachedWaveAuthorityUntil = 0;
+let waveAuthorityRequest: Promise<WaveAuthoritySnapshot | null> | null = null;
+
+function parseWaveAuthority(payload: unknown): WaveAuthoritySnapshot | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const root = payload as Record<string, unknown>;
+  const authority = root.authority;
+  const localWeb = root.local_web;
+  if (!root.ok || !authority || typeof authority !== 'object' || Array.isArray(authority) ||
+      !localWeb || typeof localWeb !== 'object' || Array.isArray(localWeb)) return null;
+  const value = authority as Record<string, unknown>;
+  const local = localWeb as Record<string, unknown>;
+  const wave = value.active_wave;
+  const epoch = value.epoch;
+  const state = value.state;
+  if ((wave !== 1 && wave !== 2 && wave !== 3) ||
+      typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 ||
+      (state !== 'ACTIVE' && state !== 'BLOCKED') ||
+      typeof root.routing_allowed !== 'boolean' ||
+      typeof local.service_id !== 'string') return null;
+  return {
+    active_wave: wave,
+    epoch,
+    state,
+    pending_wave: typeof value.pending_wave === 'number' ? value.pending_wave : null,
+    changed_at: typeof value.changed_at === 'string' ? value.changed_at : null,
+    routing_allowed: root.routing_allowed,
+    local_web: {
+      service_id: local.service_id,
+      configured_wave: typeof local.configured_wave === 'number' ? local.configured_wave : null,
+      is_active_wave_instance: local.is_active_wave_instance === true,
+    },
+  };
+}
+
+/**
+ * Read the single shared wave decision. No wave is inferred when every WEB
+ * endpoint is unavailable or the authority response is invalid. The short
+ * cache reduces dashboard polling while keeping owner switches visible quickly.
+ */
+export async function getWaveAuthority(forceRefresh = false): Promise<WaveAuthoritySnapshot | null> {
+  if (!isBrowser()) return null;
+  const now = Date.now();
+  if (!forceRefresh && now < cachedWaveAuthorityUntil) return cachedWaveAuthority;
+  if (waveAuthorityRequest) return waveAuthorityRequest;
+
+  waveAuthorityRequest = (async () => {
+    for (const base of API_BASE_URLS) {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), WAVE_AUTHORITY_TIMEOUT_MS);
+      try {
+        const response = await fetch(`${base}${WAVE_AUTHORITY_ENDPOINT}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!response.ok) continue;
+        const payload: unknown = await response.json().catch(() => null);
+        const snapshot = parseWaveAuthority(payload);
+        if (!snapshot) continue;
+        cachedWaveAuthority = snapshot;
+        cachedWaveAuthorityUntil = Date.now() + WAVE_AUTHORITY_CACHE_MS;
+        diagnostic('WAVE_AUTHORITY_READ', {
+          activeWave: snapshot.active_wave,
+          epoch: snapshot.epoch,
+          state: snapshot.state,
+          routingAllowed: snapshot.routing_allowed,
+        });
+        return snapshot;
+      } catch {
+        // Try the next WEB only to read the same shared authority; never
+        // manufacture a wave value or mark routing as allowed.
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+    cachedWaveAuthority = null;
+    cachedWaveAuthorityUntil = Date.now() + WAVE_AUTHORITY_FAILURE_CACHE_MS;
+    diagnosticError('WAVE_AUTHORITY_UNAVAILABLE', { routingAllowed: false });
+    return null;
+  })();
+
+  try {
+    return await waveAuthorityRequest;
+  } finally {
+    waveAuthorityRequest = null;
+  }
+}
+
 const WEB_FAILURE_COOLDOWN_MS = 20000;
 const WEB_ATTEMPT_TIMEOUT_MS = 12000;
 // Render health checks include a database round-trip; allow a waking service
@@ -103,6 +214,18 @@ async function fetchWebApi(
   method: ApiMethod
 ): Promise<Response> {
   let candidates = orderedWebBases(method);
+  // Every dashboard request first consults the shared authority (except the
+  // authority endpoints themselves, which are the bootstrap source). When the
+  // authority is ACTIVE, prefer its matching WEB deployment. The other WEB
+  // deployments remain transport fallbacks because all three share the same
+  // Neon authority; the backend bridge still enforces the paired BOT identity.
+  if (endpoint !== WAVE_AUTHORITY_ENDPOINT && endpoint !== '/api/wave/readiness') {
+    const authority = await getWaveAuthority();
+    if (authority?.state === 'ACTIVE' && authority.routing_allowed) {
+      const activeBase = API_BASE_URLS[authority.active_wave - 1];
+      if (activeBase) candidates = [activeBase, ...candidates.filter((base) => base !== activeBase)];
+    }
+  }
   // Activation is retried only with its stable idempotency key. First probe
   // every candidate's real WEB health endpoint concurrently, then attempt
   // activation only against healthy services, in the configured priority order.
@@ -117,7 +240,7 @@ async function fetchWebApi(
     }
   }
   const safeToRetry = method === 'GET' || idempotentActivation;
-  if (idempotentActivation) candidates = [...API_BASE_URLS]; // Always health-check every WEB service, including those in cooldown.
+  if (idempotentActivation) candidates = [...candidates, ...API_BASE_URLS.filter((base) => !candidates.includes(base))]; // Health-check every WEB service, retaining the authority-selected preference.
   let lastError: unknown;
   let activationTimeouts = 0;
   const externalSignal = init.signal;
