@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 from contextlib import contextmanager
 from email.message import EmailMessage
@@ -52,6 +53,34 @@ DEFAULT_BOT_API_URLS = (
     "https://gold-trading-bot-1h2n.onrender.com",
     "https://gold-trading-bot-lrqo.onrender.com",
 )
+
+# Immutable service-pair contract. Each WEB deployment is paired with exactly
+# one BOT deployment; the shared wave authority selects the active pair. These
+# URLs are independently overridable per Render environment without changing
+# the service identity contract.
+WAVE_BOT_SERVICE_IDS = {1: "BOT1", 2: "BOT2", 3: "BOT3"}
+WAVE_BOT_DEFAULT_URLS = {
+    1: DEFAULT_BOT_API_URLS[0],
+    2: DEFAULT_BOT_API_URLS[1],
+    3: DEFAULT_BOT_API_URLS[2],
+}
+
+
+def configured_wave_bot_pair(wave_id):
+    """Return the configured BOT identity/URL for a wave, or fail closed."""
+    if isinstance(wave_id, bool) or wave_id not in (1, 2, 3):
+        raise ValueError("A valid wave ID is required")
+    url = (os.environ.get(f"GS_BOT_API_URL_WAVE_{wave_id}") or
+           WAVE_BOT_DEFAULT_URLS[wave_id]).strip().rstrip("/")
+    from urllib.parse import urlsplit
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or
+            parsed.password or parsed.query or parsed.fragment or
+            parsed.path not in ("", "/")):
+        raise RuntimeError(f"GS_BOT_API_URL_WAVE_{wave_id} must be a valid HTTPS BOT base URL")
+    return {"service_id": WAVE_BOT_SERVICE_IDS[wave_id], "base_url": url}
+
+
 BOT_REQUEST_TIMEOUT_SECONDS = max(3, min(20, int(os.environ.get("BOT_REQUEST_TIMEOUT_SECONDS", "7"))))
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -385,7 +414,299 @@ def init_db():
         """)
         con.execute("CREATE INDEX IF NOT EXISTS ix_wix_admin_audit_created ON wix_admin_audit(created_at DESC)")
 
+        # Shared WEB wave authority. All three WEB deployments point at the
+        # same Neon database, so this schema is common to all of them. The
+        # initial authority is deliberately BLOCKED: no service may infer that
+        # Wave 1 is operational until a later proportion records fresh paired
+        # WEB/BOT readiness and implements the controlled activation path.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS gs_wave_control (
+                control_id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (control_id = 1),
+                active_wave SMALLINT NOT NULL DEFAULT 1
+                    CHECK (active_wave BETWEEN 1 AND 3),
+                epoch BIGINT NOT NULL DEFAULT 0 CHECK (epoch >= 0),
+                state TEXT NOT NULL DEFAULT 'BLOCKED'
+                    CHECK (state IN ('ACTIVE', 'BLOCKED')),
+                pending_wave SMALLINT
+                    CHECK (pending_wave IS NULL OR pending_wave BETWEEN 1 AND 3),
+                changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                changed_by TEXT NOT NULL DEFAULT 'bootstrap',
+                last_error TEXT
+            )
+        """)
+        # Insert only when the singleton does not exist. Never reset an
+        # established active wave or epoch during application startup.
+        con.execute("""
+            INSERT INTO gs_wave_control
+                (control_id, active_wave, epoch, state, pending_wave,
+                 changed_at, changed_by, last_error)
+            VALUES (1, 1, 0, 'BLOCKED', NULL, NOW(), 'bootstrap',
+                    'Awaiting verified paired-service readiness')
+            ON CONFLICT (control_id) DO NOTHING
+        """)
 
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS gs_wave_readiness (
+                wave_id SMALLINT PRIMARY KEY CHECK (wave_id BETWEEN 1 AND 3),
+                web_service_id TEXT NOT NULL,
+                bot_service_id TEXT NOT NULL,
+                web_ready BOOLEAN NOT NULL DEFAULT FALSE,
+                bot_ready BOOLEAN NOT NULL DEFAULT FALSE,
+                observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                web_revision TEXT,
+                bot_revision TEXT,
+                detail TEXT,
+                CHECK (expires_at >= observed_at)
+            )
+        """)
+        # Seed identities, not readiness. Fresh readiness must be explicitly
+        # observed later; these rows expire immediately and cannot activate a
+        # wave by themselves.
+        con.execute("""
+            INSERT INTO gs_wave_readiness
+                (wave_id, web_service_id, bot_service_id, web_ready, bot_ready,
+                 observed_at, expires_at, detail)
+            VALUES
+                (1, 'WEB1', 'BOT1', FALSE, FALSE, NOW(), NOW(),
+                 'Not yet health-checked'),
+                (2, 'WEB2', 'BOT2', FALSE, FALSE, NOW(), NOW(),
+                 'Not yet health-checked'),
+                (3, 'WEB3', 'BOT3', FALSE, FALSE, NOW(), NOW(),
+                 'Not yet health-checked')
+            ON CONFLICT (wave_id) DO NOTHING
+        """)
+        con.execute("""
+            CREATE INDEX IF NOT EXISTS ix_gs_wave_readiness_expiry
+            ON gs_wave_readiness(expires_at)
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS gs_wave_switch_audit (
+                event_id UUID PRIMARY KEY,
+                from_wave SMALLINT CHECK (from_wave IS NULL OR from_wave BETWEEN 1 AND 3),
+                to_wave SMALLINT CHECK (to_wave IS NULL OR to_wave BETWEEN 1 AND 3),
+                previous_epoch BIGINT CHECK (previous_epoch IS NULL OR previous_epoch >= 0),
+                new_epoch BIGINT CHECK (new_epoch IS NULL OR new_epoch >= 0),
+                actor TEXT NOT NULL,
+                result TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                reason TEXT
+            )
+        """)
+        con.execute("""
+            CREATE INDEX IF NOT EXISTS ix_gs_wave_switch_audit_created
+            ON gs_wave_switch_audit(created_at DESC)
+        """)
+        # Keep the switch audit append-only at the database layer. The later
+        # switch implementation will insert events but cannot rewrite history.
+        con.execute("""
+            CREATE OR REPLACE FUNCTION reject_gs_wave_audit_mutation()
+            RETURNS TRIGGER AS $$
+            BEGIN
+                RAISE EXCEPTION 'gs_wave_switch_audit is append-only';
+            END;
+            $$ LANGUAGE plpgsql
+        """)
+        con.execute("DROP TRIGGER IF EXISTS trg_gs_wave_audit_append_only ON gs_wave_switch_audit")
+        con.execute("""
+            CREATE TRIGGER trg_gs_wave_audit_append_only
+            BEFORE UPDATE OR DELETE ON gs_wave_switch_audit
+            FOR EACH ROW EXECUTE FUNCTION reject_gs_wave_audit_mutation()
+        """)
+
+
+
+class WaveAuthorityError(RuntimeError):
+    """Base exception for safe wave-authority operations."""
+
+
+class WaveAuthorityConflict(WaveAuthorityError):
+    """Raised when a caller's expected authority epoch is stale."""
+
+
+def _wave_row_dict(row):
+    """Return a detached dict from a psycopg row or mapping."""
+    if row is None:
+        return None
+    return dict(row)
+
+
+def read_wave_authority():
+    """Read the singleton WEB wave authority; never infer a fallback wave.
+
+    A missing row, database failure, or invalid state is an error. Callers must
+    fail closed rather than choose a WEB/BOT pair independently.
+    """
+    with db() as con:
+        row = con.execute(
+            """SELECT control_id, active_wave, epoch, state, pending_wave,
+                      changed_at, changed_by, last_error
+                 FROM gs_wave_control WHERE control_id = 1"""
+        ).fetchone()
+    authority = _wave_row_dict(row)
+    if not authority:
+        raise WaveAuthorityError("Wave authority row is missing")
+    if authority.get("state") not in ("ACTIVE", "BLOCKED"):
+        raise WaveAuthorityError("Wave authority state is invalid")
+    wave = authority.get("active_wave")
+    epoch = authority.get("epoch")
+    if wave not in (1, 2, 3) or not isinstance(epoch, int) or epoch < 0:
+        raise WaveAuthorityError("Wave authority values are invalid")
+    return authority
+
+
+def transition_wave_authority(target_wave, expected_epoch, actor, reason=""):
+    """Atomically activate a target wave only with fresh paired readiness.
+
+    The singleton row is locked FOR UPDATE before validating the caller's
+    epoch. A concurrent caller therefore observes the committed epoch and
+    cannot overwrite a newer decision. Readiness is checked inside the same
+    transaction. The function intentionally has no HTTP route in this
+    proportion; a later proportion will add authenticated administration.
+    """
+    if target_wave not in (1, 2, 3):
+        raise ValueError("target_wave must be 1, 2, or 3")
+    if not isinstance(expected_epoch, int) or expected_epoch < 0:
+        raise ValueError("expected_epoch must be a non-negative integer")
+    actor = str(actor or "").strip()[:200]
+    if not actor:
+        raise ValueError("actor is required")
+    reason = str(reason or "").strip()[:1000]
+
+    with db() as con:
+        current = con.execute(
+            """SELECT control_id, active_wave, epoch, state, pending_wave
+                 FROM gs_wave_control
+                WHERE control_id = 1
+                FOR UPDATE"""
+        ).fetchone()
+        current = _wave_row_dict(current)
+        if not current:
+            raise WaveAuthorityError("Wave authority row is missing")
+        if current.get("epoch") != expected_epoch:
+            raise WaveAuthorityConflict("Wave authority epoch changed; reload before retrying")
+
+        readiness = con.execute(
+            """SELECT wave_id, web_service_id, bot_service_id,
+                      web_ready, bot_ready, observed_at, expires_at
+                 FROM gs_wave_readiness
+                WHERE wave_id = %s
+                FOR SHARE""",
+            (target_wave,),
+        ).fetchone()
+        readiness = _wave_row_dict(readiness)
+        expected_web = f"WEB{target_wave}"
+        expected_bot = f"BOT{target_wave}"
+        ready = bool(
+            readiness
+            and readiness.get("web_service_id") == expected_web
+            and readiness.get("bot_service_id") == expected_bot
+            and readiness.get("web_ready") is True
+            and readiness.get("bot_ready") is True
+        )
+        if not ready:
+            raise WaveAuthorityError("Target WEB/BOT pair is not verified ready")
+
+        fresh = con.execute(
+            """SELECT (expires_at > NOW() AND observed_at <= NOW()) AS fresh
+                 FROM gs_wave_readiness WHERE wave_id = %s""",
+            (target_wave,),
+        ).fetchone()
+        fresh = _wave_row_dict(fresh)
+        if not fresh or fresh.get("fresh") is not True:
+            raise WaveAuthorityError("Target WEB/BOT readiness is stale or expired")
+
+        previous_wave = current["active_wave"]
+        previous_epoch = current["epoch"]
+        if current.get("state") == "ACTIVE" and previous_wave == target_wave:
+            return {
+                "changed": False,
+                "active_wave": previous_wave,
+                "epoch": previous_epoch,
+                "state": "ACTIVE",
+            }
+
+        new_epoch = previous_epoch + 1
+        con.execute(
+            """UPDATE gs_wave_control
+                  SET active_wave = %s, epoch = %s, state = 'ACTIVE',
+                      pending_wave = NULL, changed_at = NOW(),
+                      changed_by = %s, last_error = NULL
+                WHERE control_id = 1""",
+            (target_wave, new_epoch, actor),
+        )
+        con.execute(
+            """INSERT INTO gs_wave_switch_audit
+                 (event_id, from_wave, to_wave, previous_epoch, new_epoch,
+                  actor, result, reason)
+               VALUES (%s, %s, %s, %s, %s, %s, 'COMMITTED', %s)""",
+            (uuid.uuid4(), previous_wave, target_wave, previous_epoch,
+             new_epoch, actor, reason),
+        )
+        return {
+            "changed": True,
+            "active_wave": target_wave,
+            "epoch": new_epoch,
+            "state": "ACTIVE",
+        }
+
+
+def block_wave_authority(expected_epoch, actor, reason):
+    """Atomically revoke routing authority and advance the epoch.
+
+    Blocking does not depend on target readiness. Advancing the epoch makes
+    previously cached authority snapshots distinguishable from the new
+    fail-closed state.
+    """
+    if not isinstance(expected_epoch, int) or expected_epoch < 0:
+        raise ValueError("expected_epoch must be a non-negative integer")
+    actor = str(actor or "").strip()[:200]
+    reason = str(reason or "").strip()[:1000]
+    if not actor or not reason:
+        raise ValueError("actor and reason are required")
+
+    with db() as con:
+        current = con.execute(
+            """SELECT active_wave, epoch, state
+                 FROM gs_wave_control WHERE control_id = 1 FOR UPDATE"""
+        ).fetchone()
+        current = _wave_row_dict(current)
+        if not current:
+            raise WaveAuthorityError("Wave authority row is missing")
+        if current.get("epoch") != expected_epoch:
+            raise WaveAuthorityConflict("Wave authority epoch changed; reload before retrying")
+        previous_wave = current["active_wave"]
+        previous_epoch = current["epoch"]
+        if current.get("state") == "BLOCKED":
+            return {
+                "changed": False,
+                "active_wave": previous_wave,
+                "epoch": previous_epoch,
+                "state": "BLOCKED",
+            }
+        new_epoch = previous_epoch + 1
+        con.execute(
+            """UPDATE gs_wave_control
+                  SET epoch = %s, state = 'BLOCKED', pending_wave = NULL,
+                      changed_at = NOW(), changed_by = %s, last_error = %s
+                WHERE control_id = 1""",
+            (new_epoch, actor, reason),
+        )
+        con.execute(
+            """INSERT INTO gs_wave_switch_audit
+                 (event_id, from_wave, to_wave, previous_epoch, new_epoch,
+                  actor, result, reason)
+               VALUES (%s, %s, NULL, %s, %s, %s, 'BLOCKED', %s)""",
+            (uuid.uuid4(), previous_wave, previous_epoch, new_epoch,
+             actor, reason),
+        )
+        return {
+            "changed": True,
+            "active_wave": previous_wave,
+            "epoch": new_epoch,
+            "state": "BLOCKED",
+        }
 
 def _whatsapp_is_configured() -> bool:
     return bool(
@@ -1155,6 +1476,10 @@ def create_app():
         public_paths = {
             "/",
             "/api/health",
+            # Public, read-only wave-control endpoints. They expose no secrets
+            # and must remain reachable by the dashboard, connector and EA.
+            "/api/wave/current",
+            "/api/wave/readiness",
             "/api/auth/register",
             "/api/auth/login",
             "/api/auth/verify-email",
@@ -1303,6 +1628,391 @@ def create_app():
                 "database": "unavailable",
                 "instance": os.environ.get("RENDER_SERVICE_ID", "web"),
             }), 503
+
+    # Shared wave-control read APIs. All WEB deployments use the same Neon
+    # database; these endpoints never choose a fallback wave and never mutate
+    # authority. A blocked or unreadable authority must be visible to callers.
+    def _configured_web_wave():
+        raw = (os.environ.get("GS_WEB_WAVE_ID") or os.environ.get("GS_WAVE_ID") or "").strip()
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value in (1, 2, 3) else None
+
+    def _web_service_identity():
+        configured_wave = _configured_web_wave()
+        configured_id = os.environ.get("GS_WEB_SERVICE_ID", "").strip().upper()
+        if configured_id:
+            return configured_id
+        if configured_wave in (1, 2, 3):
+            return f"WEB{configured_wave}"
+        return "UNKNOWN"
+
+    def _wave_response_headers(response):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.get("/api/wave/current")
+    def wave_current():
+        """Return the one shared authority snapshot; never infer a default wave."""
+        try:
+            authority = read_wave_authority()
+            local_wave = _configured_web_wave()
+            payload = {
+                "ok": True,
+                "authority": {
+                    "active_wave": int(authority["active_wave"]),
+                    "epoch": int(authority["epoch"]),
+                    "state": str(authority["state"]),
+                    "pending_wave": authority.get("pending_wave"),
+                    "changed_at": authority.get("changed_at").isoformat()
+                        if authority.get("changed_at") else None,
+                },
+                "routing_allowed": authority["state"] == "ACTIVE",
+                "local_web": {
+                    "service_id": _web_service_identity(),
+                    "configured_wave": local_wave,
+                    "is_active_wave_instance": (
+                        local_wave is not None
+                        and local_wave == int(authority["active_wave"])
+                    ),
+                },
+            }
+            return _wave_response_headers(jsonify(payload)), 200
+        except Exception:
+            app.logger.exception("WAVE_AUTHORITY_READ_FAILED endpoint=current")
+            response = jsonify({
+                "ok": False,
+                "error": "Wave authority is unavailable; routing must remain blocked.",
+                "routing_allowed": False,
+                "authority": None,
+            })
+            return _wave_response_headers(response), 503
+
+    @app.get("/api/wave/readiness")
+    def wave_readiness():
+        """Report this WEB instance and the stored paired readiness snapshot.
+
+        This endpoint does not mark a BOT ready. BOT readiness must be written
+        only by a later authenticated health-observation workflow.
+        """
+        local_wave = _configured_web_wave()
+        service_id = _web_service_identity()
+        try:
+            authority = read_wave_authority()
+            with db() as con:
+                con.execute("SELECT 1").fetchone()
+                stored = None
+                if local_wave in (1, 2, 3):
+                    stored = con.execute(
+                        """SELECT wave_id, web_service_id, bot_service_id,
+                                  web_ready, bot_ready, observed_at, expires_at,
+                                  web_revision, bot_revision, detail,
+                                  (expires_at > NOW() AND observed_at <= NOW()) AS fresh
+                             FROM gs_wave_readiness WHERE wave_id = %s""",
+                        (local_wave,),
+                    ).fetchone()
+            stored = _wave_row_dict(stored)
+            identity_ok = (
+                local_wave in (1, 2, 3)
+                and service_id == f"WEB{local_wave}"
+            )
+            web_ready = bool(identity_ok)
+            bot_ready = bool(
+                stored
+                and stored.get("bot_service_id") == f"BOT{local_wave}"
+                and stored.get("bot_ready") is True
+                and stored.get("fresh") is True
+            )
+            stored_web_ready = bool(
+                stored
+                and stored.get("web_service_id") == f"WEB{local_wave}"
+                and stored.get("web_ready") is True
+                and stored.get("fresh") is True
+            )
+            pair = configured_wave_bot_pair(local_wave) if local_wave in (1, 2, 3) else None
+            payload = {
+                "ok": True,
+                "service": "WEB",
+                "service_id": service_id,
+                "configured_wave": local_wave,
+                "paired_bot_service_id": pair["service_id"] if pair else None,
+                "paired_bot_endpoint_configured": bool(pair and pair.get("base_url")),
+                "identity_configured": identity_ok,
+                "database_ready": True,
+                "authority_state": authority["state"],
+                "authority_epoch": int(authority["epoch"]),
+                "local_web_ready": web_ready,
+                "recorded_web_ready": stored_web_ready,
+                "paired_bot_ready": bot_ready,
+                "pair_ready": bool(stored_web_ready and bot_ready),
+                "readiness_expires_at": stored.get("expires_at").isoformat()
+                    if stored and stored.get("expires_at") else None,
+            }
+            status = 200 if identity_ok else 503
+            return _wave_response_headers(jsonify(payload)), status
+        except Exception:
+            app.logger.exception("WAVE_READINESS_CHECK_FAILED")
+            response = jsonify({
+                "ok": False,
+                "service": "WEB",
+                "service_id": service_id,
+                "configured_wave": local_wave,
+                "paired_bot_service_id": WAVE_BOT_SERVICE_IDS.get(local_wave),
+                "paired_bot_endpoint_configured": False,
+                "database_ready": False,
+                "local_web_ready": False,
+                "paired_bot_ready": False,
+                "pair_ready": False,
+                "routing_allowed": False,
+            })
+            return _wave_response_headers(response), 503
+
+    def _probe_and_record_wave_pair_readiness(wave_id):
+        """Probe this WEB instance and its exact paired BOT, then persist a short-lived attestation."""
+        if wave_id not in (1, 2, 3):
+            raise WaveAuthorityError("A valid target wave is required")
+        local_wave = _configured_web_wave()
+        local_service = _web_service_identity()
+        expected_web = f"WEB{wave_id}"
+        expected_bot = f"BOT{wave_id}"
+        if local_wave != wave_id or local_service != expected_web:
+            raise WaveAuthorityError(
+                f"Readiness must be refreshed by the paired {expected_web} deployment"
+            )
+
+        pair = configured_wave_bot_pair(wave_id)
+        probe_url = pair["base_url"].rstrip("/") + "/api/v1/wave/identity"
+        req = urllib.request.Request(
+            probe_url,
+            headers={"Accept": "application/json", "Cache-Control": "no-cache"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=BOT_REQUEST_TIMEOUT_SECONDS) as response:
+                if int(getattr(response, "status", 200)) != 200:
+                    raise WaveAuthorityError("Paired BOT readiness probe returned a non-200 status")
+                raw = response.read(65537)
+            if len(raw) > 65536:
+                raise WaveAuthorityError("Paired BOT readiness response exceeded the size limit")
+            payload = json.loads(raw.decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise WaveAuthorityError("Paired BOT is unavailable or returned invalid readiness data") from exc
+
+        bot_ready = bool(
+            isinstance(payload, dict)
+            and payload.get("ok") is True
+            and payload.get("service") == "BOT"
+            and payload.get("service_id") == expected_bot
+            and payload.get("configured_wave") == wave_id
+            and payload.get("expected_service_id") == expected_bot
+            and payload.get("identity_ok") is True
+            and payload.get("database_ready") is True
+            and payload.get("ready") is True
+            and payload.get("readiness_scope") == "BOT_API_AND_DATABASE_ONLY"
+        )
+        if not bot_ready:
+            raise WaveAuthorityError("Paired BOT identity or database readiness check failed")
+
+        ttl = payload.get("readiness_ttl_seconds", 45)
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
+            ttl = 45
+        ttl = max(10, min(int(ttl), 90))
+        detail = {
+            "web_probe": "identity_and_database",
+            "bot_probe": "identity_and_database",
+            "bot_version": str(payload.get("bot_version") or "")[:80],
+            "bot_readiness_scope": "BOT_API_AND_DATABASE_ONLY",
+        }
+        with db() as con:
+            con.execute(
+                """INSERT INTO gs_wave_readiness
+                       (wave_id, web_service_id, bot_service_id,
+                        web_ready, bot_ready, observed_at, expires_at,
+                        web_revision, bot_revision, detail)
+                   VALUES (%s, %s, %s, TRUE, TRUE, NOW(),
+                           NOW() + (%s * INTERVAL '1 second'),
+                           %s, %s, %s)
+                   ON CONFLICT (wave_id) DO UPDATE SET
+                       web_service_id = EXCLUDED.web_service_id,
+                       bot_service_id = EXCLUDED.bot_service_id,
+                       web_ready = TRUE,
+                       bot_ready = TRUE,
+                       observed_at = NOW(),
+                       expires_at = EXCLUDED.expires_at,
+                       web_revision = EXCLUDED.web_revision,
+                       bot_revision = EXCLUDED.bot_revision,
+                       detail = EXCLUDED.detail""",
+                (wave_id, expected_web, expected_bot, ttl,
+                 os.environ.get("RENDER_GIT_COMMIT", "")[:120],
+                 str(payload.get("bot_version") or "")[:80],
+                 json.dumps(detail, separators=(",", ":"))),
+            )
+        return {
+            "wave_id": wave_id,
+            "web_service_id": expected_web,
+            "bot_service_id": expected_bot,
+            "web_ready": True,
+            "bot_ready": True,
+            "readiness_ttl_seconds": ttl,
+            "bot_version": detail["bot_version"],
+        }
+
+    # Owner-only wave authority controls. The global authentication middleware
+    # requires a valid access JWT, verifies the DB-backed owner identity for all
+    # /api/admin routes, and enforces the JWT-bound CSRF token for POST requests.
+    # The transition helper performs readiness validation and the epoch check
+    # inside the same PostgreSQL transaction as the authority update.
+    @app.post("/api/admin/wave/activate")
+    def admin_wave_activate():
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        target_wave = data.get("target_wave")
+        expected_epoch = data.get("expected_epoch")
+        reason = str(data.get("reason", "")).strip()[:1000]
+        if (isinstance(target_wave, bool) or not isinstance(target_wave, int)
+                or target_wave not in (1, 2, 3)):
+            return jsonify({"ok": False, "error": "target_wave must be 1, 2, or 3."}), 400
+        if (isinstance(expected_epoch, bool) or not isinstance(expected_epoch, int)
+                or expected_epoch < 0):
+            return jsonify({"ok": False, "error": "expected_epoch must be a non-negative integer."}), 400
+        actor_id = str(actor.id)
+        actor_label = f"{actor.email} ({actor_id})"
+        try:
+            readiness_result = _probe_and_record_wave_pair_readiness(target_wave)
+            result = transition_wave_authority(
+                target_wave=target_wave, expected_epoch=expected_epoch,
+                actor=actor_label, reason=reason,
+            )
+            result["readiness"] = readiness_result
+            return jsonify({"ok": True, **result}), 200
+        except WaveAuthorityConflict as exc:
+            return jsonify({"ok": False, "error": str(exc), "reload_required": True}), 409
+        except (WaveAuthorityError, ValueError) as exc:
+            return jsonify({"ok": False, "error": str(exc), "routing_allowed": False}), 409
+        except Exception:
+            app.logger.exception("OWNER_WAVE_ACTIVATION_FAILED actor_id=%s target_wave=%s", actor_id, target_wave)
+            return jsonify({"ok": False, "error": "Wave activation could not be completed; authority must remain unchanged."}), 503
+
+    @app.post("/api/admin/wave/monthly-return")
+    def admin_wave_monthly_return():
+        """Scheduler-compatible, owner-authenticated monthly return to Wave 1.
+
+        The caller must use the existing owner JWT/CSRF protection. No switch
+        occurs unless WEB1 probes its exact BOT1 and the atomic helper confirms
+        fresh readiness and the current epoch.
+        """
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        expected_epoch = data.get("expected_epoch")
+        if (isinstance(expected_epoch, bool) or not isinstance(expected_epoch, int)
+                or expected_epoch < 0):
+            return jsonify({"ok": False, "error": "expected_epoch must be a non-negative integer."}), 400
+
+        actor_id = str(actor.id)
+        actor_label = f"{actor.email} ({actor_id})"
+        try:
+            # Month marker comes from the database clock, not the caller's device.
+            with db() as con:
+                marker_row = con.execute(
+                    "SELECT to_char(date_trunc('month', NOW()), 'YYYY-MM') AS month_key"
+                ).fetchone()
+                marker_data = _wave_row_dict(marker_row)
+                month_key = marker_data.get("month_key") if marker_data else None
+                if not month_key:
+                    raise WaveAuthorityError("Database month could not be established")
+                marker = f"MONTHLY_RETURN:{month_key}"
+                prior = con.execute(
+                    """SELECT event_id FROM gs_wave_switch_audit
+                        WHERE reason = %s AND result IN ('COMMITTED', 'NOOP')
+                        LIMIT 1""",
+                    (marker,),
+                ).fetchone()
+                if prior:
+                    authority_row = con.execute(
+                        """SELECT active_wave, epoch, state
+                             FROM gs_wave_control WHERE control_id = 1"""
+                    ).fetchone()
+                    authority = _wave_row_dict(authority_row)
+                    if (not authority or authority.get("active_wave") not in (1, 2, 3)
+                            or authority.get("state") not in ("ACTIVE", "BLOCKED")):
+                        raise WaveAuthorityError("Wave authority could not be verified")
+                    return jsonify({
+                        "ok": True, "already_processed": True,
+                        "active_wave": authority["active_wave"],
+                        "epoch": authority["epoch"], "state": authority["state"],
+                    }), 200
+
+            # WEB1 alone can attest to the WEB1/BOT1 pair. If it is unavailable,
+            # mismatched, or unhealthy, this raises and authority is untouched.
+            readiness_result = _probe_and_record_wave_pair_readiness(1)
+            result = transition_wave_authority(
+                target_wave=1, expected_epoch=expected_epoch,
+                actor=actor_label, reason=marker,
+            )
+            if not result.get("changed"):
+                with db() as con:
+                    con.execute(
+                        """INSERT INTO gs_wave_switch_audit
+                             (event_id, from_wave, to_wave, previous_epoch, new_epoch,
+                              actor, result, reason)
+                           VALUES (%s, 1, 1, %s, %s, %s, 'NOOP', %s)""",
+                        (uuid.uuid4(), result["epoch"], result["epoch"],
+                         actor_label, marker),
+                    )
+            result["readiness"] = readiness_result
+            result["monthly_marker"] = marker
+            return jsonify({"ok": True, **result}), 200
+        except WaveAuthorityConflict as exc:
+            return jsonify({"ok": False, "error": str(exc), "reload_required": True}), 409
+        except (WaveAuthorityError, ValueError) as exc:
+            return jsonify({
+                "ok": False, "error": str(exc),
+                "routing_allowed": False,
+                "authority_unchanged": True,
+            }), 409
+        except Exception:
+            app.logger.exception("OWNER_MONTHLY_WAVE_RETURN_FAILED actor_id=%s", actor_id)
+            return jsonify({
+                "ok": False,
+                "error": "Monthly return could not be verified; no alternate wave was selected.",
+                "routing_allowed": False,
+            }), 503
+
+    @app.post("/api/admin/wave/block")
+    def admin_wave_block():
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        expected_epoch = data.get("expected_epoch")
+        reason = str(data.get("reason", "")).strip()[:1000]
+        if (isinstance(expected_epoch, bool) or not isinstance(expected_epoch, int)
+                or expected_epoch < 0):
+            return jsonify({"ok": False, "error": "expected_epoch must be a non-negative integer."}), 400
+        if not reason:
+            return jsonify({"ok": False, "error": "A reason is required to block wave routing."}), 400
+        actor_id = str(actor.id)
+        actor_label = f"{actor.email} ({actor_id})"
+        try:
+            result = block_wave_authority(
+                expected_epoch=expected_epoch, actor=actor_label, reason=reason,
+            )
+            return jsonify({"ok": True, **result, "routing_allowed": False}), 200
+        except WaveAuthorityConflict as exc:
+            return jsonify({"ok": False, "error": str(exc), "reload_required": True}), 409
+        except (WaveAuthorityError, ValueError) as exc:
+            return jsonify({"ok": False, "error": str(exc), "routing_allowed": False}), 409
+        except Exception:
+            app.logger.exception("OWNER_WAVE_BLOCK_FAILED actor_id=%s", actor_id)
+            return jsonify({"ok": False, "error": "Wave blocking could not be confirmed; treat routing authority as unavailable."}), 503
 
     # CUSTOMER REGISTRATION
     # No SMTP or email verification prerequisite.
@@ -1811,16 +2521,40 @@ def create_app():
                 str(actor)[:128],
             )
 
-    # Preserve the existing signed BOT bridge and add the post-confirmation hook.
+    # Resolve every BOT request from the single shared Neon wave authority.
+    # There is deliberately no cross-wave fallback: if authority is blocked,
+    # missing, or invalid, BOT traffic fails closed.
+    def resolve_active_bot_route():
+        authority = read_wave_authority()
+        if authority.get("state") != "ACTIVE":
+            raise WaveAuthorityError("BOT routing is blocked by the shared wave authority")
+        wave_id = authority.get("active_wave")
+        pair = configured_wave_bot_pair(wave_id)
+        expected_service_id = WAVE_BOT_SERVICE_IDS.get(wave_id)
+        if pair.get("service_id") != expected_service_id:
+            raise WaveAuthorityError("Active wave BOT service identity does not match its pairing")
+        return {
+            "active_wave": wave_id,
+            "epoch": authority.get("epoch"),
+            "state": authority.get("state"),
+            "service_id": pair.get("service_id"),
+            "base_url": pair.get("base_url"),
+        }
+
+    # Preserve signed WEB/BOT authentication, licence callback, and admin
+    # behavior while making both customer and admin BOT calls wave-authoritative.
+    active_bot_route = resolve_active_bot_route
     app.register_blueprint(
         create_blueprint(
             get_bridge_identity,
-            bridge=BotBridge(timeout=BOT_REQUEST_TIMEOUT_SECONDS),
+            bridge=BotBridge(timeout=BOT_REQUEST_TIMEOUT_SECONDS,
+                             route_resolver=active_bot_route),
             on_licence_activated=on_licence_activated,
         )
     )
-    # Reuse the same validated signed BOT client for owner-only account/user controls.
-    bot_admin_client = BotBridge(timeout=BOT_REQUEST_TIMEOUT_SECONDS)
+    # Reuse the exact same active-wave route resolver for owner-only controls.
+    bot_admin_client = BotBridge(timeout=BOT_REQUEST_TIMEOUT_SECONDS,
+                                 route_resolver=active_bot_route)
 
     # Admin-only notification controls. The global auth/CSRF middleware above
     # protects these routes; authorization is checked against the DB-backed role.
@@ -2484,6 +3218,26 @@ def create_app():
         if not rate_limit("wix-authorize:" + (request.remote_addr or "unknown"), 60, 60):
             return wix_public_result(False, "rate_limited")
         data = request.get_json(silent=True) or {}
+        # Bind the WIX authorization request to the exact authority snapshot
+        # discovered by the EA. This closes the discovery-to-POST wave-switch race.
+        try:
+            request_wave = int(data.get("wave_id", 0))
+            request_epoch = int(data.get("wave_epoch", -1))
+        except (TypeError, ValueError):
+            return wix_public_result(False, "invalid_wave_identity")
+        try:
+            current_authority = read_wave_authority()
+            local_wave = _configured_web_wave()
+            local_service = _web_service_identity()
+            if (current_authority.get("state") != "ACTIVE"
+                    or int(current_authority.get("active_wave", 0)) != request_wave
+                    or int(current_authority.get("epoch", -1)) != request_epoch
+                    or local_wave != request_wave
+                    or local_service != f"WEB{request_wave}"):
+                return wix_public_result(False, "wave_authority_mismatch")
+        except Exception:
+            app.logger.exception("WIX_WAVE_AUTHORITY_CHECK_FAILED")
+            return wix_public_result(False, "wave_authority_unavailable")
         license_key = str(data.get("license_key", "")).strip()
         try:
             login = int(data.get("login", 0))
