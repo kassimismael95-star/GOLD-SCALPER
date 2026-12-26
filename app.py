@@ -666,8 +666,19 @@ def transition_wave_authority(target_wave, expected_epoch, actor, reason=""):
                 owner_override = (not is_coordinator and source == "owner")
                 coordinator_failover = (is_coordinator and source == "coordinator"
                                         and reason.startswith("AUTO_RENDER_SUSPENSION:"))
-                if not (owner_override or coordinator_failover):
-                    raise WaveAuthorityError("A blocked wave cannot be skipped or overridden without an explicit owner action or verified coordinator failover")
+                # Bootstrap normally starts at Wave 1. If its WEB1/BOT1 pair
+                # is confirmed suspended, allow exactly one sequential recovery
+                # transition to Wave 2, but only after the normal Render and
+                # fresh paired-readiness checks below succeed. Never skip Wave 2.
+                bootstrap_failover = (
+                    is_coordinator
+                    and source == "bootstrap"
+                    and current_wave == 1
+                    and target_wave == 2
+                    and reason == "AUTO_BOOTSTRAP_FAILOVER:WAVE1_TO_WAVE2"
+                )
+                if not (owner_override or coordinator_failover or bootstrap_failover):
+                    raise WaveAuthorityError("A blocked wave cannot be skipped or overridden without an explicit owner action or verified sequential coordinator failover")
             else:
                 raise WaveAuthorityError("Blocked wave transition is not sequential")
         else:
@@ -1470,8 +1481,11 @@ def _wave_coordinator_cycle(app):
         if state == "BLOCKED" and source == "owner":
             action = "owner_block_preserved"
         elif state == "BLOCKED" and source == "bootstrap":
-            # Bootstrap may only activate Wave 1. Require both live Render
-            # services to be unsuspended and a freshly attested WEB1/BOT1 pair.
+            # Prefer the original Wave 1 pair when it is genuinely available.
+            # If WEB1/BOT1 are confirmed suspended, bootstrap may recover
+            # sequentially onto Wave 2, provided BOTH Wave 2 Render services
+            # are unsuspended and WEB2 has freshly attested its exact BOT2 pair.
+            # Owner blocks are handled above and can never enter this branch.
             if active_wave != 1:
                 raise WaveAuthorityError("Bootstrap authority is not on Wave 1")
             if active_pair["pair_available"] and _wave_readiness_is_fresh(1):
@@ -1481,7 +1495,22 @@ def _wave_coordinator_cycle(app):
                     reason="AUTO_BOOTSTRAP_RECOVERY:WAVE1",
                 )
                 action = "bootstrap_recovered_wave1" if result.get("changed") else "bootstrap_already_recovered"
+            elif active_pair["pair_suspended"]:
+                target_wave = 2
+                target_pair = _render_wave_pair_state(target_wave)
+                if target_pair["pair_available"] and _wave_readiness_is_fresh(target_wave):
+                    result = transition_wave_authority(
+                        target_wave=target_wave,
+                        expected_epoch=int(authority["epoch"]),
+                        actor="render-wave-coordinator",
+                        reason="AUTO_BOOTSTRAP_FAILOVER:WAVE1_TO_WAVE2",
+                    )
+                    action = "bootstrap_failover_to_wave_2" if result.get("changed") else "bootstrap_wave_2_already_active"
+                else:
+                    action = "bootstrap_waiting_for_verified_wave_2_pair"
             else:
+                # A merely stale/missing Wave 1 readiness record is not proof
+                # that Wave 1 is down. Keep routing blocked rather than guess.
                 action = "bootstrap_waiting_for_verified_wave1_pair"
         elif state == "BLOCKED" and source == "coordinator":
             if not active_pair["pair_suspended"] and _wave_readiness_is_fresh(active_wave):
