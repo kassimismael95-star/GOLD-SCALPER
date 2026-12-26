@@ -422,9 +422,9 @@ def init_db():
 
         # Shared WEB wave authority. All three WEB deployments point at the
         # same Neon database, so this schema is common to all of them. The
-        # initial authority is deliberately BLOCKED: no service may infer that
-        # Wave 1 is operational until a later proportion records fresh paired
-        # WEB/BOT readiness and implements the controlled activation path.
+        # initial authority is deliberately BLOCKED with explicit bootstrap
+        # provenance. Only the coordinator may clear this initial block after
+        # live Render and fresh paired WEB1/BOT1 verification.
         con.execute("""
             CREATE TABLE IF NOT EXISTS gs_wave_control (
                 control_id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (control_id = 1),
@@ -437,17 +437,37 @@ def init_db():
                     CHECK (pending_wave IS NULL OR pending_wave BETWEEN 1 AND 3),
                 changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 changed_by TEXT NOT NULL DEFAULT 'bootstrap',
-                last_error TEXT
+                last_error TEXT,
+                block_source TEXT
             )
+        """)
+        # Additive migration: preserve existing owner blocks. Only the exact
+        # untouched epoch-zero bootstrap row is classified as bootstrap.
+        con.execute("ALTER TABLE gs_wave_control ADD COLUMN IF NOT EXISTS block_source TEXT")
+        con.execute("""
+            UPDATE gs_wave_control
+               SET block_source = 'bootstrap'
+             WHERE control_id = 1 AND block_source IS NULL
+               AND state = 'BLOCKED' AND epoch = 0
+               AND changed_by = 'bootstrap'
+               AND last_error = 'Awaiting verified paired-service readiness'
+        """)
+        # Any pre-existing blocked row that does not match the untouched
+        # bootstrap signature is treated as owner-imposed. Unknown provenance
+        # is never eligible for automatic recovery.
+        con.execute("""
+            UPDATE gs_wave_control
+               SET block_source = 'owner'
+             WHERE control_id = 1 AND block_source IS NULL AND state = 'BLOCKED'
         """)
         # Insert only when the singleton does not exist. Never reset an
         # established active wave or epoch during application startup.
         con.execute("""
             INSERT INTO gs_wave_control
                 (control_id, active_wave, epoch, state, pending_wave,
-                 changed_at, changed_by, last_error)
+                 changed_at, changed_by, last_error, block_source)
             VALUES (1, 1, 0, 'BLOCKED', NULL, NOW(), 'bootstrap',
-                    'Awaiting verified paired-service readiness')
+                    'Awaiting verified paired-service readiness', 'bootstrap')
             ON CONFLICT (control_id) DO NOTHING
         """)
 
@@ -573,7 +593,7 @@ def read_wave_authority():
     with db() as con:
         row = con.execute(
             """SELECT control_id, active_wave, epoch, state, pending_wave,
-                      changed_at, changed_by, last_error
+                      changed_at, changed_by, last_error, block_source
                  FROM gs_wave_control WHERE control_id = 1"""
         ).fetchone()
     authority = _wave_row_dict(row)
@@ -589,17 +609,16 @@ def read_wave_authority():
 
 
 def transition_wave_authority(target_wave, expected_epoch, actor, reason=""):
-    """Atomically activate a target wave only with fresh paired readiness.
+    """Atomically activate only the next sequential, freshly verified wave.
 
-    The singleton row is locked FOR UPDATE before validating the caller's
-    epoch. A concurrent caller therefore observes the committed epoch and
-    cannot overwrite a newer decision. Readiness is checked inside the same
-    transaction. The function intentionally has no HTTP route in this
-    proportion; a later proportion will add authenticated administration.
+    Same-wave recovery is permitted only for coordinator-owned blocks or the
+    untouched bootstrap block. Owner-imposed blocks cannot be cleared by the
+    background coordinator. The one deliberate sequence exception is the
+    scheduled monthly return to Wave 1.
     """
-    if target_wave not in (1, 2, 3):
+    if isinstance(target_wave, bool) or target_wave not in (1, 2, 3):
         raise ValueError("target_wave must be 1, 2, or 3")
-    if not isinstance(expected_epoch, int) or expected_epoch < 0:
+    if isinstance(expected_epoch, bool) or not isinstance(expected_epoch, int) or expected_epoch < 0:
         raise ValueError("expected_epoch must be a non-negative integer")
     actor = str(actor or "").strip()[:200]
     if not actor:
@@ -608,10 +627,9 @@ def transition_wave_authority(target_wave, expected_epoch, actor, reason=""):
 
     with db() as con:
         current = con.execute(
-            """SELECT control_id, active_wave, epoch, state, pending_wave
-                 FROM gs_wave_control
-                WHERE control_id = 1
-                FOR UPDATE"""
+            """SELECT control_id, active_wave, epoch, state, pending_wave,
+                      changed_by, last_error, block_source
+                 FROM gs_wave_control WHERE control_id = 1 FOR UPDATE"""
         ).fetchone()
         current = _wave_row_dict(current)
         if not current:
@@ -619,17 +637,50 @@ def transition_wave_authority(target_wave, expected_epoch, actor, reason=""):
         if current.get("epoch") != expected_epoch:
             raise WaveAuthorityConflict("Wave authority epoch changed; reload before retrying")
 
+        current_wave = int(current["active_wave"])
+        state = current.get("state")
+        source = current.get("block_source")
+        is_coordinator = actor == "render-wave-coordinator"
+        monthly_return = target_wave == 1 and current_wave in (2, 3) and (
+            reason.startswith("AUTO_MONTHLY_RETURN:") or reason.startswith("MONTHLY_RETURN:")
+        )
+
+        if state == "ACTIVE":
+            if target_wave == current_wave:
+                return {"changed": False, "active_wave": current_wave,
+                        "epoch": expected_epoch, "state": "ACTIVE"}
+            if target_wave != current_wave + 1 and not monthly_return:
+                raise WaveAuthorityError("Wave transitions must follow Wave 1 to Wave 2 to Wave 3; skipping is forbidden")
+        elif state == "BLOCKED":
+            if target_wave == current_wave:
+                recoverable = (
+                    (is_coordinator and (
+                        (source == "bootstrap" and reason == f"AUTO_BOOTSTRAP_RECOVERY:WAVE{current_wave}")
+                        or (source == "coordinator" and reason == f"AUTO_RENDER_RESUMED:WAVE{current_wave}")
+                    ))
+                    or (not is_coordinator and source == "owner")
+                )
+                if not recoverable:
+                    raise WaveAuthorityError("Routing is owner-blocked or the block is not eligible for automatic recovery")
+            elif target_wave == current_wave + 1:
+                owner_override = (not is_coordinator and source == "owner")
+                coordinator_failover = (is_coordinator and source == "coordinator"
+                                        and reason.startswith("AUTO_RENDER_SUSPENSION:"))
+                if not (owner_override or coordinator_failover):
+                    raise WaveAuthorityError("A blocked wave cannot be skipped or overridden without an explicit owner action or verified coordinator failover")
+            else:
+                raise WaveAuthorityError("Blocked wave transition is not sequential")
+        else:
+            raise WaveAuthorityError("Wave authority state is invalid")
+
         readiness = con.execute(
             """SELECT wave_id, web_service_id, bot_service_id,
                       web_ready, bot_ready, observed_at, expires_at
-                 FROM gs_wave_readiness
-                WHERE wave_id = %s
-                FOR SHARE""",
+                 FROM gs_wave_readiness WHERE wave_id = %s FOR SHARE""",
             (target_wave,),
         ).fetchone()
         readiness = _wave_row_dict(readiness)
-        expected_web = f"WEB{target_wave}"
-        expected_bot = f"BOT{target_wave}"
+        expected_web, expected_bot = f"WEB{target_wave}", f"BOT{target_wave}"
         ready = bool(
             readiness
             and readiness.get("web_service_id") == expected_web
@@ -639,32 +690,22 @@ def transition_wave_authority(target_wave, expected_epoch, actor, reason=""):
         )
         if not ready:
             raise WaveAuthorityError("Target WEB/BOT pair is not verified ready")
-
-        fresh = con.execute(
+        fresh_row = con.execute(
             """SELECT (expires_at > NOW() AND observed_at <= NOW()) AS fresh
                  FROM gs_wave_readiness WHERE wave_id = %s""",
             (target_wave,),
         ).fetchone()
-        fresh = _wave_row_dict(fresh)
+        fresh = _wave_row_dict(fresh_row)
         if not fresh or fresh.get("fresh") is not True:
             raise WaveAuthorityError("Target WEB/BOT readiness is stale or expired")
 
-        previous_wave = current["active_wave"]
         previous_epoch = current["epoch"]
-        if current.get("state") == "ACTIVE" and previous_wave == target_wave:
-            return {
-                "changed": False,
-                "active_wave": previous_wave,
-                "epoch": previous_epoch,
-                "state": "ACTIVE",
-            }
-
         new_epoch = previous_epoch + 1
         con.execute(
             """UPDATE gs_wave_control
                   SET active_wave = %s, epoch = %s, state = 'ACTIVE',
-                      pending_wave = NULL, changed_at = NOW(),
-                      changed_by = %s, last_error = NULL
+                      pending_wave = NULL, changed_at = NOW(), changed_by = %s,
+                      last_error = NULL, block_source = NULL
                 WHERE control_id = 1""",
             (target_wave, new_epoch, actor),
         )
@@ -673,15 +714,11 @@ def transition_wave_authority(target_wave, expected_epoch, actor, reason=""):
                  (event_id, from_wave, to_wave, previous_epoch, new_epoch,
                   actor, result, reason)
                VALUES (%s, %s, %s, %s, %s, %s, 'COMMITTED', %s)""",
-            (uuid.uuid4(), previous_wave, target_wave, previous_epoch,
+            (uuid.uuid4(), current_wave, target_wave, previous_epoch,
              new_epoch, actor, reason),
         )
-        return {
-            "changed": True,
-            "active_wave": target_wave,
-            "epoch": new_epoch,
-            "state": "ACTIVE",
-        }
+        return {"changed": True, "active_wave": target_wave,
+                "epoch": new_epoch, "state": "ACTIVE"}
 
 
 def block_wave_authority(expected_epoch, actor, reason):
@@ -700,7 +737,7 @@ def block_wave_authority(expected_epoch, actor, reason):
 
     with db() as con:
         current = con.execute(
-            """SELECT active_wave, epoch, state
+            """SELECT active_wave, epoch, state, block_source
                  FROM gs_wave_control WHERE control_id = 1 FOR UPDATE"""
         ).fetchone()
         current = _wave_row_dict(current)
@@ -721,9 +758,11 @@ def block_wave_authority(expected_epoch, actor, reason):
         con.execute(
             """UPDATE gs_wave_control
                   SET epoch = %s, state = 'BLOCKED', pending_wave = NULL,
-                      changed_at = NOW(), changed_by = %s, last_error = %s
+                      changed_at = NOW(), changed_by = %s, last_error = %s,
+                      block_source = %s
                 WHERE control_id = 1""",
-            (new_epoch, actor, reason),
+            (new_epoch, actor, reason,
+             "coordinator" if actor == "render-wave-coordinator" and reason.startswith("AUTO_RENDER_SUSPENSION:") else "owner"),
         )
         con.execute(
             """INSERT INTO gs_wave_switch_audit
@@ -1169,21 +1208,72 @@ def _render_api_key_for_wave(wave_id):
     return api_key
 
 
+def _wave_coordinator_configuration_report():
+    """Return complete non-secret configuration diagnostics; never return key values."""
+    enabled_raw = os.environ.get("GS_WAVE_COORDINATOR_ENABLED", "true").strip().lower()
+    enabled = enabled_raw in ("1", "true", "yes", "on")
+    missing, invalid = [], []
+    if not enabled:
+        return {"enabled": False, "ready": False, "missing": [], "invalid": [],
+                "checks": {"coordinator_enabled": False}}
+
+    for wave in (1, 2, 3):
+        if not os.environ.get(f"RENDER_API_KEY_WAVE_{wave}", "").strip():
+            missing.append(f"RENDER_API_KEY_WAVE_{wave}")
+
+    local_wave = _wave_coordinator_local_wave()
+    ids = {"web": {}, "bot": {}}
+    for wave in (1, 2, 3):
+        web_name = f"GS_RENDER_WEB_SERVICE_ID_WAVE_{wave}"
+        bot_name = f"GS_RENDER_BOT_SERVICE_ID_WAVE_{wave}"
+        web_id = (os.environ.get(web_name) or
+                  os.environ.get(f"RENDER_WEB_SERVICE_ID_WAVE_{wave}") or "").strip()
+        if not web_id and local_wave == wave:
+            web_id = os.environ.get("RENDER_SERVICE_ID", "").strip()
+        bot_id = (os.environ.get(bot_name) or
+                  os.environ.get(f"RENDER_BOT_SERVICE_ID_WAVE_{wave}") or "").strip()
+        for kind, env_name, service_id in (("web", web_name, web_id),
+                                            ("bot", bot_name, bot_id)):
+            if not service_id:
+                missing.append(env_name)
+            elif not re.fullmatch(r"[A-Za-z0-9_-]{5,100}", service_id):
+                invalid.append(f"{env_name} has an invalid Render service ID format")
+            else:
+                ids[kind][wave] = service_id
+
+    configured_ids = [ids[k][w] for k in ("web", "bot") for w in (1, 2, 3) if w in ids[k]]
+    if len(configured_ids) != len(set(configured_ids)):
+        invalid.append("Render service IDs must identify six distinct services")
+
+    if local_wave is None:
+        invalid.append("GS_WEB_WAVE_ID must identify this deployment as 1, 2, or 3")
+    local_service = os.environ.get("GS_WEB_SERVICE_ID", "").strip().upper()
+    if local_wave in (1, 2, 3) and local_service and local_service != f"WEB{local_wave}":
+        invalid.append(f"GS_WEB_SERVICE_ID must be WEB{local_wave}")
+
+    checks = {
+        "coordinator_enabled": True,
+        "render_api_keys_present": all(bool(os.environ.get(f"RENDER_API_KEY_WAVE_{w}", "").strip()) for w in (1, 2, 3)),
+        "six_render_service_ids_present": all(w in ids[k] for k in ("web", "bot") for w in (1, 2, 3)),
+        "six_render_service_ids_distinct": len(configured_ids) == 6 and len(set(configured_ids)) == 6,
+        "local_web_identity_valid": local_wave in (1, 2, 3) and not any(x.startswith("GS_WEB_SERVICE_ID") for x in invalid),
+    }
+    return {"enabled": True, "ready": not missing and not invalid,
+            "missing": sorted(set(missing)), "invalid": invalid, "checks": checks}
+
+
 def _wave_coordinator_is_configured():
-    if os.environ.get("GS_WAVE_COORDINATOR_ENABLED", "true").strip().lower() not in ("1", "true", "yes", "on"):
+    report = _wave_coordinator_configuration_report()
+    if not report["enabled"]:
         return False, "disabled_by_configuration"
-    missing_keys = [f"RENDER_API_KEY_WAVE_{w}" for w in (1, 2, 3)
-                    if not os.environ.get(f"RENDER_API_KEY_WAVE_{w}", "").strip()]
-    if missing_keys:
-        return False, "Render API keys missing: " + ",".join(missing_keys)
-    ids = _wave_coordinator_service_ids()
-    missing = [f"WEB{w}" for w in (1, 2, 3) if w not in ids["web"]]
-    missing += [f"BOT{w}" for w in (1, 2, 3) if w not in ids["bot"]]
-    if missing:
-        return False, "Render service IDs missing: " + ",".join(missing)
-    all_ids = [ids[kind][wave] for kind in ("web", "bot") for wave in (1, 2, 3)]
-    if len(set(all_ids)) != 6:
-        return False, "Render service IDs must identify six distinct services"
+    if not report["ready"]:
+        # Names and validation outcomes only. Secret values are never included.
+        details = []
+        if report["missing"]:
+            details.append("missing=" + ",".join(report["missing"]))
+        if report["invalid"]:
+            details.append("invalid=" + ",".join(report["invalid"]))
+        return False, "; ".join(details)[:800]
     return True, "configured"
 
 
@@ -1358,10 +1448,10 @@ def _wave_coordinator_try_monthly_return(authority):
 
 
 def _wave_coordinator_cycle(app):
-    """One fail-closed coordinator pass; only verified Render suspension can fail over."""
+    """Fail-closed coordinator pass with explicit bootstrap/owner block semantics."""
     enabled, config_detail = _wave_coordinator_is_configured()
     if not enabled:
-        _wave_coordinator_record_status(False, config_detail, action="monitoring_only")
+        _wave_coordinator_record_status(False, config_detail, action="configuration_incomplete")
         return
 
     owner_token = uuid.uuid4().hex
@@ -1372,29 +1462,38 @@ def _wave_coordinator_cycle(app):
         active_wave = int(authority["active_wave"])
         active_pair = _render_wave_pair_state(active_wave)
         signal = "render_suspended" if active_pair["pair_suspended"] else "render_not_suspended"
-        action = None
+        action = "no_transition_required"
+        state = authority.get("state")
+        source = authority.get("block_source")
 
-        # Only recover automatically from a BLOCKED state that this coordinator
-        # itself created after a verified Render suspension. A manual owner block
-        # is never overridden by background automation.
-        auto_block = (authority.get("state") == "BLOCKED" and
-                      str(authority.get("last_error") or "").startswith("AUTO_RENDER_SUSPENSION:"))
-
-        if active_pair["pair_suspended"] or auto_block:
-            # If a previously suspended active pair has recovered, restore that
-            # same pair first. This avoids skipping forward merely because an
-            # earlier automatic block is still recorded in the authority row.
-            if (auto_block and not active_pair["pair_suspended"]
-                    and _wave_readiness_is_fresh(active_wave)):
+        # Never reinterpret an owner-imposed block as bootstrap or automation.
+        if state == "BLOCKED" and source == "owner":
+            action = "owner_block_preserved"
+        elif state == "BLOCKED" and source == "bootstrap":
+            # Bootstrap may only activate Wave 1. Require both live Render
+            # services to be unsuspended and a freshly attested WEB1/BOT1 pair.
+            if active_wave != 1:
+                raise WaveAuthorityError("Bootstrap authority is not on Wave 1")
+            if active_pair["pair_available"] and _wave_readiness_is_fresh(1):
+                result = transition_wave_authority(
+                    target_wave=1, expected_epoch=int(authority["epoch"]),
+                    actor="render-wave-coordinator",
+                    reason="AUTO_BOOTSTRAP_RECOVERY:WAVE1",
+                )
+                action = "bootstrap_recovered_wave1" if result.get("changed") else "bootstrap_already_recovered"
+            else:
+                action = "bootstrap_waiting_for_verified_wave1_pair"
+        elif state == "BLOCKED" and source == "coordinator":
+            if not active_pair["pair_suspended"] and _wave_readiness_is_fresh(active_wave):
                 result = transition_wave_authority(
                     target_wave=active_wave, expected_epoch=int(authority["epoch"]),
                     actor="render-wave-coordinator",
                     reason=f"AUTO_RENDER_RESUMED:WAVE{active_wave}",
                 )
-                action = f"restored_wave_{active_wave}:{'changed' if result.get('changed') else 'no_change'}"
+                action = f"restored_wave_{active_wave}"
             else:
                 next_wave = active_wave + 1
-                if next_wave <= 3:
+                if active_pair["pair_suspended"] and next_wave <= 3:
                     target_pair = _render_wave_pair_state(next_wave)
                     if target_pair["pair_available"] and _wave_readiness_is_fresh(next_wave):
                         result = transition_wave_authority(
@@ -1402,43 +1501,56 @@ def _wave_coordinator_cycle(app):
                             actor="render-wave-coordinator",
                             reason=f"AUTO_RENDER_SUSPENSION:WAVE{active_wave}_TO_WAVE{next_wave}",
                         )
-                        action = f"failover_to_wave_{next_wave}:{'changed' if result.get('changed') else 'no_change'}"
+                        action = f"failover_to_wave_{next_wave}"
+                    else:
+                        action = f"blocked_waiting_for_verified_wave_{next_wave}"
+                elif active_pair["pair_suspended"]:
+                    action = "blocked_no_next_wave_available"
+                else:
+                    action = "coordinator_block_waiting_for_fresh_readiness"
+        elif state == "ACTIVE":
+            if active_pair["pair_suspended"]:
+                next_wave = active_wave + 1
+                if next_wave <= 3:
+                    # Render status is checked for BOTH services of the exact
+                    # next pair before readiness can authorize the transition.
+                    target_pair = _render_wave_pair_state(next_wave)
+                    if target_pair["pair_available"] and _wave_readiness_is_fresh(next_wave):
+                        result = transition_wave_authority(
+                            target_wave=next_wave, expected_epoch=int(authority["epoch"]),
+                            actor="render-wave-coordinator",
+                            reason=f"AUTO_RENDER_SUSPENSION:WAVE{active_wave}_TO_WAVE{next_wave}",
+                        )
+                        action = f"failover_to_wave_{next_wave}"
                     else:
                         reason = (f"AUTO_RENDER_SUSPENSION:WAVE{active_wave}; "
                                   f"WAVE{next_wave}_NOT_VERIFIED_READY")
-                        if authority.get("state") != "BLOCKED":
-                            result = block_wave_authority(
-                                expected_epoch=int(authority["epoch"]),
-                                actor="render-wave-coordinator", reason=reason,
-                            )
-                            action = "routing_blocked_waiting_for_next_pair"
-                        else:
-                            action = "routing_remains_blocked_waiting_for_next_pair"
+                        block_wave_authority(expected_epoch=int(authority["epoch"]),
+                                             actor="render-wave-coordinator", reason=reason)
+                        action = f"routing_blocked_waiting_for_wave_{next_wave}"
                 else:
                     reason = f"AUTO_RENDER_SUSPENSION:WAVE{active_wave}; NO_NEXT_WAVE_CONFIGURED"
-                    if authority.get("state") != "BLOCKED":
-                        block_wave_authority(
-                            expected_epoch=int(authority["epoch"]),
-                            actor="render-wave-coordinator", reason=reason,
-                        )
+                    block_wave_authority(expected_epoch=int(authority["epoch"]),
+                                         actor="render-wave-coordinator", reason=reason)
                     action = "routing_blocked_no_next_wave"
+            else:
+                monthly = _wave_coordinator_try_monthly_return(authority)
+                if monthly:
+                    action = monthly.get("action", action)
         else:
-            # Do not react to ordinary health-check failures or unverified usage.
-            # Monthly return is the only non-suspension transition.
-            monthly = _wave_coordinator_try_monthly_return(authority)
-            if monthly:
-                action = monthly.get("action")
+            raise WaveAuthorityError("Wave authority state is invalid")
 
-        _wave_coordinator_record_status(True, signal, action=action or "no_transition_required")
+        _wave_coordinator_record_status(True, signal, action=action)
     except WaveAuthorityConflict as exc:
         app.logger.warning("WAVE_COORDINATOR_EPOCH_CONFLICT: %s", str(exc)[:200])
-        _wave_coordinator_record_status(True, "authority_epoch_conflict", error=str(exc))
+        _wave_coordinator_record_status(True, "authority_epoch_conflict", error="authority_epoch_conflict")
     except Exception as exc:
-        # An API error, missing ID, malformed payload, DB error, or stale
-        # readiness signal must never cause a guessed failover.
+        # An API timeout, unknown Render state, identity mismatch, DB error,
+        # or stale readiness is never converted into a failover guess.
         app.logger.exception("WAVE_COORDINATOR_CYCLE_FAILED")
         try:
-            _wave_coordinator_record_status(True, "signal_unverified", error=type(exc).__name__ + ": " + str(exc)[:350])
+            _wave_coordinator_record_status(True, "signal_unverified",
+                                            error="verification_failed:" + type(exc).__name__)
         except Exception:
             app.logger.exception("WAVE_COORDINATOR_STATUS_WRITE_FAILED")
     finally:
@@ -2340,58 +2452,43 @@ def create_app():
 
     @app.get("/api/wave/coordinator/status")
     def wave_coordinator_status():
-        """Expose non-secret coordinator state for operations monitoring."""
+        """Read-only operational diagnostics; never expose credentials or raw exceptions."""
         try:
+            config = _wave_coordinator_configuration_report()
             with db() as con:
                 row = con.execute(
                     """SELECT enabled, last_check_at, last_signal, last_action, last_error
                          FROM gs_wave_coordinator_status WHERE control_id = 1"""
                 ).fetchone()
-            state = _wave_row_dict(row)
-            if not state:
-                return jsonify({"ok": True, "configured": False,
-                                "status": "not_started"}), 200
+                authority_row = con.execute(
+                    """SELECT active_wave, epoch, state, changed_by, block_source
+                         FROM gs_wave_control WHERE control_id = 1"""
+                ).fetchone()
+            state = _wave_row_dict(row) or {}
+            authority = _wave_row_dict(authority_row) or {}
             checked = state.get("last_check_at")
-            state["last_check_at"] = checked.isoformat() if checked else None
-            # TEMPORARY DIAGNOSTIC MODE: expose the actual coordinator error
-            # message, but redact credentials before returning it publicly.
-            # This route is read-only; all admin and mutation routes remain protected.
-            raw_error = str(state.get("last_error") or "")
-            if raw_error:
-                diagnostic = raw_error[:1200]
-                diagnostic = re.sub(
-                    r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+",
-                    r"\1[REDACTED]", diagnostic,
-                )
-                diagnostic = re.sub(
-                    r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/-]+=*",
-                    r"\1[REDACTED]", diagnostic,
-                )
-                diagnostic = re.sub(
-                    r"(?i)(api[_ -]?key|secret|password|token)(\s*[:=]\s*)[^\s,;]+",
-                    r"\1\2[REDACTED]", diagnostic,
-                )
-                diagnostic = re.sub(
-                    r"(?i)(https?://)[^/@\s]+@", r"\1[REDACTED]@", diagnostic,
-                )
-                # Also mask any configured secret value if an upstream exception
-                # accidentally includes it in its message.
-                for secret_name in (
-                    "DATABASE_URL", "WEB_JWT_SECRET", "WEB_SHARED_SECRET",
-                    "RENDER_API_KEY_WAVE_1", "RENDER_API_KEY_WAVE_2",
-                    "RENDER_API_KEY_WAVE_3",
-                ):
-                    secret_value = os.environ.get(secret_name, "")
-                    if len(secret_value) >= 6:
-                        diagnostic = diagnostic.replace(secret_value, "[REDACTED]")
-                state["last_error"] = diagnostic
-            else:
-                state["last_error"] = None
-            state["diagnostic_mode"] = "temporary_read_only"
-            return _wave_response_headers(jsonify({"ok": True, **state})), 200
+            payload = {
+                "ok": True,
+                "configured": bool(config["ready"]),
+                "configuration": config,
+                "status": "running" if state.get("enabled") else ("configuration_incomplete" if config["enabled"] else "disabled"),
+                "last_check_at": checked.isoformat() if checked else None,
+                "last_signal": state.get("last_signal"),
+                "last_action": state.get("last_action"),
+                # Stored diagnostic strings are intentionally not echoed.
+                "last_error": ("verification_failed" if state.get("last_error") else None),
+                "authority": {
+                    "active_wave": authority.get("active_wave"),
+                    "epoch": authority.get("epoch"),
+                    "state": authority.get("state"),
+                    "block_source": authority.get("block_source"),
+                },
+            }
+            return _wave_response_headers(jsonify(payload)), 200
         except Exception:
             app.logger.exception("WAVE_COORDINATOR_STATUS_READ_FAILED")
             return jsonify({"ok": False, "status": "unavailable"}), 503
+
 
     # Owner-only wave authority controls. The global authentication middleware
     # requires a valid access JWT, verifies the DB-backed owner identity for all
@@ -2416,6 +2513,20 @@ def create_app():
         actor_id = str(actor.id)
         actor_label = f"{actor.email} ({actor_id})"
         try:
+            current_authority = read_wave_authority()
+            current_wave = int(current_authority["active_wave"])
+            if target_wave < current_wave:
+                return jsonify({
+                    "ok": False,
+                    "error": "Backward transitions are reserved for the dedicated monthly-return operation.",
+                    "active_wave": current_wave,
+                }), 409
+            if target_wave > current_wave + 1:
+                return jsonify({
+                    "ok": False,
+                    "error": "Wave activation must be sequential; skipping a wave is forbidden.",
+                    "active_wave": current_wave,
+                }), 409
             readiness_result = _probe_and_record_wave_pair_readiness(target_wave)
             result = transition_wave_authority(
                 target_wave=target_wave, expected_epoch=expected_epoch,
