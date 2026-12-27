@@ -64,6 +64,8 @@ export interface WaveAuthoritySnapshot {
   pending_wave: number | null;
   changed_at: string | null;
   routing_allowed: boolean;
+  bot_route: { service_id: string; base_url: string };
+  active_web_base_url: string;
   local_web: {
     service_id: string;
     configured_wave: number | null;
@@ -84,10 +86,12 @@ function parseWaveAuthority(payload: unknown): WaveAuthoritySnapshot | null {
   const root = payload as Record<string, unknown>;
   const authority = root.authority;
   const localWeb = root.local_web;
-  if (!root.ok || !authority || typeof authority !== 'object' || Array.isArray(authority) ||
+  const botRoute = root.bot_route;
+  if (!root.ok || !botRoute || typeof botRoute !== 'object' || Array.isArray(botRoute) || !authority || typeof authority !== 'object' || Array.isArray(authority) ||
       !localWeb || typeof localWeb !== 'object' || Array.isArray(localWeb)) return null;
   const value = authority as Record<string, unknown>;
   const local = localWeb as Record<string, unknown>;
+  const bot = botRoute as Record<string, unknown>;
   const wave = value.active_wave;
   const epoch = value.epoch;
   const state = value.state;
@@ -95,6 +99,8 @@ function parseWaveAuthority(payload: unknown): WaveAuthoritySnapshot | null {
       typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 ||
       (state !== 'ACTIVE' && state !== 'BLOCKED') ||
       typeof root.routing_allowed !== 'boolean' ||
+      typeof bot.service_id !== 'string' || bot.service_id !== `BOT${wave}` ||
+      typeof bot.base_url !== 'string' || normalizeApiBase(bot.base_url) !== bot.base_url.replace(/\/+$/, '') ||
       typeof local.service_id !== 'string') return null;
   return {
     active_wave: wave,
@@ -103,6 +109,8 @@ function parseWaveAuthority(payload: unknown): WaveAuthoritySnapshot | null {
     pending_wave: typeof value.pending_wave === 'number' ? value.pending_wave : null,
     changed_at: typeof value.changed_at === 'string' ? value.changed_at : null,
     routing_allowed: root.routing_allowed,
+    bot_route: { service_id: bot.service_id, base_url: bot.base_url.replace(/\/+$/, '') },
+    active_web_base_url: API_BASE_URLS[wave - 1],
     local_web: {
       service_id: local.service_id,
       configured_wave: typeof local.configured_wave === 'number' ? local.configured_wave : null,
