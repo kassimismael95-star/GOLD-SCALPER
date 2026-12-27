@@ -214,8 +214,9 @@ class BotBridge:
                     or parsed.path not in ("", "/")
                     or (port is not None and not (1 <= port <= 65535))):
                 raise BotBridgeError(503, "The active wave BOT endpoint is invalid.")
-            # Exactly one candidate: GET retry and mutation retry cannot drift
-            # to a different wave or BOT service.
+            # Exactly one candidate: this resolver is the same configured-wave
+            # pairing returned by app.py at /api/wave/current as bot_route.
+            # GET retry and mutation retry cannot drift to a different wave or BOT.
             self._active_route_log = (wave, epoch, service_id)
             self._active_route_identity = (str(wave), str(epoch))
             return [base_url.rstrip("/")]
