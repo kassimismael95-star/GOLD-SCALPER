@@ -52,6 +52,12 @@ DEFAULT_BOT_API_URLS = (
 ALLOWED_ROLES = {"customer", "admin"}
 ALLOWED_METHODS = {"GET", "POST", "PUT", "DELETE"}
 
+# Shared provider contract version. The bridge remains transport-only: it does
+# not select a provider or hold MetaApi credentials. WEB wave authority and the
+# BOT's per-account execution lease remain authoritative.
+EXECUTION_PROVIDER_CONTRACT_VERSION = 1
+EXECUTION_PROVIDERS = frozenset({"connector", "metaapi"})
+
 
 class BotBridgeError(RuntimeError):
     def __init__(self, status: int, message: str):
