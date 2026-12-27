@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import React, { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, Bot, CheckCircle2, Eye, EyeOff, House, KeyRound, Layers, Loader2, LockKeyhole, LogOut, Plug, Power, RotateCcw, Settings, Square, TrendingUp, Wallet, Zap, Monitor, ShieldCheck, } from 'lucide-react';
-import { api, ownerAdminApi, clearAuthTokens, logout, restoreSession, saveTokens } from '@/lib/api';
+import { api, ownerAdminApi, clearAuthTokens, logout, restoreSession, saveTokens, getWaveAuthority, type WaveAuthoritySnapshot } from '@/lib/api';
 import './index.css';
 type Page = 'activation' | 'home' | 'settings' | 'admin';
 type CommandName = 'START' | 'STOP' | 'CLOSE_ALL' | 'RESET';
@@ -371,6 +371,18 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
   const [ownerEmail, setOwnerEmail] = useState('');
   const [detailPayload, setDetailPayload] = useState<any>(null);
   const [wixSearch, setWixSearch] = useState('');
+  const [activeWave, setActiveWave] = useState<WaveAuthoritySnapshot | null>(null);
+  const [waveCheckedAt, setWaveCheckedAt] = useState<number | null>(null);
+  useEffect(() => {
+    let live = true;
+    const refreshWave = async () => {
+      const snapshot = await getWaveAuthority(true).catch(() => null);
+      if (live) { setActiveWave(snapshot); setWaveCheckedAt(Date.now()); }
+    };
+    void refreshWave();
+    const timer = window.setInterval(refreshWave, 15000);
+    return () => { live = false; window.clearInterval(timer); };
+  }, []);
   const rows = useMemo(() => adminRows(payload), [payload]);
   const load = useCallback(async (target: AdminSection = section, preserveMessages = false) => {
     setBusy(true); if (!preserveMessages) { setError(''); setSuccess(''); setPending(''); }
@@ -501,7 +513,7 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
         {(error || success || pending) && <div className={`admin-feedback ${error ? 'error' : success ? 'success' : 'pending'}`} role={error ? 'alert' : 'status'}>{error || success || pending}</div>}
         <div className="admin-section-toolbar"><div><h2>{title}</h2><p>Live information returned by your Gold Scalper AI services. Unavailable data is shown as unavailable, never assumed healthy.</p></div>{renderActions()}</div>
         {busy && <div className="admin-loading">Loading platform information…</div>}
-        {section === 'overview' && <><div className="admin-kpi-grid">{[['Customers',overview.customers],['Active customers',overview.active_customers],['Restricted customers',overview.disabled_customers],['Admin accounts',overview.admin_accounts],['Active sessions',overview.active_sessions],['Companies',overview.companies],['Banned',overview.banned],['Suspended',overview.suspended],['Registered computers',overview.connector_summary?.connectors?.length],['Online connectors',overview.connector_summary?.active_count],['MT5 accounts',overview.account_summary?.accounts?.length],['Licence records',overview.licence_summary?.entitlements?.length]].map(([label,value]) => <div className="admin-kpi" key={String(label)}><span>{label}</span><b>{value === undefined ? '—' : adminText(value)}</b></div>)}</div><section className="admin-panel"><h3>Recent owner activity</h3><AdminDataTable rows={overview.recent_admin_activity || []}/></section></>}
+        {section === 'overview' && <><div className="admin-panel"><div className="row-between"><h3>LIVE SYSTEM ROUTING AUTHORITY</h3><span className={`pill ${activeWave?.state === 'ACTIVE' && activeWave.routing_allowed ? 'pill-green' : ''}`}>{activeWave?.state === 'ACTIVE' && activeWave.routing_allowed ? 'ACTIVE' : 'UNAVAILABLE / BLOCKED'}</span></div><div className="admin-kpi-grid">{[['Active WEB', activeWave ? `WEB${activeWave.active_wave}` : 'Unverified'],['Active WEB endpoint', activeWave?.active_web_base_url || 'Not verified'],['Active BOT', activeWave?.bot_route?.service_id || 'Unverified'],['BOT endpoint', activeWave?.bot_route?.base_url || 'Not returned'],['Authority epoch', activeWave ? String(activeWave.epoch) : '—'],['Authority response source', activeWave?.local_web?.service_id || 'Unavailable'],['Routing permission', activeWave?.routing_allowed ? 'ALLOWED' : 'BLOCKED']].map(([label,value]) => <div className="admin-kpi" key={String(label)}><span>{label}</span><b>{value}</b></div>)}</div><p className="muted small">Authority refresh: {waveCheckedAt ? formatTime(new Date(waveCheckedAt).toISOString()) : 'Checking…'}. This is the shared Render authority returned by WEB, not a guessed deployment status.</p></div><div className="admin-kpi-grid">{[['Customers',overview.customers],['Active customers',overview.active_customers],['Restricted customers',overview.disabled_customers],['Admin accounts',overview.admin_accounts],['Active sessions',overview.active_sessions],['Companies',overview.companies],['Banned',overview.banned],['Suspended',overview.suspended],['Registered computers',overview.connector_summary?.connectors?.length],['Online connectors',overview.connector_summary?.active_count],['MT5 accounts',overview.account_summary?.accounts?.length],['Licence records',overview.licence_summary?.entitlements?.length]].map(([label,value]) => <div className="admin-kpi" key={String(label)}><span>{label}</span><b>{value === undefined ? '—' : adminText(value)}</b></div>)}</div><section className="admin-panel"><h3>Recent owner activity</h3><AdminDataTable rows={overview.recent_admin_activity || []}/></section></>}
         {section === 'customers' && <><div className="admin-panel"><h3>Customer directory</h3><AdminDataTable rows={rows}/></div><div className="admin-panel"><h3>Customer controls</h3><p>Enter the customer ID from the directory. Each operation is confirmed and audited by the backend.</p><input id="admin-customer-id" placeholder="Customer user ID"/><div className="admin-button-row">{[['ban','Ban'],['unban','Unban'],['suspend','Suspend'],['unsuspend','Unsuspend'],['block_web','Block WEB'],['unblock_web','Unblock WEB'],['suspend_bot','Suspend BOT'],['restore_bot','Restore BOT']].map(([op,label]) => <button className="btn outline" key={op} onClick={() => { const id=(document.getElementById('admin-customer-id') as HTMLInputElement)?.value.trim(); if (id) void changeCustomer(id,op); else setError('Enter a customer user ID first.'); }}>{label}</button>)}</div><button className="btn outline" onClick={() => { const id=(document.getElementById('admin-customer-id') as HTMLInputElement)?.value.trim(); if (id) void changeCustomer(id,'disable_account'); else setError('Enter a customer user ID first.'); }}>Disable account</button><button className="btn outline" onClick={() => { const id=(document.getElementById('admin-customer-id') as HTMLInputElement)?.value.trim(); if (id) void changeCustomer(id,'enable_account'); else setError('Enter a customer user ID first.'); }}>Enable account</button><button className="btn outline" onClick={() => { const id=(document.getElementById('admin-customer-id') as HTMLInputElement)?.value.trim(); if (id) void changeCustomer(id,'restore'); else setError('Enter a customer user ID first.'); }}>Restore all access</button><button className="btn danger" onClick={() => { const id=(document.getElementById('admin-customer-id') as HTMLInputElement)?.value.trim(); if (id) void action('Revoke customer sessions',`/api/admin/customers/${encodeURIComponent(id)}/sessions/revoke`,'POST',{}); else setError('Enter a customer user ID first.'); }}>Revoke customer sessions</button></div></>}
         {section === 'licences' && <div className="admin-panel"><h3>Licence entitlements and user access</h3><p>Existing licence codes are preserved. Access changes are per customer and licence, not global code deletion.</p><AdminDataTable rows={rows}/><div className="admin-control-form"><input id="admin-license-user" placeholder="Customer user ID"/><select id="admin-license-code"><option>BOSSMODE98</option><option>BOSSMODE99</option><option>BOSSMODE01D</option></select><button className="btn primary" onClick={async () => { const uid=(document.getElementById('admin-license-user') as HTMLInputElement).value.trim(); const code=(document.getElementById('admin-license-code') as HTMLSelectElement).value; if (!uid) return setError('Enter a customer user ID.'); await action('Allow licence access',`/api/admin/licence-users/${encodeURIComponent(uid)}/${code}/access`,'POST',{allowed:true}); }}>Allow user</button><button className="btn danger" onClick={async () => { const uid=(document.getElementById('admin-license-user') as HTMLInputElement).value.trim(); const code=(document.getElementById('admin-license-code') as HTMLSelectElement).value; if (!uid) return setError('Enter a customer user ID.'); await action('Restrict licence access',`/api/admin/licence-users/${encodeURIComponent(uid)}/${code}/access`,'POST',{allowed:false}); }}>Restrict user</button></div></div>}
         {section === 'computers' && <div className="admin-panel"><h3>Registered computers and connector workers</h3><p>Registration means Render has created a computer record. ACTIVE means a fresh authenticated heartbeat has arrived. MT5 READY and AVAILABLE are separate checks; a registered-but-inactive computer is never treated as a working connector.</p><div className="admin-kpi-grid">{[
@@ -680,6 +692,10 @@ export default function App() {
     const [notice, setNotice] = useState('');
     const [noticeOk, setNoticeOk] = useState(false);
     const [busyAction, setBusyAction] = useState('');
+    const [deleteAccountId, setDeleteAccountId] = useState<string | number | null>(null);
+    const accountHoldTimerRef = useRef<number | null>(null);
+    const accountLongPressRef = useRef(false);
+    useEffect(() => () => { if (accountHoldTimerRef.current !== null) window.clearTimeout(accountHoldTimerRef.current); }, []);
     // State updates render asynchronously. This synchronous lock closes the
     // same-tick double-tap window before React can disable the button.
     const busyActionLockRef = useRef(false);
@@ -1042,6 +1058,30 @@ export default function App() {
             busyActionLockRef.current = false;
         }
     };
+    const deleteSavedAccount = (account: Account) => run(`delete-account-${account.id}`, async () => {
+        await api(`/api/accounts/${encodeURIComponent(String(account.id))}`, 'DELETE');
+        setDeleteAccountId(null);
+        if (String(selectedId) === String(account.id)) {
+            setSelectedId(null);
+            setPage('activation');
+            setLicenseUnlocked(false);
+        }
+        await loadData(false);
+        say(`Saved account ${account.label || account.login} deleted.`, true);
+    });
+    const clearAccountHold = () => {
+        if (accountHoldTimerRef.current !== null) window.clearTimeout(accountHoldTimerRef.current);
+        accountHoldTimerRef.current = null;
+    };
+    const beginAccountHold = (id: string | number) => {
+        clearAccountHold();
+        accountLongPressRef.current = false;
+        accountHoldTimerRef.current = window.setTimeout(() => {
+            accountLongPressRef.current = true;
+            setDeleteAccountId(id);
+        }, 1000);
+    };
+    const finishAccountHold = () => clearAccountHold();
     const activateLicense = () => run('license', async () => {
         const code = license.trim().toUpperCase();
         if (!code)
@@ -1266,7 +1306,7 @@ export default function App() {
         </div>
         {hasEntitlement && <>
           <div className="row-between"><h2>MT5 Connection</h2><span className={`pill ${connected ? 'pill-green' : ''}`}>{connected ? 'CONNECTED' : 'NOT CONNECTED'}</span></div>
-          {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3>{accounts.map(a => <button type="button" key={a.id} className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onClick={() => setSelectedId(a.id)}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>)}<Button kind="outline" onClick={() => { const next = !showCreate; setShowCreate(next); if (next) { setAccountMode('demo'); setLiveRiskAcknowledged(false); setCredentials(DEFAULT_CREDENTIALS); } }}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
+          {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3><p className="muted small">Press and hold an account for one second to reveal its delete controls.</p>{accounts.map(a => <div key={a.id} className="stack"><button type="button" className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onPointerDown={() => beginAccountHold(a.id)} onPointerUp={finishAccountHold} onPointerLeave={finishAccountHold} onPointerCancel={finishAccountHold} onContextMenu={event => { event.preventDefault(); setDeleteAccountId(a.id); }} onClick={() => { if (accountLongPressRef.current) { accountLongPressRef.current = false; return; } setSelectedId(a.id); }}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>{String(deleteAccountId) === String(a.id) && <div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="danger" busy={busyAction === `delete-account-${a.id}`} disabled={Boolean(busyAction)} onClick={() => void deleteSavedAccount(a)}>Delete</Button><Button kind="outline" disabled={Boolean(busyAction)} onClick={() => setDeleteAccountId(null)}>Cancel</Button></div>}</div>)}<Button kind="outline" onClick={() => { const next = !showCreate; setShowCreate(next); if (next) { setAccountMode('demo'); setLiveRiskAcknowledged(false); setCredentials(DEFAULT_CREDENTIALS); } }}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
           {(!selected || showCreate) && renderAccountForm(selected ? 'Add MT5 Account' : 'Connect MT5 Account')}
           {selected && !showCreate && <div className="panel stack"><h3>Selected MT5 Account</h3><Info label="LOGIN ID" value={selected.login}/><Info label="SERVER" value={selected.server}/><Info label="SYMBOL" value={selected.symbol}/><Info label="MODE" value={selected.mode.toUpperCase()}/><Info label="CONNECTION" value={connected ? 'CONNECTED' : 'WAITING FOR MT5'}/><p className="muted small">The BOT API allows password updates on an existing account. To change the MT5 login, server or symbol, register the correct account separately.</p><Field label="NEW MT5 PASSWORD" value={credentials.password} onChange={v => updateCredential('password', v)} secret placeholder="Enter new password"/><Button kind="outline" busy={busyAction === 'credentials'} disabled={Boolean(busyAction)} onClick={() => void saveCredentials()}>Update MT5 Password</Button></div>}
           <Button kind="outline" onClick={() => setPage('home')} icon={<House size={18}/>}>Open Dashboard</Button>
