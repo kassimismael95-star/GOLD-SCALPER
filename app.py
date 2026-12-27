@@ -5381,6 +5381,13 @@ def create_app():
                                 orders_clean = _sanitize_metaapi_records(orders_raw, "orders")
                                 deals_clean = _sanitize_metaapi_records(deals_raw, "deals")
                                 history_clean = _sanitize_metaapi_records(history_orders_raw, "history_orders")
+                                # Destination readiness is not enough: the target
+                                # provider must also independently observe a flat
+                                # account before a provider handover can be committed.
+                                if positions_clean:
+                                    account_blockers.append("METAAPI_DESTINATION_POSITIONS_NOT_FLAT")
+                                if orders_clean:
+                                    account_blockers.append("METAAPI_DESTINATION_PENDING_ORDERS_NOT_FLAT")
                                 # Exact broker identities must be unique in each resource list.
                                 for records in (positions_clean, orders_clean, deals_clean, history_clean):
                                     refs = [str(x.get("id") or x.get("ticket") or "") for x in records]
