@@ -2279,8 +2279,13 @@ def create_app():
         try:
             authority = read_wave_authority()
             local_wave = _configured_web_wave()
+            active_bot_pair = configured_wave_bot_pair(int(authority["active_wave"]))
             payload = {
                 "ok": True,
+                "bot_route": {
+                    "service_id": active_bot_pair["service_id"],
+                    "base_url": active_bot_pair["base_url"],
+                },
                 "authority": {
                     "active_wave": int(authority["active_wave"]),
                     "epoch": int(authority["epoch"]),
