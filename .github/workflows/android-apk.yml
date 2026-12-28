@@ -7,16 +7,24 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
     paths:
-      - "capacitor.config.json"
+      - "src/**"
+      - "public/**"
+      - "App.tsx"
+      - "main.tsx"
+      - "index.css"
+      - "api.ts"
+      - "useLicenseKey.tsx"
+      - "manifest.json"
+      - "index.html"
       - "package.json"
       - "package-lock.json"
+      - "vite.config.ts"
+      - "capacitor.config.json"
       - ".github/workflows/android-apk.yml"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: gold-mobile-ea-android-${{ github.ref }}
@@ -24,45 +32,114 @@ concurrency:
 
 jobs:
   build-android:
-    name: Build standalone GOLD MOBILE EA APK
+    name: Build GOLD MOBILE EA Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
-      - name: Check out original GOLD-SCALPER
+      - name: Checkout original GOLD-SCALPER
         uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "22.14.0"
+          cache: npm
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          accept-android-sdk-licenses: true
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          packages: "platform-tools;platforms;android-35;build-tools;35.0.0"
 
-      - name: Install project dependencies
-        run: npm install --no-audit --no-fund
+      - name: Restore original application folder structure
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          copy_if_missing() {
+            SOURCE="$1"
+            TARGET="$2"
+
+            if [ ! -s "$TARGET" ] && [ -s "$SOURCE" ]; then
+              mkdir -p "$(dirname "$TARGET")"
+              cp "$SOURCE" "$TARGET"
+            fi
+          }
+
+          copy_if_missing App.tsx src/App.tsx
+          copy_if_missing main.tsx src/main.tsx
+          copy_if_missing index.css src/index.css
+          copy_if_missing vite-env.d.ts src/vite-env.d.ts
+          copy_if_missing api.ts src/lib/api.ts
+          copy_if_missing useLicenseKey.tsx src/hooks/useLicenseKey.tsx
+
+          copy_if_missing manifest.json public/manifest.json
+          copy_if_missing service-worker.js public/service-worker.js
+
+          if [ ! -s public/icons/icon.svg ]; then
+            if [ -s icon.svg ]; then
+              mkdir -p public/icons
+              cp icon.svg public/icons/icon.svg
+            elif [ -s public/icon.svg ]; then
+              mkdir -p public/icons
+              cp public/icon.svg public/icons/icon.svg
+            fi
+          fi
+
+          REQUIRED_FILES=(
+            package.json
+            package-lock.json
+            index.html
+            vite.config.ts
+            capacitor.config.json
+            src/App.tsx
+            src/main.tsx
+            src/index.css
+            src/lib/api.ts
+            src/hooks/useLicenseKey.tsx
+            public/manifest.json
+            public/service-worker.js
+            public/icons/icon.svg
+          )
+
+          for FILE in "${REQUIRED_FILES[@]}"; do
+            if [ ! -s "$FILE" ]; then
+              echo "Missing required file: $FILE"
+              exit 1
+            fi
+          done
+
+          node -e "
+            const c = require('./capacitor.config.json');
+            if (!c.appId || !c.appName || c.webDir !== 'dist') {
+              throw new Error('Invalid Capacitor configuration');
+            }
+            console.log('Application:', c.appName);
+            console.log('Package:', c.appId);
+          "
+
+      - name: Install original website dependencies
+        run: npm ci
 
       - name: Install Capacitor Android tools
         run: |
           npm install --no-save --package-lock=false \
-            @capacitor/core@^7 \
-            @capacitor/android@^7 \
-            @capacitor/cli@^7
+            @capacitor/core@7 \
+            @capacitor/android@7 \
+            @capacitor/cli@7
 
-      - name: Verify original application build
+      - name: Build original GOLD-SCALPER website
         run: npm run build
 
       - name: Create Android project
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -73,13 +150,101 @@ jobs:
       - name: Synchronize Android project
         run: npx cap sync android
 
-      - name: Build Android APK
-        working-directory: android
+      - name: Configure Android WebView text scaling
+        shell: bash
         run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug
+          set -euo pipefail
 
-      - name: Verify APK
+          APP_ID=$(node -p "require('./capacitor.config.json').appId")
+          JAVA_DIR="android/app/src/main/java/${APP_ID//.//}"
+
+          mkdir -p "$JAVA_DIR"
+
+          cat > "$JAVA_DIR/MainActivity.java" <<EOF
+          package ${APP_ID};
+
+          import android.os.Bundle;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  WebView webView = getBridge().getWebView();
+
+                  if (webView != null) {
+                      WebSettings settings = webView.getSettings();
+
+                      settings.setTextZoom(115);
+                      settings.setSupportZoom(false);
+                      settings.setBuiltInZoomControls(false);
+                      settings.setDisplayZoomControls(false);
+                  }
+              }
+          }
+          EOF
+
+          echo "Android WebView text scaling configured."
+
+      - name: Install SVG icon converter
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librsvg2-bin
+
+      - name: Generate exact original Android launcher icons
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SOURCE="public/icons/icon.svg"
+          RES="android/app/src/main/res"
+
+          test -s "$SOURCE"
+
+          declare -A SIZES=(
+            [mipmap-mdpi]=48
+            [mipmap-hdpi]=72
+            [mipmap-xhdpi]=96
+            [mipmap-xxhdpi]=144
+            [mipmap-xxxhdpi]=192
+          )
+
+          for FOLDER in "${!SIZES[@]}"; do
+            SIZE="${SIZES[$FOLDER]}"
+            mkdir -p "$RES/$FOLDER"
+
+            rsvg-convert \
+              --width "$SIZE" \
+              --height "$SIZE" \
+              "$SOURCE" \
+              > "$RES/$FOLDER/ic_launcher.png"
+
+            cp "$RES/$FOLDER/ic_launcher.png" \
+               "$RES/$FOLDER/ic_launcher_round.png"
+          done
+
+          echo "Original GOLD-SCALPER logo installed as Android launcher icon."
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd android
+          chmod +x gradlew
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            assembleDebug
+
+      - name: Verify and prepare APK
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -87,29 +252,21 @@ jobs:
 
           test -s "$APK"
 
-          mkdir -p release
+          mkdir -p .artifacts
 
-          cp "$APK" release/GoldScalperAI.apk
+          cp "$APK" .artifacts/GoldScalperAI.apk
 
-          sha256sum release/GoldScalperAI.apk \
-            > release/SHA256SUMS.txt
+          sha256sum .artifacts/GoldScalperAI.apk \
+            > .artifacts/SHA256SUMS.txt
 
-      - name: Upload APK testing artifact
+          ls -lh .artifacts/
+
+      - name: Upload corrected Android APK
         uses: actions/upload-artifact@v4
         with:
           name: GOLD-MOBILE-EA-Android-APK
           path: |
-            release/GoldScalperAI.apk
-            release/SHA256SUMS.txt
+            .artifacts/GoldScalperAI.apk
+            .artifacts/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
-
-      - name: Publish permanent APK download
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          name: GOLD MOBILE EA ${{ github.ref_name }}
-          generate_release_notes: true
-          files: |
-            release/GoldScalperAI.apk
-            release/SHA256SUMS.txt
