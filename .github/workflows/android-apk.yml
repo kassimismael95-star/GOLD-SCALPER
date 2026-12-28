@@ -1,5 +1,5 @@
 
-name: Build GOLD MOBILE EA Android APK
+name: Build and Publish GOLD MOBILE EA Android APK
 
 on:
   workflow_dispatch:
@@ -7,16 +7,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
-    paths:
-      - "capacitor.config.json"
-      - "package.json"
-      - "package-lock.json"
-      - "index.html"
-      - "src/**"
-      - "public/**"
-      - ".github/workflows/android-apk.yml"
 
 permissions:
   contents: write
@@ -26,59 +16,133 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-android:
-    name: Build GOLD MOBILE EA Android APK
+  build-android-apk:
+    name: Build and publish Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
-      - name: Check out original GOLD-SCALPER
+      - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: '22.14.0'
+          cache: npm
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: '21'
+          cache: gradle
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          accept-android-sdk-licenses: true
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          packages: 'platform-tools;platforms;android-35;build-tools;35.0.0'
 
       - name: Install SVG conversion tool
         run: |
           sudo apt-get update
           sudo apt-get install -y librsvg2-bin
 
-      - name: Install project dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Install Capacitor Android tools
-        run: |
-          npm install --no-save --package-lock=false \
-            @capacitor/core@^7 \
-            @capacitor/android@^7 \
-            @capacitor/cli@^7
-
-      - name: Verify original application build
-        run: npm run build
-
-      - name: Verify original launcher artwork
+      - name: Verify and restore application structure
+        shell: bash
         run: |
           set -euo pipefail
 
-          test -s public/icons/icon.svg
+          test -s package.json
+          test -s package-lock.json
+          test -s index.html
+          test -s vite.config.ts
+          test -s capacitor.config.json
 
-          echo "Original GOLD MOBILE EA SVG icon found."
+          copy_if_missing() {
+            source_file="$1"
+            target_file="$2"
 
-      - name: Create Android project
+            if [ ! -s "$target_file" ] && [ -s "$source_file" ]; then
+              mkdir -p "$(dirname "$target_file")"
+              cp "$source_file" "$target_file"
+            fi
+          }
+
+          copy_if_missing App.tsx src/App.tsx
+          copy_if_missing main.tsx src/main.tsx
+          copy_if_missing index.css src/index.css
+          copy_if_missing vite-env.d.ts src/vite-env.d.ts
+          copy_if_missing api.ts src/lib/api.ts
+          copy_if_missing useLicenseKey.tsx src/hooks/useLicenseKey.tsx
+
+          copy_if_missing manifest.json public/manifest.json
+          copy_if_missing service-worker.js public/service-worker.js
+
+          if [ ! -s public/icons/icon.svg ]; then
+            if [ -s icon.svg ]; then
+              mkdir -p public/icons
+              cp icon.svg public/icons/icon.svg
+            elif [ -s public/icon.svg ]; then
+              mkdir -p public/icons
+              cp public/icon.svg public/icons/icon.svg
+            fi
+          fi
+
+          required_files=(
+            src/App.tsx
+            src/main.tsx
+            src/index.css
+            src/lib/api.ts
+            src/hooks/useLicenseKey.tsx
+            index.html
+            vite.config.ts
+            tsconfig.app.json
+            public/manifest.json
+            public/service-worker.js
+            public/icons/icon.svg
+          )
+
+          for file in "${required_files[@]}"; do
+            test -s "$file" || {
+              echo "Missing required file: $file"
+              exit 1
+            }
+          done
+
+          node --input-type=commonjs -e "
+            const fs = require('fs');
+            const c = JSON.parse(fs.readFileSync('capacitor.config.json','utf8'));
+
+            if (
+              c.appId !== 'com.goldscalperai.goldmobileea' ||
+              c.appName !== 'GOLD MOBILE EA' ||
+              c.webDir !== 'dist'
+            ) {
+              console.error('Unexpected Capacitor application identity.');
+              process.exit(1);
+            }
+
+            console.log('Application identity verified:', c.appId);
+          "
+
+      - name: Install locked web dependencies
+        run: npm ci
+
+      - name: Install Capacitor Android tooling
+        run: |
+          npm install --no-save --package-lock=false \
+            @capacitor/core@7 \
+            @capacitor/android@7 \
+            @capacitor/cli@7
+
+      - name: Build and type-check web application
+        run: npm run build
+
+      - name: Create and synchronize Android project
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -86,22 +150,17 @@ jobs:
             npx cap add android
           fi
 
-      - name: Synchronize Android project
-        run: npx cap sync android
+          npx cap sync android
 
-      - name: Apply Android WebView display settings
+      - name: Preserve GOLD MOBILE EA WebView settings
+        shell: bash
         run: |
           set -euo pipefail
 
-          APP_ID="$(node -p "require('./capacitor.config.json').appId")"
-          JAVA_PACKAGE="${APP_ID//./\/}"
+          mkdir -p android/app/src/main/java/com/goldscalperai/goldmobileea
 
-          JAVA_DIR="android/app/src/main/java/${JAVA_PACKAGE}"
-
-          mkdir -p "$JAVA_DIR"
-
-          cat > "$JAVA_DIR/MainActivity.java" <<EOF
-          package ${APP_ID};
+          cat > android/app/src/main/java/com/goldscalperai/goldmobileea/MainActivity.java <<'JAVA'
+          package com.goldscalperai.goldmobileea;
 
           import android.os.Bundle;
           import android.webkit.WebSettings;
@@ -110,7 +169,6 @@ jobs:
           import com.getcapacitor.BridgeActivity;
 
           public class MainActivity extends BridgeActivity {
-
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -121,102 +179,69 @@ jobs:
                       WebSettings settings = webView.getSettings();
 
                       settings.setTextZoom(115);
-                      settings.setUseWideViewPort(true);
-                      settings.setLoadWithOverviewMode(false);
-
                       settings.setSupportZoom(false);
                       settings.setBuiltInZoomControls(false);
                       settings.setDisplayZoomControls(false);
+                      settings.setUseWideViewPort(true);
+                      settings.setLoadWithOverviewMode(false);
                   }
               }
           }
-          EOF
+          JAVA
 
-          echo "Android WebView display settings applied."
-
-      - name: Generate launcher icons from original SVG
+      - name: Generate Android launcher icons from original SVG
+        shell: bash
         run: |
           set -euo pipefail
 
-          SVG="public/icons/icon.svg"
+          ICON="public/icons/icon.svg"
           RES="android/app/src/main/res"
 
-          test -s "$SVG"
-          mkdir -p "$RES"
+          test -s "$ICON"
 
-          # Remove generated launcher icon variants and
-          # adaptive icon definitions that override PNG icons.
-          find "$RES" -type f \
-            \( -name "ic_launcher.png" \
-            -o -name "ic_launcher.webp" \
-            -o -name "ic_launcher.jpg" \
-            -o -name "ic_launcher_round.png" \
-            -o -name "ic_launcher_round.webp" \
-            -o -name "ic_launcher_round.jpg" \) \
-            -delete
-
-          rm -f "$RES/mipmap-anydpi-v26/ic_launcher.xml"
-          rm -f "$RES/mipmap-anydpi-v26/ic_launcher_round.xml"
-
-          # Generate the original artwork at Android densities.
-          for ENTRY in \
-            "mdpi:48" \
-            "hdpi:72" \
-            "xhdpi:96" \
-            "xxhdpi:144" \
-            "xxxhdpi:192"
-          do
-            DENSITY="${ENTRY%%:*}"
-            SIZE="${ENTRY##*:}"
-
-            DIR="$RES/mipmap-${DENSITY}"
-
-            mkdir -p "$DIR"
+          while read -r density pixels; do
+            mkdir -p "$RES/mipmap-$density"
 
             rsvg-convert \
-              --width "$SIZE" \
-              --height "$SIZE" \
-              "$SVG" \
-              --output "$DIR/ic_launcher.png"
+              -w "$pixels" \
+              -h "$pixels" \
+              "$ICON" \
+              -o "$RES/mipmap-$density/ic_launcher.png"
 
-            cp "$DIR/ic_launcher.png" \
-               "$DIR/ic_launcher_round.png"
-          done
+            cp \
+              "$RES/mipmap-$density/ic_launcher.png" \
+              "$RES/mipmap-$density/ic_launcher_round.png"
 
-          echo "Original SVG converted into Android launcher icons."
+          done <<'SIZES'
+          mdpi 48
+          hdpi 72
+          xhdpi 96
+          xxhdpi 144
+          xxxhdpi 192
+          SIZES
 
-          test -s "$RES/mipmap-mdpi/ic_launcher.png"
-          test -s "$RES/mipmap-xxxhdpi/ic_launcher.png"
-
-      - name: Verify Android launcher icon configuration
-        run: |
-          set -euo pipefail
-
-          RES="android/app/src/main/res"
-
-          test -s "$RES/mipmap-mdpi/ic_launcher.png"
-          test -s "$RES/mipmap-hdpi/ic_launcher.png"
-          test -s "$RES/mipmap-xhdpi/ic_launcher.png"
-          test -s "$RES/mipmap-xxhdpi/ic_launcher.png"
-          test -s "$RES/mipmap-xxxhdpi/ic_launcher.png"
-
-          if [ -f "$RES/mipmap-anydpi-v26/ic_launcher.xml" ]; then
-            echo "Unexpected adaptive launcher icon remains."
-            exit 1
+          if [ -d "$RES/mipmap-anydpi-v26" ]; then
+            find "$RES/mipmap-anydpi-v26" \
+              -type f \
+              \( -name 'ic_launcher.xml' -o -name 'ic_launcher_round.xml' \) \
+              -delete
           fi
 
-          echo "Launcher icon verification passed."
-
       - name: Build Android APK
-        working-directory: android
+        shell: bash
         run: |
           set -euo pipefail
 
+          cd android
           chmod +x gradlew
 
-          ./gradlew --no-daemon --stacktrace assembleDebug
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            assembleDebug
 
-      - name: Verify APK
+      - name: Verify and stage APK
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -224,29 +249,44 @@ jobs:
 
           test -s "$APK"
 
-          mkdir -p release
+          mkdir -p .artifacts public/download
 
-          cp "$APK" release/GoldScalperAI.apk
+          cp "$APK" .artifacts/GoldScalperAI.apk
+          cp "$APK" public/download/GoldScalperAI.apk
 
-          sha256sum release/GoldScalperAI.apk \
-            > release/SHA256SUMS.txt
+          sha256sum public/download/GoldScalperAI.apk \
+            > .artifacts/SHA256SUMS.txt
+
+          echo "APK successfully built and verified:"
+          ls -lh .artifacts/GoldScalperAI.apk
+          ls -lh public/download/GoldScalperAI.apk
 
       - name: Upload APK testing artifact
         uses: actions/upload-artifact@v4
         with:
           name: GOLD-MOBILE-EA-Android-APK
           path: |
-            release/GoldScalperAI.apk
-            release/SHA256SUMS.txt
+            .artifacts/GoldScalperAI.apk
+            .artifacts/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish permanent APK download
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          name: GOLD MOBILE EA ${{ github.ref_name }}
-          generate_release_notes: true
-          files: |
-            release/GoldScalperAI.apk
-            release/SHA256SUMS.txt
+      - name: Publish APK into the production website source
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add public/download/GoldScalperAI.apk
+
+          if git diff --cached --quiet; then
+            echo "The published APK is already up to date."
+            exit 0
+          fi
+
+          git commit -m "Publish GOLD MOBILE EA Android installer"
+
+          git push origin "HEAD:${GITHUB_REF_NAME}"
