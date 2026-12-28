@@ -1,3 +1,4 @@
+
 name: Build GOLD MOBILE EA Android APK
 
 on:
@@ -24,6 +25,7 @@ jobs:
     name: Build installable Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
+
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -41,7 +43,9 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
       - name: Install web dependencies
         run: npm ci
@@ -56,7 +60,9 @@ jobs:
 
       - name: Create and synchronize Android project
         run: |
-          if [ ! -d android ]; then npx cap add android; fi
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
           npx cap sync android
 
       - name: Build installable debug APK
