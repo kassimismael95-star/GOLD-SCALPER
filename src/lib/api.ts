@@ -3,119 +3,19 @@ export type ApiResult<T> =
   | { ok: true; data: T }
   | { ok: false; message: string };
 
-/** Owner-only, secret-free execution provider status returned by WEB. */
+/** Connector-only execution provider status returned by WEB. */
 export interface ExecutionProviderControl {
   ok: boolean;
   contract_version: 1;
-  selected_provider: 'connector' | 'metaapi';
+  selected_provider: 'connector';
   default_provider: 'connector';
-  supported_providers: Array<'connector' | 'metaapi'>;
-  provider_switching_enabled: boolean;
+  supported_providers: ['connector'];
+  provider_switching_enabled: false;
   execution_enabled: boolean;
-  trade_adapter_configured?: boolean;
-  trade_adapter_enabled?: boolean;
-  trade_adapter_default_safe?: boolean;
-  bot_dispatch_enabled?: boolean;
-  bot_dispatch_default_safe?: boolean;
-  switching_note: string;
-  metaapi: {
-    master_token_configured: boolean;
-    master_token_masked: string | null;
-    region_configured: boolean;
-    region: string | null;
-    token_exposed: false;
-    billing_status: 'NOT_QUERIED' | string;
-    plan_status: 'NOT_QUERIED' | string;
-    usage_status: 'NOT_QUERIED' | string;
-    provisioning_api_configured?: boolean;
-    credential_encryption_configured?: boolean;
-    provisioning_api_url_configured?: boolean;
-    client_api_configured?: boolean;
-    client_api_url_host?: string | null;
-    quota?: {
-      status: string;
-      regions: Array<{
-        region: string;
-        max_accounts: number;
-        accounts_usage_percent: number;
-        max_deployed_g1_accounts: number;
-        deployed_g1_usage_percent: number;
-        max_deployed_g2_accounts: number;
-        deployed_g2_usage_percent: number;
-      }>;
-    };
-  };
-  client_account_mapping: {
-    count: number;
-    provisioning_states: Record<string, number>;
-    one_platform_master_token: true;
-    separate_client_account_ids: true;
-    recent_accounts?: MetaApiProvisionedAccountSummary[];
-  };
   revision: number;
   updated_at: number | null;
   active_wave_authority_required: true;
   wave_authority_source: string;
-  shared_authority: {
-    available: boolean;
-    active_wave?: 1 | 2 | 3;
-    wave_epoch?: number;
-    wave_state?: 'ACTIVE' | 'BLOCKED';
-    selected_provider?: 'connector' | 'metaapi';
-    provider_revision?: number;
-    routing_allowed?: boolean;
-  };
-  account_ownership_model: string;
-}
-
-export interface MetaApiProvisionedAccountSummary {
-  account_id: string;
-  customer_email: string;
-  mt5_login: string;
-  broker_server: string;
-  metaapi_account_id: string | null;
-  provisioning_state: 'NOT_PROVISIONED' | 'PENDING' | 'DEPLOYING' | 'DEPLOYED' | 'FAILED' | 'UNDEPLOYED' | string;
-  metaapi_state: string | null;
-  connection_status: string | null;
-  last_error_code: string | null;
-  last_checked_at: number | null;
-  health_status?: string;
-  health_error?: string | null;
-  terminal_sync_status?: string;
-  terminal_snapshot_at?: number | null;
-  created_at: number;
-}
-
-export interface MetaApiCustomerAccount {
-  id: string;
-  mt5_login: string;
-  broker_server: string;
-  platform: 'mt5';
-  metaapi_account_id: string | null;
-  provisioning_state: string;
-  metaapi_state: string | null;
-  connection_status: string | null;
-  last_error: string | null;
-  next_poll_at: number | null;
-  last_checked_at: number | null;
-  health_status?: string;
-  health_error?: string | null;
-  terminal_sync_status?: string;
-  terminal_snapshot_at?: number | null;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface MetaApiTerminalSnapshot {
-  account_information: Record<string, unknown>;
-  positions: Array<Record<string, unknown>>;
-  orders: Array<Record<string, unknown>>;
-  health_status: string;
-  health_error?: string | null;
-  sync_status: string;
-  snapshot_at: number | null;
-  account_state?: string | null;
-  connection_status?: string | null;
 }
 
 export interface AuthTokens {
@@ -176,7 +76,7 @@ export interface WaveAuthoritySnapshot {
   active_wave: 1 | 2 | 3;
   epoch: number;
   state: 'ACTIVE' | 'BLOCKED';
-  selected_provider: 'connector' | 'metaapi';
+  selected_provider: 'connector';
   provider_revision: number;
   pending_wave: number | null;
   changed_at: string | null;
@@ -217,7 +117,7 @@ function parseWaveAuthority(payload: unknown): WaveAuthoritySnapshot | null {
   if ((wave !== 1 && wave !== 2 && wave !== 3) ||
       typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 ||
       (state !== 'ACTIVE' && state !== 'BLOCKED') ||
-      (selectedProvider !== 'connector' && selectedProvider !== 'metaapi') ||
+      selectedProvider !== 'connector' ||
       typeof providerRevision !== 'number' || !Number.isSafeInteger(providerRevision) || providerRevision < 1 ||
       typeof root.routing_allowed !== 'boolean' ||
       typeof bot.service_id !== 'string' || bot.service_id !== `BOT${wave}` ||
@@ -1404,120 +1304,5 @@ export function apiPut<T>(
     path,
     body,
     isExpected
-  );
-}
-
-
-/* =========================================================
-   CUSTOMER METAAPI ACCOUNT LIFECYCLE
-========================================================= */
-
-export interface MetaApiAccountCreateInput {
-  login: string;
-  server: string;
-  password: string;
-}
-
-export async function getMetaApiCustomerAccounts(): Promise<{
-  ok: boolean;
-  accounts: MetaApiCustomerAccount[];
-}> {
-  return api('/api/metaapi/accounts', 'GET', undefined, true);
-}
-
-export async function createMetaApiCustomerAccount(
-  input: MetaApiAccountCreateInput
-): Promise<{
-  ok: boolean;
-  pending?: boolean;
-  queued?: boolean;
-  already_provisioned?: boolean;
-  message?: string;
-  error?: string;
-  error_code?: string;
-  account?: MetaApiCustomerAccount;
-}> {
-  return api('/api/metaapi/accounts', 'POST', input, true);
-}
-
-export async function refreshMetaApiCustomerAccount(
-  accountId: string
-): Promise<{ ok: boolean; account?: MetaApiCustomerAccount; terminal?: MetaApiTerminalSnapshot; terminal_error_code?: string | null; error?: string }> {
-  return api(
-    `/api/metaapi/accounts/${encodeURIComponent(accountId)}/refresh`,
-    'POST',
-    {},
-    true
-  );
-}
-
-export async function getMetaApiCustomerTerminal(
-  accountId: string
-): Promise<{ ok: boolean; terminal?: MetaApiTerminalSnapshot; error?: string }> {
-  return api(
-    `/api/metaapi/accounts/${encodeURIComponent(accountId)}/terminal`,
-    'GET',
-    undefined,
-    true
-  );
-}
-
-export async function retryMetaApiCustomerProvisioning(
-  accountId: string
-): Promise<{
-  ok: boolean;
-  pending?: boolean;
-  queued?: boolean;
-  retry_after?: number;
-  account?: MetaApiCustomerAccount;
-  error?: string;
-}> {
-  return api(
-    `/api/metaapi/accounts/${encodeURIComponent(accountId)}/provision/retry`,
-    'POST',
-    {},
-    true
-  );
-}
-
-
-/** Canonical action envelope accepted by the gated MetaApi execution adapter. */
-export interface MetaApiTradeIntent {
-  action_type: 'OPEN' | 'MODIFY' | 'CLOSE' | 'PARTIAL_CLOSE';
-  payload: Record<string, string | number>;
-  idempotency_key: string;
-}
-
-export interface MetaApiTradeReconciliation {
-  trade_id: string;
-  observed_at: number;
-  status: 'BROKER_REFERENCE_OBSERVED' | 'NOT_YET_OBSERVED' | 'AMBIGUOUS' | string;
-  matched_order_id?: string | null;
-  matched_position_id?: string | null;
-  evidence?: Record<string, unknown>;
-}
-
-export interface MetaApiTradeResult {
-  id: string;
-  status: 'SUBMITTING' | 'CONFIRMED' | 'REJECTED' | 'UNKNOWN';
-  result: { numeric_code?: number | null; string_code?: string; order_id?: string | null; position_id?: string | null; accepted?: boolean };
-  error_code?: string | null;
-  replayed: boolean;
-}
-
-
-/** Submit one customer-owned MetaApi trade intent. The server enforces provider authority,
- * account ownership, terminal freshness, volume ceilings and durable idempotency.
- * This endpoint remains disabled until BOT dispatch and handover acceptance.
- */
-export async function submitMetaApiTrade(
-  accountId: string,
-  intent: MetaApiTradeIntent
-): Promise<{ ok: boolean; trade?: MetaApiTradeResult; error?: string }> {
-  return api(
-    `/api/metaapi/accounts/${encodeURIComponent(accountId)}/trade`,
-    'POST',
-    intent,
-    true
   );
 }
