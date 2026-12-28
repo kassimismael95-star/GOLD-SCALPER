@@ -1,8 +1,14 @@
+
 {
   "appId": "com.goldscalperai.goldmobileea",
   "appName": "GOLD MOBILE EA",
   "webDir": "dist",
   "server": {
-    "androidScheme": "https"
+    "url": "https://gold-scalper.kassimismael95.workers.dev/",
+    "cleartext": false,
+    "androidScheme": "https",
+    "allowNavigation": [
+      "gold-scalper.kassimismael95.workers.dev"
+    ]
   }
 }
