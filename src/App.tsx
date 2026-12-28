@@ -783,7 +783,8 @@ export default function App() {
     const [accountMode, setAccountMode] = useState<'demo' | 'live'>('demo');
     const [liveRiskAcknowledged, setLiveRiskAcknowledged] = useState(false);
     const [credentials, setCredentials] = useState<Credentials>(DEFAULT_CREDENTIALS);
-    const loadingRef = useRef(false);
+    const loadPromiseRef = useRef<Promise<boolean> | null>(null);
+    const routeCheckPendingRef = useRef(false);
     const lastLoadErrorRef = useRef('');
     const initialRoutePendingRef = useRef(false);
     // Preserve the exact last screen for short absences. Only absences of
@@ -870,75 +871,74 @@ export default function App() {
         setSelectedId(rows[0]?.id ?? null);
         setPage('activation');
     }, [entitlement, licenseUnlocked]);
-    const loadData = useCallback(async (routeCheck = false): Promise<boolean> => {
+    const loadData = useCallback((routeCheck = false): Promise<boolean> => {
         if (!authenticated)
-            return false;
-        // If a periodic poll is already running, wait briefly for it instead of
-        // making the manual Refresh action fail with a misleading message.
-        if (loadingRef.current) {
-            // A background poll may already be fetching the same data. Wait for
-            // it to finish, then perform this requested refresh instead of
-            // failing after an arbitrary five-second window.
-            for (let attempt = 0; attempt < 300 && loadingRef.current; attempt += 1)
-                await new Promise<void>(resolve => window.setTimeout(resolve, 100));
-            if (loadingRef.current) {
-                const message = 'The previous account refresh is still running. Please try Refresh again in a moment.';
+            return Promise.resolve(false);
+        // All callers share one in-flight refresh. A manual tap during the
+        // 15-second background poll joins that request instead of racing it or
+        // displaying a false 'previous refresh still running' error.
+        if (routeCheck)
+            routeCheckPendingRef.current = true;
+        if (loadPromiseRef.current)
+            return loadPromiseRef.current;
+
+        const request = (async (): Promise<boolean> => {
+            setLoading(true);
+            setError('');
+            lastLoadErrorRef.current = '';
+            try {
+                const [accountResult, licenceResult] = await Promise.allSettled([api<any>('/api/accounts'), api<Entitlement>('/api/licences/status')]);
+                if (accountResult.status === 'rejected')
+                    throw accountResult.reason;
+                const payload = accountResult.value;
+                const rows: Account[] = (Array.isArray(payload?.accounts) ? payload.accounts : []).filter((a: Account) => a && !a.is_deleted && a.id !== undefined);
+                setAccounts(rows);
+                setSelectedId(current => current !== null && rows.some(a => String(a.id) === String(current)) ? current : rows[0]?.id ?? null);
+                const shouldRouteCheck = initialRoutePendingRef.current || routeCheckPendingRef.current;
+                if (licenceResult.status === 'rejected') {
+                    // A failed status lookup is not proof of expiry/revocation. Preserve
+                    // the last confirmed entitlement and show a service warning instead.
+                    setLicenceStatusUnavailable(true);
+                    setError(`Account information loaded, but license service is temporarily unavailable: ${getError(licenceResult.reason)}`);
+                    if (shouldRouteCheck) {
+                        initialRoutePendingRef.current = false;
+                        routeCheckPendingRef.current = false;
+                        routeFromAccounts(rows, entitlement, true, true);
+                    }
+                    // The account list did refresh successfully. Keep the licence
+                    // service warning visible, but do not label the whole refresh
+                    // as failed solely because the secondary status endpoint failed.
+                    return true;
+                }
+                const status = licenceResult.value;
+                setLicenceStatusUnavailable(false);
+                setEntitlement(status);
+                // An active server entitlement alone must NOT unlock this visit.
+                // A returning user passes automatically only when a saved account
+                // has fresh, server-confirmed RUNNING telemetry. Manual activation
+                // remains the other way to unlock the current visit.
+                if (status?.active !== true)
+                    setLicenseUnlocked(false);
+                if (shouldRouteCheck) {
+                    initialRoutePendingRef.current = false;
+                    routeCheckPendingRef.current = false;
+                    routeFromAccounts(rows, status, false, true);
+                }
+                return true;
+            }
+            catch (e) {
+                const message = getError(e);
                 lastLoadErrorRef.current = message;
                 setError(message);
                 return false;
             }
-        }
-        loadingRef.current = true;
-        setLoading(true);
-        setError('');
-        lastLoadErrorRef.current = '';
-        try {
-            const [accountResult, licenceResult] = await Promise.allSettled([api<any>('/api/accounts'), api<Entitlement>('/api/licences/status')]);
-            if (accountResult.status === 'rejected')
-                throw accountResult.reason;
-            const payload = accountResult.value;
-            const rows: Account[] = (Array.isArray(payload?.accounts) ? payload.accounts : []).filter((a: Account) => a && !a.is_deleted && a.id !== undefined);
-            setAccounts(rows);
-            setSelectedId(current => current !== null && rows.some(a => String(a.id) === String(current)) ? current : rows[0]?.id ?? null);
-            if (licenceResult.status === 'rejected') {
-                // A failed status lookup is not proof of expiry/revocation. Preserve
-                // the last confirmed entitlement and show a service warning instead.
-                setLicenceStatusUnavailable(true);
-                setError(`Account information loaded, but license service is temporarily unavailable: ${getError(licenceResult.reason)}`);
-                if (initialRoutePendingRef.current || routeCheck) {
-                    initialRoutePendingRef.current = false;
-                    routeFromAccounts(rows, entitlement, true, true);
-                }
-                // The account list did refresh successfully. Keep the licence
-                // service warning visible, but do not label the whole refresh
-                // as failed solely because the secondary status endpoint failed.
-                return true;
+            finally {
+                setLoading(false);
+                loadPromiseRef.current = null;
             }
-            const status = licenceResult.value;
-            setLicenceStatusUnavailable(false);
-            setEntitlement(status);
-            // An active server entitlement alone must NOT unlock this visit.
-            // A returning user passes automatically only when a saved account
-            // has fresh, server-confirmed RUNNING telemetry. Manual activation
-            // remains the other way to unlock the current visit.
-            if (status?.active !== true)
-                setLicenseUnlocked(false);
-            if (initialRoutePendingRef.current || routeCheck) {
-                initialRoutePendingRef.current = false;
-                routeFromAccounts(rows, status, false, true);
-            }
-            return true;
-        }
-        catch (e) {
-            const message = getError(e);
-            lastLoadErrorRef.current = message;
-            setError(message);
-            return false;
-        }
-        finally {
-            loadingRef.current = false;
-            setLoading(false);
-        }
+        })();
+        loadPromiseRef.current = request;
+        return request;
     }, [authenticated, entitlement, routeFromAccounts]);
     useEffect(() => {
         let alive = true;
@@ -1136,15 +1136,28 @@ export default function App() {
         }
     };
     const deleteSavedAccount = (account: Account) => run(`delete-account-${account.id}`, async () => {
-        await api(`/api/accounts/${encodeURIComponent(String(account.id))}`, 'DELETE');
+        const removal = await api<{ removed?: boolean; reconciliation_pending?: boolean; message?: string }>(
+            `/api/accounts/${encodeURIComponent(String(account.id))}`, 'DELETE'
+        );
+        if (removal?.removed !== true)
+            throw new Error(removal?.message || 'The server did not confirm account removal.');
         setDeleteAccountId(null);
+        // The DELETE response is authoritative. Remove the item locally now;
+        // the normal 15-second poll will reconcile the full list afterward.
+        const rows = accounts.filter(a => String(a.id) !== String(account.id));
+        setAccounts(rows);
         if (String(selectedId) === String(account.id)) {
-            setSelectedId(null);
-            setPage('activation');
-            setLicenseUnlocked(false);
+            setSelectedId(rows[0]?.id ?? null);
+            if (rows.length === 0) {
+                setPage('activation');
+                setLicenseUnlocked(false);
+            }
         }
-        await loadData(false);
-        say(`Saved account ${account.label || account.login} deleted.`, true);
+        if (removal.reconciliation_pending) {
+            say(`Saved account ${account.label || account.login} was removed from your list. The connector will continue safe position management and broker reconciliation in the background; its MT5 identity remains reserved until a fresh flat snapshot is confirmed.`, true);
+        } else {
+            say(`Saved account ${account.label || account.login} deleted.`, true);
+        }
     });
     const clearAccountHold = () => {
         if (accountHoldTimerRef.current !== null) window.clearTimeout(accountHoldTimerRef.current);
