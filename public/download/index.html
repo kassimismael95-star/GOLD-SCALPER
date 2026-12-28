@@ -3,250 +3,1337 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport"
-        content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#07111f">
 
-  <meta name="theme-color" content="#08111f">
+  <title>GOLD MOBILE EA | Advanced Gold Trading Platform</title>
 
   <meta name="description"
-        content="Download the official GOLD MOBILE EA Android application.">
+    content="Discover GOLD MOBILE EA, an advanced gold scalping platform featuring real-time tick momentum analysis, intelligent trade management and mobile trading control.">
 
-  <title>Download GOLD MOBILE EA</title>
+  <meta name="keywords"
+    content="Gold Scalper AI, GOLD MOBILE EA, gold trading, XAUUSD, gold scalping, automated trading">
+
+  <meta property="og:title" content="GOLD MOBILE EA">
+  <meta property="og:description"
+    content="Advanced gold trading intelligence. Powerful mobile control.">
+  <meta property="og:type" content="website">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700;800&display=swap" rel="stylesheet">
 
   <style>
     :root {
-      color-scheme: dark;
-      --gold: #e8bd58;
-      --background: #08111f;
-      --panel: #101d30;
-      --muted: #aab6c7;
+      --background: #07111f;
+      --background-light: #0b192a;
+      --panel: #102239;
+      --panel-light: #142a42;
+      --gold: #e7bd68;
+      --gold-light: #f8dda0;
+      --gold-dark: #ad8036;
+      --white: #f7f8fb;
+      --muted: #a6b2c2;
+      --line: rgba(231,189,104,.18);
+      --green: #65d6a0;
+      --radius: 20px;
+      --max-width: 1160px;
     }
 
     * {
       box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
     }
 
     body {
-      margin: 0;
-      min-height: 100vh;
-      padding: 25px 16px;
-      display: grid;
-      place-items: center;
       background:
-        radial-gradient(
-          ellipse at top,
-          #1b2b43 0%,
-          var(--background) 60%
-        );
-      color: #ffffff;
-      font-family: Arial, Helvetica, sans-serif;
+        radial-gradient(ellipse at 75% 8%, rgba(176,130,51,.12), transparent 36%),
+        var(--background);
+      color: var(--white);
+      font-family: "DM Sans", Arial, sans-serif;
+      line-height: 1.7;
+      overflow-x: hidden;
     }
 
-    main {
-      width: min(100%, 500px);
-      text-align: center;
+    a {
+      color: inherit;
+      text-decoration: none;
     }
 
-    .logo {
-      width: 76px;
-      height: 76px;
-      margin: 0 auto 18px;
+    .container {
+      width: min(100% - 40px, var(--max-width));
+      margin: auto;
+    }
+
+    .topbar {
+      border-bottom: 1px solid var(--line);
+      background: rgba(7,17,31,.88);
+      position: relative;
+      z-index: 10;
+    }
+
+    .nav {
+      min-height: 78px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 20px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 800;
+      letter-spacing: 1.2px;
+      font-size: 15px;
+    }
+
+    .brand-mark {
+      width: 43px;
+      height: 43px;
+      border: 1px solid var(--gold);
+      border-radius: 13px;
       display: grid;
       place-items: center;
-      border: 1px solid #9d7c37;
-      border-radius: 22px;
-      background: linear-gradient(145deg, #17263b, #0b1422);
+      background: linear-gradient(145deg,#173a5b,#081827);
+      color: var(--gold-light);
+      font-family: "Playfair Display",serif;
+      font-size: 21px;
+      box-shadow: 0 0 24px rgba(231,189,104,.12);
+    }
+
+    .nav-label {
       color: var(--gold);
-      font-size: 28px;
-      font-weight: 900;
+      font-size: 11px;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      font-weight: 700;
+    }
+
+    .hero {
+      padding: 95px 0 85px;
+      position: relative;
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: 1.05fr .95fr;
+      gap: 55px;
+      align-items: center;
     }
 
     .eyebrow {
-      color: var(--gold);
-      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      color: var(--gold-light);
+      border: 1px solid var(--line);
+      border-radius: 30px;
+      padding: 8px 15px;
+      font-size: 11px;
       font-weight: 700;
-      letter-spacing: 3px;
+      letter-spacing: 1.7px;
       text-transform: uppercase;
+      background: rgba(231,189,104,.06);
+      margin-bottom: 25px;
+    }
+
+    .eyebrow-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 10px var(--green);
+    }
+
+    h1, h2, h3 {
+      font-family: "Playfair Display", Georgia, serif;
+      line-height: 1.15;
     }
 
     h1 {
-      margin: 13px 0;
-      font-size: clamp(30px, 8vw, 42px);
-      letter-spacing: 1px;
+      font-size: clamp(43px,6vw,76px);
+      letter-spacing: -1.8px;
+      margin-bottom: 23px;
     }
 
-    .intro {
-      max-width: 420px;
-      margin: 0 auto 25px;
+    .gold-text {
+      color: var(--gold);
+    }
+
+    .hero-description {
       color: var(--muted);
-      font-size: 15px;
-      line-height: 1.7;
+      max-width: 570px;
+      font-size: 16px;
+      line-height: 1.9;
+      margin-bottom: 32px;
     }
 
-    .panel {
-      padding: 25px;
-      border: 1px solid #26364b;
-      border-radius: 20px;
-      background: var(--panel);
-      box-shadow: 0 18px 60px #0005;
-      text-align: left;
-    }
-
-    .panel h2 {
-      margin: 0 0 10px;
-      font-size: 20px;
-    }
-
-    .panel p {
-      color: var(--muted);
-      font-size: 14px;
-      line-height: 1.65;
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 16px;
     }
 
     .download-button {
-      display: block;
-      width: 100%;
-      margin-top: 22px;
-      padding: 17px;
-      border-radius: 12px;
-      background: linear-gradient(
-        100deg,
-        #f2d27c,
-        #d9a83d
-      );
-      color: #101827;
-      text-align: center;
-      text-decoration: none;
-      font-size: 16px;
-      font-weight: 900;
+      display: inline-flex;
+      justify-content: center;
+      align-items: center;
+      gap: 12px;
+      min-height: 57px;
+      padding: 0 27px;
+      border-radius: 10px;
+      color: #152033;
+      background: linear-gradient(120deg,var(--gold-light),var(--gold),#d1a34d);
+      font-weight: 800;
+      font-size: 13px;
+      letter-spacing: .7px;
+      box-shadow: 0 10px 35px rgba(231,189,104,.18);
+      transition: transform .2s, box-shadow .2s;
     }
 
-    .download-button:focus-visible {
-      outline: 3px solid white;
-      outline-offset: 4px;
+    .download-button:hover {
+      transform: translateY(-3px);
+      box-shadow: 0 15px 40px rgba(231,189,104,.28);
     }
 
-    .steps {
-      margin-top: 23px;
-      padding-top: 18px;
-      border-top: 1px solid #29394d;
-    }
-
-    .steps h3 {
-      color: #f3d58b;
-      font-size: 14px;
-    }
-
-    ol {
-      padding-left: 20px;
+    .secondary-link {
       color: var(--muted);
       font-size: 13px;
+      font-weight: 600;
+    }
+
+    .secondary-link:hover {
+      color: var(--gold);
+    }
+
+    .hero-note {
+      color: #8797a9;
+      font-size: 11px;
+      margin-top: 17px;
+    }
+
+    /* Trading illustration */
+
+    .visual-stage {
+      min-height: 410px;
+      position: relative;
+      display: grid;
+      place-items: center;
+    }
+
+    .visual-glow {
+      position: absolute;
+      width: 310px;
+      height: 310px;
+      border-radius: 50%;
+      background: rgba(204,153,65,.12);
+      filter: blur(75px);
+    }
+
+    .chart-card {
+      position: relative;
+      width: 100%;
+      max-width: 460px;
+      border: 1px solid rgba(231,189,104,.24);
+      border-radius: 20px;
+      padding: 23px;
+      background: linear-gradient(145deg,rgba(19,43,67,.97),rgba(7,17,31,.98));
+      box-shadow: 0 25px 80px rgba(0,0,0,.35);
+      overflow: hidden;
+    }
+
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 24px;
+    }
+
+    .chart-title {
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: .8px;
+    }
+
+    .chart-subtitle {
+      font-size: 10px;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+
+    .market-pill {
+      border: 1px solid rgba(101,214,160,.3);
+      background: rgba(101,214,160,.08);
+      color: var(--green);
+      padding: 5px 10px;
+      border-radius: 20px;
+      font-size: 10px;
+      font-weight: 700;
+    }
+
+    .chart-price {
+      color: var(--gold-light);
+      font-family: "Playfair Display",serif;
+      font-size: 31px;
+      margin-bottom: 5px;
+    }
+
+    .chart-caption {
+      color: var(--muted);
+      font-size: 10px;
+      margin-bottom: 20px;
+    }
+
+    .chart-svg {
+      width: 100%;
+      display: block;
+      height: auto;
+    }
+
+    .chart-footer {
+      display: flex;
+      justify-content: space-between;
+      border-top: 1px solid var(--line);
+      padding-top: 17px;
+      margin-top: 12px;
+      gap: 10px;
+    }
+
+    .chart-stat small {
+      display: block;
+      color: var(--muted);
+      font-size: 9px;
+      letter-spacing: .8px;
+      text-transform: uppercase;
+    }
+
+    .chart-stat strong {
+      display: block;
+      font-size: 12px;
+      margin-top: 3px;
+      color: var(--white);
+    }
+
+    .floating-label {
+      position: absolute;
+      right: -5px;
+      bottom: 20px;
+      padding: 13px 17px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #10243a;
+      box-shadow: 0 15px 40px rgba(0,0,0,.3);
+      font-size: 11px;
+      color: var(--gold-light);
+      font-weight: 700;
+    }
+
+    /* Trust strip */
+
+    .trust-strip {
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      background: rgba(13,30,49,.65);
+      padding: 23px 0;
+    }
+
+    .trust-grid {
+      display: grid;
+      grid-template-columns: repeat(3,1fr);
+      gap: 20px;
+      text-align: center;
+    }
+
+    .trust-item strong {
+      display: block;
+      font-size: 13px;
+      color: var(--gold-light);
+      letter-spacing: .5px;
+    }
+
+    .trust-item span {
+      display: block;
+      color: var(--muted);
+      font-size: 11px;
+      margin-top: 3px;
+    }
+
+    /* Features */
+
+    .section {
+      padding: 90px 0;
+    }
+
+    .section-heading {
+      max-width: 690px;
+      margin: 0 auto 48px;
+      text-align: center;
+    }
+
+    .section-kicker {
+      color: var(--gold);
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      margin-bottom: 14px;
+    }
+
+    h2 {
+      font-size: clamp(32px,4vw,48px);
+      margin-bottom: 16px;
+    }
+
+    .section-heading p {
+      color: var(--muted);
+      font-size: 14px;
       line-height: 1.9;
     }
 
-    .note {
-      margin-top: 18px;
-      color: #8795a9;
-      font-size: 12px;
-      line-height: 1.7;
-      text-align: center;
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(2,1fr);
+      gap: 19px;
     }
 
-    footer {
+    .feature-card {
+      padding: 28px;
+      background: linear-gradient(145deg,rgba(19,43,67,.86),rgba(11,25,42,.92));
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      transition: border-color .2s, transform .2s;
+    }
+
+    .feature-card:hover {
+      transform: translateY(-4px);
+      border-color: rgba(231,189,104,.48);
+    }
+
+    .feature-icon {
+      width: 48px;
+      height: 48px;
+      border-radius: 13px;
+      display: grid;
+      place-items: center;
+      background: rgba(231,189,104,.09);
+      border: 1px solid var(--line);
+      color: var(--gold);
+      margin-bottom: 20px;
+      font-size: 23px;
+    }
+
+    .feature-card h3 {
+      font-family: "DM Sans",sans-serif;
+      font-size: 17px;
+      margin-bottom: 10px;
+    }
+
+    .feature-card p {
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.85;
+    }
+
+    /* Strategy section */
+
+    .strategy-section {
+      background: linear-gradient(180deg,rgba(14,32,52,.1),rgba(14,32,52,.75),rgba(14,32,52,.1));
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .strategy-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      align-items: center;
+      gap: 55px;
+    }
+
+    .strategy-copy h2 {
+      margin-bottom: 20px;
+    }
+
+    .strategy-copy p {
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.95;
+      margin-bottom: 20px;
+    }
+
+    .strategy-list {
+      display: grid;
+      gap: 13px;
       margin-top: 25px;
-      color: #738197;
-      font-size: 11px;
+    }
+
+    .strategy-point {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+      font-size: 13px;
+      color: #d7e0eb;
+    }
+
+    .check {
+      color: var(--gold);
+      font-weight: 800;
+    }
+
+    .strategy-art {
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      padding: 22px;
+      background: #0c1c2d;
+    }
+
+    .strategy-art svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    /* Mobile section */
+
+    .mobile-panel {
+      display: grid;
+      grid-template-columns: .85fr 1.15fr;
+      gap: 55px;
+      align-items: center;
+    }
+
+    .phone-wrap {
+      display: flex;
+      justify-content: center;
+    }
+
+    .phone {
+      width: 240px;
+      padding: 12px;
+      border: 2px solid #68798b;
+      border-radius: 35px;
+      background: #07101c;
+      box-shadow: 0 25px 70px rgba(0,0,0,.4);
+    }
+
+    .phone-screen {
+      min-height: 405px;
+      padding: 22px 14px;
+      border-radius: 25px;
+      background: linear-gradient(180deg,#132b43,#091827);
+      overflow: hidden;
+    }
+
+    .phone-brand {
+      font-size: 10px;
+      font-weight: 800;
       letter-spacing: 1px;
+      color: var(--gold);
+      text-align: center;
+      margin-bottom: 25px;
+    }
+
+    .phone-label {
+      font-size: 9px;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+
+    .phone-balance {
+      font-family: "Playfair Display",serif;
+      font-size: 27px;
+      color: var(--gold-light);
+    }
+
+    .phone-card {
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      padding: 12px;
+      margin-top: 14px;
+      background: rgba(255,255,255,.025);
+    }
+
+    .phone-card-title {
+      font-size: 9px;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+
+    .phone-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      padding: 6px 0;
+      border-bottom: 1px solid rgba(255,255,255,.05);
+    }
+
+    .phone-row:last-child {
+      border: 0;
+    }
+
+    .phone-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 18px;
+    }
+
+    .phone-action {
+      text-align: center;
+      border-radius: 7px;
+      padding: 9px 4px;
+      font-size: 9px;
+      font-weight: 800;
+      background: rgba(101,214,160,.12);
+      color: var(--green);
+      border: 1px solid rgba(101,214,160,.25);
+    }
+
+    .phone-action.stop {
+      color: #f1b2a7;
+      background: rgba(221,106,92,.1);
+      border-color: rgba(221,106,92,.2);
+    }
+
+    .mobile-copy h2 {
+      margin-bottom: 18px;
+    }
+
+    .mobile-copy p {
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.95;
+      margin-bottom: 18px;
+    }
+
+    .mobile-list {
+      display: grid;
+      gap: 14px;
+      margin-top: 25px;
+    }
+
+    .mobile-list div {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      color: #dce4ee;
+      font-size: 13px;
+    }
+
+    /* Download CTA */
+
+    .download-section {
+      padding: 75px 0 95px;
+    }
+
+    .download-panel {
+      text-align: center;
+      border: 1px solid rgba(231,189,104,.32);
+      border-radius: 25px;
+      padding: 65px 25px;
+      background:
+        radial-gradient(ellipse at 50% 0%,rgba(231,189,104,.14),transparent 65%),
+        linear-gradient(145deg,#122b44,#091827);
+      box-shadow: 0 25px 75px rgba(0,0,0,.2);
+    }
+
+    .download-panel h2 {
+      max-width: 650px;
+      margin: 0 auto 18px;
+    }
+
+    .download-panel p {
+      color: var(--muted);
+      max-width: 580px;
+      margin: 0 auto 28px;
+      font-size: 14px;
+    }
+
+    .download-meta {
+      margin-top: 17px;
+      font-size: 11px;
+      color: #93a2b4;
+    }
+
+    .install-info {
+      margin-top: 27px;
+      color: #b7c3d0;
+      font-size: 12px;
+    }
+
+    /* Footer */
+
+    footer {
+      border-top: 1px solid var(--line);
+      padding: 30px 0;
+      background: #050d17;
+    }
+
+    .footer-content {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 20px;
+    }
+
+    .footer-brand {
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 1px;
+      color: var(--gold);
+    }
+
+    .footer-copy {
+      font-size: 11px;
+      color: #7e8da0;
+    }
+
+    .risk-note {
+      color: #7e8da0;
+      font-size: 10px;
+      line-height: 1.7;
+      margin-top: 20px;
+      max-width: 900px;
+    }
+
+    @media(max-width:850px) {
+      .hero-grid,
+      .strategy-grid,
+      .mobile-panel {
+        grid-template-columns: 1fr;
+      }
+
+      .hero {
+        padding: 65px 0;
+      }
+
+      .hero-copy {
+        text-align: center;
+      }
+
+      .hero-description {
+        margin-left: auto;
+        margin-right: auto;
+      }
+
+      .hero-actions {
+        justify-content: center;
+      }
+
+      .visual-stage {
+        min-height: 350px;
+      }
+
+      .strategy-grid {
+        gap: 35px;
+      }
+
+      .mobile-panel {
+        gap: 35px;
+      }
+
+      .mobile-copy {
+        text-align: center;
+      }
+
+      .mobile-list {
+        max-width: 400px;
+        margin-left: auto;
+        margin-right: auto;
+        text-align: left;
+      }
+    }
+
+    @media(max-width:600px) {
+      .container {
+        width: min(100% - 30px, var(--max-width));
+      }
+
+      .nav {
+        min-height: 68px;
+      }
+
+      .brand {
+        font-size: 12px;
+      }
+
+      .nav-label {
+        font-size: 9px;
+      }
+
+      h1 {
+        font-size: 46px;
+      }
+
+      .hero {
+        padding: 55px 0 50px;
+      }
+
+      .visual-stage {
+        min-height: 300px;
+      }
+
+      .chart-card {
+        padding: 17px;
+      }
+
+      .floating-label {
+        right: 0;
+        bottom: 0;
+      }
+
+      .trust-grid {
+        grid-template-columns: 1fr;
+        gap: 17px;
+      }
+
+      .section {
+        padding: 65px 0;
+      }
+
+      .feature-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .feature-card {
+        padding: 23px;
+      }
+
+      .download-panel {
+        padding: 48px 20px;
+      }
+
+      .download-button {
+        width: 100%;
+      }
+
+      .footer-content {
+        justify-content: center;
+        text-align: center;
+      }
+    }
+
+    @media(prefers-reduced-motion:reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+
+      *,*::before,*::after {
+        transition-duration: .01ms !important;
+      }
     }
   </style>
 </head>
 
 <body>
 
+  <header class="topbar">
+    <div class="container nav">
+      <a class="brand" href="/" aria-label="GOLD MOBILE EA home">
+        <span class="brand-mark">GS</span>
+        <span>GOLD MOBILE EA</span>
+      </a>
+      <span class="nav-label">Official Android Platform</span>
+    </div>
+  </header>
+
   <main>
 
-    <div class="logo">GS</div>
+    <!-- HERO -->
+    <section class="hero">
+      <div class="container hero-grid">
 
-    <div class="eyebrow">
-      Official Android Application
-    </div>
+        <div class="hero-copy">
+          <div class="eyebrow">
+            <span class="eyebrow-dot"></span>
+            Advanced Gold Trading Platform
+          </div>
 
-    <h1>GOLD MOBILE EA</h1>
+          <h1>
+            Master the
+            <span class="gold-text">Momentum.</span>
+            Elevate Your Trading.
+          </h1>
 
-    <p class="intro">
-      Your GOLD SCALPER platform, wherever you go.
+          <p class="hero-description">
+            Meet GOLD MOBILE EA — an advanced gold-scalping trading
+            platform built around real-time market momentum, intelligent
+            position management and precision-focused trade execution.
+            Experience powerful trading control through a streamlined
+            mobile platform designed to keep you connected to your
+            trading activity.
+          </p>
 
-      Access the same live platform through your Android
-      application using your existing account and services.
-    </p>
+          <div class="hero-actions">
+            <a class="download-button"
+               href="#download">
+              <span>↓</span>
+              EXPLORE THE ANDROID APP
+            </a>
 
-    <section class="panel">
+            <a class="secondary-link" href="#features">
+              Discover the platform →
+            </a>
+          </div>
 
-      <h2>Download for Android</h2>
+          <p class="hero-note">
+            Designed for gold trading. Built for mobile access.
+          </p>
+        </div>
 
-      <p>
-        Install the official GOLD MOBILE EA Android
-        application. It opens your existing live Cloudflare
-        platform directly inside its own application window.
+        <div class="visual-stage">
+          <div class="visual-glow"></div>
 
-        Google Chrome is not required.
-      </p>
+          <div class="chart-card">
+            <div class="chart-header">
+              <div>
+                <div class="chart-title">GOLD MARKET INTELLIGENCE</div>
+                <div class="chart-subtitle">Illustrative market visualization</div>
+              </div>
+              <span class="market-pill">XAUUSD</span>
+            </div>
 
-      <a
-        class="download-button"
-        href="/download/GoldScalperAI.apk"
-        download="GoldScalperAI.apk"
-      >
-        ↓ DOWNLOAD ANDROID APP
-      </a>
+            <div class="chart-price">GOLD</div>
+            <div class="chart-caption">
+              Tick momentum and market movement
+            </div>
 
-      <div class="steps">
+            <svg class="chart-svg" viewBox="0 0 420 190"
+                 role="img"
+                 aria-label="Illustrative gold price candlestick chart">
 
-        <h3>Installation Instructions</h3>
+              <defs>
+                <linearGradient id="chartFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#e7bd68" stop-opacity=".24"/>
+                  <stop offset="100%" stop-color="#e7bd68" stop-opacity="0"/>
+                </linearGradient>
+              </defs>
 
-        <ol>
-          <li>
-            Tap Download Android App.
-          </li>
+              <g stroke="#ffffff" stroke-opacity=".09"
+                 stroke-dasharray="4 6">
+                <path d="M0 35 H420"/>
+                <path d="M0 80 H420"/>
+                <path d="M0 125 H420"/>
+                <path d="M0 170 H420"/>
+              </g>
 
-          <li>
-            Wait for the APK download to finish.
-          </li>
+              <path d="M0 145 L30 130 L55 139 L82 103 L105 115
+                       L132 88 L158 100 L184 65 L207 83 L235 58
+                       L260 72 L286 42 L311 55 L338 28 L365 42
+                       L390 16 L420 24 L420 190 L0 190 Z"
+                    fill="url(#chartFill)"/>
 
-          <li>
-            Open the downloaded APK file.
-          </li>
+              <path d="M0 145 L30 130 L55 139 L82 103 L105 115
+                       L132 88 L158 100 L184 65 L207 83 L235 58
+                       L260 72 L286 42 L311 55 L338 28 L365 42
+                       L390 16 L420 24"
+                    fill="none" stroke="#e7bd68"
+                    stroke-width="3" stroke-linecap="round"
+                    stroke-linejoin="round"/>
 
-          <li>
-            If Android requests permission, allow installation
-            from this source after reviewing the prompt.
-          </li>
+              <g stroke-width="2">
+                <path d="M30 113 V149 M22 121 H38 M22 141 H38"
+                      stroke="#65d6a0"/>
+                <path d="M82 86 V125 M74 94 H90 M74 116 H90"
+                      stroke="#65d6a0"/>
+                <path d="M132 70 V110 M124 80 H140 M124 100 H140"
+                      stroke="#65d6a0"/>
+                <path d="M184 48 V90 M176 57 H192 M176 80 H192"
+                      stroke="#65d6a0"/>
+                <path d="M235 38 V78 M227 48 H243 M227 67 H243"
+                      stroke="#65d6a0"/>
+                <path d="M286 22 V65 M278 32 H294 M278 55 H294"
+                      stroke="#65d6a0"/>
+                <path d="M338 10 V49 M330 20 H346 M330 39 H346"
+                      stroke="#65d6a0"/>
+                <path d="M390 2 V42 M382 10 H398 M382 31 H398"
+                      stroke="#65d6a0"/>
+              </g>
+            </svg>
 
-          <li>
-            Install and open GOLD MOBILE EA.
-          </li>
+            <div class="chart-footer">
+              <div class="chart-stat">
+                <small>Market focus</small>
+                <strong>Gold / XAUUSD</strong>
+              </div>
+              <div class="chart-stat">
+                <small>Analysis</small>
+                <strong>Tick Momentum</strong>
+              </div>
+              <div class="chart-stat">
+                <small>Management</small>
+                <strong>Adaptive</strong>
+              </div>
+            </div>
+          </div>
 
-          <li>
-            Sign in with your existing account.
-          </li>
-        </ol>
+          <div class="floating-label">
+            Precision-focused trading intelligence
+          </div>
+        </div>
 
       </div>
-
     </section>
 
-    <p class="note">
-      An internet connection is required.
+    <!-- HIGHLIGHTS -->
+    <section class="trust-strip">
+      <div class="container trust-grid">
+        <div class="trust-item">
+          <strong>REAL-TIME MOMENTUM</strong>
+          <span>Tick-based market analysis</span>
+        </div>
+        <div class="trust-item">
+          <strong>INTELLIGENT MANAGEMENT</strong>
+          <span>Adaptive position supervision</span>
+        </div>
+        <div class="trust-item">
+          <strong>MOBILE CONTROL</strong>
+          <span>Your trading dashboard on Android</span>
+        </div>
+      </div>
+    </section>
 
-      The application uses Android System WebView and does
-      not require Google Chrome to be installed.
-    </p>
+    <!-- FEATURES -->
+    <section class="section" id="features">
+      <div class="container">
 
-    <footer>
-      GOLD MOBILE EA · OFFICIAL DOWNLOAD
-    </footer>
+        <div class="section-heading">
+          <div class="section-kicker">THE GOLD MOBILE EA ADVANTAGE</div>
+          <h2>Trading intelligence with a purpose.</h2>
+          <p>
+            A focused trading experience combining market-momentum
+            analysis, structured trade management and convenient
+            account control.
+          </p>
+        </div>
+
+        <div class="feature-grid">
+
+          <article class="feature-card">
+            <div class="feature-icon">↗</div>
+            <h3>Tick-Momentum Analysis</h3>
+            <p>
+              Analyses incoming gold-market price movements to identify
+              potential directional opportunities through its
+              tick-momentum strategy.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon">◎</div>
+            <h3>Intelligent Position Management</h3>
+            <p>
+              Applies structured position supervision, adaptive
+              management logic and trade monitoring as market
+              conditions develop.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon">◇</div>
+            <h3>Protective Trade Controls</h3>
+            <p>
+              Incorporates protective-level validation and dynamic
+              stop-management logic designed to support disciplined
+              trade handling.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon">⌁</div>
+            <h3>Execution Awareness</h3>
+            <p>
+              Includes execution-quality assessment, spread-cost
+              awareness and reconciliation of trade outcomes to
+              support more controlled trading operations.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon">▣</div>
+            <h3>Live Account Overview</h3>
+            <p>
+              Access account balance, equity, open-position information
+              and trading status through your personal dashboard.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon">✦</div>
+            <h3>Direct Trading Controls</h3>
+            <p>
+              Use convenient START, STOP and CLOSE ALL controls to
+              manage the trading activity associated with your
+              connected account.
+            </p>
+          </article>
+
+        </div>
+      </div>
+    </section>
+
+    <!-- STRATEGY -->
+    <section class="section strategy-section">
+      <div class="container strategy-grid">
+
+        <div class="strategy-copy">
+          <div class="section-kicker">BUILT AROUND GOLD</div>
+          <h2>A focused approach to fast-moving markets.</h2>
+
+          <p>
+            Gold markets can move quickly. GOLD MOBILE EA is built
+            around a tick-momentum trading approach that evaluates
+            price movement and supports structured trade management
+            beyond the initial market entry.
+          </p>
+
+          <p>
+            Its trading intelligence combines market observation,
+            execution-quality checks, protective-level validation
+            and position-management processes in one coordinated
+            platform.
+          </p>
+
+          <div class="strategy-list">
+            <div class="strategy-point">
+              <span class="check">✓</span>
+              <span>Tick-by-tick momentum evaluation.</span>
+            </div>
+
+            <div class="strategy-point">
+              <span class="check">✓</span>
+              <span>Adaptive trade and position supervision.</span>
+            </div>
+
+            <div class="strategy-point">
+              <span class="check">✓</span>
+              <span>Spread and execution-quality awareness.</span>
+            </div>
+
+            <div class="strategy-point">
+              <span class="check">✓</span>
+              <span>Protective levels and trade-outcome monitoring.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="strategy-art">
+          <svg viewBox="0 0 520 360" role="img"
+               aria-label="Illustrative gold trading momentum and position management diagram">
+
+            <defs>
+              <linearGradient id="goldLine" x1="0" x2="1">
+                <stop offset="0%" stop-color="#ad8036"/>
+                <stop offset="100%" stop-color="#f8dda0"/>
+              </linearGradient>
+            </defs>
+
+            <rect x="1" y="1" width="518" height="358" rx="16"
+                  fill="#0c1c2d" stroke="#30445a"/>
+
+            <text x="28" y="38" fill="#e7bd68"
+                  font-size="13" font-weight="bold">
+              MOMENTUM &amp; TRADE MANAGEMENT
+            </text>
+
+            <g stroke="#ffffff" stroke-opacity=".09"
+               stroke-dasharray="4 5">
+              <path d="M25 90 H495"/>
+              <path d="M25 150 H495"/>
+              <path d="M25 210 H495"/>
+              <path d="M25 270 H495"/>
+            </g>
+
+            <path d="M25 236 C70 225 78 188 120 197
+                     S175 151 205 168 S260 115 295 132
+                     S350 85 390 101 S440 57 495 65"
+                  fill="none" stroke="url(#goldLine)"
+                  stroke-width="4" stroke-linecap="round"/>
+
+            <path d="M25 236 C70 225 78 188 120 197
+                     S175 151 205 168 S260 115 295 132
+                     S350 85 390 101 S440 57 495 65
+                     L495 290 L25 290 Z"
+                  fill="#e7bd68" opacity=".06"/>
+
+            <circle cx="205" cy="168" r="6" fill="#65d6a0"/>
+            <circle cx="390" cy="101" r="6" fill="#65d6a0"/>
+
+            <rect x="28" y="310" width="140" height="28"
+                  rx="7" fill="#173c35"/>
+            <text x="98" y="329" text-anchor="middle"
+                  fill="#65d6a0" font-size="10" font-weight="bold">
+              MARKET ANALYSIS
+            </text>
+
+            <rect x="190" y="310" width="140" height="28"
+                  rx="7" fill="#3d321d"/>
+            <text x="260" y="329" text-anchor="middle"
+                  fill="#f8dda0" font-size="10" font-weight="bold">
+              POSITION CONTROL
+            </text>
+
+            <rect x="352" y="310" width="140" height="28"
+                  rx="7" fill="#1c3047"/>
+            <text x="422" y="329" text-anchor="middle"
+                  fill="#c6d6e9" font-size="10" font-weight="bold">
+              TRADE MONITORING
+            </text>
+          </svg>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- MOBILE EXPERIENCE -->
+    <section class="section">
+      <div class="container mobile-panel">
+
+        <div class="phone-wrap">
+          <div class="phone">
+            <div class="phone-screen">
+
+              <div class="phone-brand">GOLD MOBILE EA</div>
+
+              <div class="phone-label">ACCOUNT OVERVIEW</div>
+              <div class="phone-balance">Trading Dashboard</div>
+
+              <div class="phone-card">
+                <div class="phone-card-title">ACCOUNT INFORMATION</div>
+                <div class="phone-row">
+                  <span>Balance</span>
+                  <span>Account data</span>
+                </div>
+                <div class="phone-row">
+                  <span>Equity</span>
+                  <span>Account data</span>
+                </div>
+                <div class="phone-row">
+                  <span>Open positions</span>
+                  <span>Live status</span>
+                </div>
+              </div>
+
+              <div class="phone-card">
+                <div class="phone-card-title">TRADING CONTROLS</div>
+                <div class="phone-row">
+                  <span>Trading status</span>
+                  <span style="color:#e7bd68">Control panel</span>
+                </div>
+              </div>
+
+              <div class="phone-actions">
+                <div class="phone-action">START</div>
+                <div class="phone-action stop">STOP</div>
+              </div>
+
+              <div class="phone-card">
+                <div class="phone-card-title">POSITION MANAGEMENT</div>
+                <div style="font-size:10px;color:#b5c4d5">
+                  Account monitoring and trading controls.
+                </div>
+              </div>
+
+            </div>
+          </div>
+        </div>
+
+        <div class="mobile-copy">
+          <div class="section-kicker">YOUR PLATFORM. YOUR CONTROL.</div>
+          <h2>Your trading dashboard, wherever you go.</h2>
+
+          <p>
+            GOLD MOBILE EA brings your existing trading platform
+            into a dedicated Android application. Sign in with your
+            existing account and access your dashboard and available
+            trading controls from your phone.
+          </p>
+
+          <div class="mobile-list">
+            <div><span class="check">✓</span> Personal account access</div>
+            <div><span class="check">✓</span> Balance and equity overview</div>
+            <div><span class="check">✓</span> Open-position monitoring</div>
+            <div><span class="check">✓</span> Convenient trading controls</div>
+            <div><span class="check">✓</span> Dedicated Android application</div>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- DOWNLOAD -->
+    <section class="download-section" id="download">
+      <div class="container">
+        <div class="download-panel">
+
+          <div class="section-kicker">THE OFFICIAL ANDROID APPLICATION</div>
+
+          <h2>
+            Bring intelligent gold trading
+            <span class="gold-text">closer to you.</span>
+          </h2>
+
+          <p>
+            Get GOLD MOBILE EA for Android and access your existing
+            trading platform through a dedicated mobile experience.
+          </p>
+
+          <a class="download-button"
+             href="/download/GoldScalperAI.apk"
+             download="GoldScalperAI.apk">
+            <span>↓</span>
+            DOWNLOAD GOLD MOBILE EA
+          </a>
+
+          <div class="download-meta">
+            Official Android installer · Internet connection required
+          </div>
+
+          <div class="install-info">
+            <strong>Getting started:</strong><br>
+            Download the installer, open the downloaded APK,
+            review Android's installation permission prompt if shown,
+            install the application and sign in with your existing account.
+          </div>
+
+        </div>
+      </div>
+    </section>
 
   </main>
+
+  <footer>
+    <div class="container">
+      <div class="footer-content">
+        <div class="footer-brand">GOLD MOBILE EA</div>
+        <div class="footer-copy">
+          © <span id="year"></span> GOLD MOBILE EA. All rights reserved.
+        </div>
+      </div>
+
+      <p class="risk-note">
+        Trading financial instruments involves risk and may result in
+        losses. Gold-market conditions can change rapidly. No trading
+        system guarantees profits or prevents losses. Review your
+        trading settings and understand the risks before using the
+        platform. Illustrations on this page are visual representations,
+        not actual account results or performance claims.
+      </p>
+    </div>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent =
+      new Date().getFullYear();
+  </script>
 
 </body>
 </html>
