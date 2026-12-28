@@ -3,82 +3,106 @@ name: Build GOLD MOBILE EA Android APK
 
 on:
   workflow_dispatch:
+
   push:
-    paths:
-      - 'src/**'
-      - 'public/**'
-      - 'index.html'
-      - 'package.json'
-      - 'package-lock.json'
-      - 'vite.config.*'
-      - 'capacitor.config.json'
-      - '.github/workflows/android-apk.yml'
+    tags:
+      - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
-env:
-  CI: true
+concurrency:
+  group: gold-mobile-ea-android-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-debug-apk:
-    name: Build installable Android APK
+  build-android:
+    name: Build standalone GOLD MOBILE EA APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
-      - name: Check out source
+      - name: Check out original GOLD-SCALPER
         uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
+          node-version: "22"
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
-
-      - name: Verify Java version
-        run: java -version
+          java-version: "21"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools'
+          accept-android-sdk-licenses: true
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
 
-      - name: Install web dependencies
-        run: npm ci
+      - name: Install project dependencies
+        run: npm install --no-audit --no-fund
 
-      - name: Install Capacitor 7 build dependencies
+      - name: Install Capacitor Android tools
         run: |
-          npm install @capacitor/core@^7 @capacitor/android@^7
-          npm install --save-dev @capacitor/cli@^7
+          npm install --no-save --package-lock=false \
+            @capacitor/core@^7 \
+            @capacitor/android@^7 \
+            @capacitor/cli@^7
 
-      - name: Build existing web application
+      - name: Verify original application build
         run: npm run build
 
-      - name: Create and synchronize Android project
+      - name: Create Android project
         run: |
+          set -euo pipefail
+
           if [ ! -d android ]; then
             npx cap add android
           fi
-          npx cap sync android
 
-      - name: Build installable debug APK
+      - name: Synchronize Android project
+        run: npx cap sync android
+
+      - name: Build Android APK
         working-directory: android
-        run: ./gradlew --no-daemon --stacktrace assembleDebug
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
 
-      - name: Verify APK exists and is non-empty
-        run: test -s android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Verify APK
+        run: |
+          set -euo pipefail
 
-      - name: Publish APK artifact
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+
+          test -s "$APK"
+
+          mkdir -p release
+
+          cp "$APK" release/GoldScalperAI.apk
+
+          sha256sum release/GoldScalperAI.apk \
+            > release/SHA256SUMS.txt
+
+      - name: Upload APK testing artifact
         uses: actions/upload-artifact@v4
         with:
           name: GOLD-MOBILE-EA-Android-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            release/GoldScalperAI.apk
+            release/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish permanent APK download
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: GOLD MOBILE EA ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release/GoldScalperAI.apk
+            release/SHA256SUMS.txt
