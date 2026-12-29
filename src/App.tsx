@@ -764,8 +764,6 @@ export default function App() {
     useEffect(() => {
         if (page === 'settings' && !hasEntitlement) {
             setPage('activation');
-            setNotice('Activate a valid licence before opening Settings.');
-            setNoticeOk(false);
         }
     }, [page, hasEntitlement]);
     const isTrialLicence = String(entitlement?.code || '').toUpperCase() === 'BOSSMODE01D';
@@ -1381,6 +1379,6 @@ export default function App() {
     <nav className="bottom-nav"><button className={page === 'home' ? 'active' : ''} onClick={() => { if (selected && isAccountRunning(selected))
         setPage('home');
     else
-        setPage('activation'); }}><House /><span>Home</span></button><button className={page === 'activation' ? 'active' : ''} onClick={() => setPage('activation')}><Plug /><span>Activation</span></button><button className={page === 'settings' ? 'active' : ''} aria-disabled={!hasEntitlement} title={!hasEntitlement ? 'Activate a licence to access Settings' : 'Settings'} onClick={() => { if (!hasEntitlement) { setPage('activation'); setNotice('Activate a valid licence before opening Settings.'); setNoticeOk(false); return; } setPage('settings'); }}><Settings /><span>Settings</span></button><div className="nav-brand">GOLD MOBILE EA</div></nav>
+        setPage('activation'); }}><House /><span>Home</span></button><button className={page === 'activation' ? 'active' : ''} onClick={() => setPage('activation')}><Plug /><span>Activation</span></button><button className={page === 'settings' ? 'active' : ''} aria-disabled={!hasEntitlement} onClick={() => { if (!hasEntitlement) return; setPage('settings'); }}><Settings /><span>Settings</span></button><div className="nav-brand">GOLD MOBILE EA</div></nav>
   </div>;
 }
