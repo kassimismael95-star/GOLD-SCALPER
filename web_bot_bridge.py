@@ -958,10 +958,18 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
 
     @bp.post("/api/admin/enroll-tokens")
     def admin_enroll_token():
+        """Owner-only issuance of a short-lived, single-use connector token."""
         def run():
             require_admin()
             data = _json_object()
-            return call("POST", "/api/v1/web/admin/enroll-tokens", data)
+            ttl = data.get("ttl_seconds", 1800)
+            if isinstance(ttl, bool) or not isinstance(ttl, int) or not 60 <= ttl <= 3600:
+                raise BotBridgeError(400, "ttl_seconds must be an integer between 60 and 3600.")
+            # Never accept a caller-supplied token, master key, worker identity,
+            # or expiration. The BOT generates the secret and owns its lifecycle.
+            if set(data) - {"ttl_seconds"}:
+                raise BotBridgeError(400, "Only ttl_seconds may be supplied.")
+            return call("POST", "/api/v1/web/admin/enroll-tokens", {"ttl_seconds": ttl})
         return respond(run)
 
     return bp
