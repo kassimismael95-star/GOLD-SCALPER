@@ -335,6 +335,11 @@ def init_db():
                 commit_receipt_signature TEXT
             )
         """)
+        # CREATE TABLE IF NOT EXISTS does not upgrade an older existing table.
+        # These additive migrations ensure every column read below exists on
+        # databases created by earlier provider-handover revisions.
+        con.execute("ALTER TABLE execution_provider_handover ADD COLUMN IF NOT EXISTS phase TEXT NOT NULL DEFAULT 'FREEZE_REQUESTED'")
+        con.execute("ALTER TABLE execution_provider_handover ADD COLUMN IF NOT EXISTS freeze_revision BIGINT NOT NULL DEFAULT 0")
         con.execute("CREATE UNIQUE INDEX IF NOT EXISTS execution_provider_handover_one_pending ON execution_provider_handover ((1)) WHERE state='AWAITING_BOT_RECONCILIATION'")
         # Replace legacy connector-only CHECK constraints without touching rows.
         con.execute("ALTER TABLE execution_provider_control DROP CONSTRAINT IF EXISTS execution_provider_control_selected_provider_check")
