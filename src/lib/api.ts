@@ -69,7 +69,17 @@ function normalizeApiBase(value: string): string | null {
   }
 }
 
-const API_BASE_URLS = DEFAULT_WEB_API_URLS.map((url) => url.replace(/\/+$/, ''));
+// Optional deployment override for the primary WEB service. Secondary WEB
+// services remain in their fixed wave slots so active_wave -> API_BASE_URLS
+// mapping cannot shift when an environment variable is supplied.
+const configuredPrimaryWebApiUrl = normalizeApiBase(
+  import.meta.env.VITE_API_BASE_URL || '',
+);
+const API_BASE_URLS = [
+  configuredPrimaryWebApiUrl || DEFAULT_WEB_API_URLS[0],
+  DEFAULT_WEB_API_URLS[1],
+  DEFAULT_WEB_API_URLS[2],
+].map((url) => url.replace(/\/+$/, ''));
 
 /** Snapshot returned by the shared Neon-backed wave authority. */
 export interface WaveAuthoritySnapshot {
