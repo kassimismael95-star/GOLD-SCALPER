@@ -92,6 +92,69 @@ def configured_wave_bot_pair(wave_id):
     return {"service_id": WAVE_BOT_SERVICE_IDS[wave_id], "base_url": url}
 
 
+def verify_paired_bot_identity_attestation(payload, wave_id):
+    """Verify the paired BOT's Ed25519 identity before WEB records readiness.
+
+    The expected public key is derived from the existing server-side bridge
+    secret. The secret never leaves Render and is never returned in diagnostics.
+    This makes WEB readiness independently authenticate the exact BOT identity
+    instead of trusting unsigned identity fields supplied by the endpoint.
+    """
+    if isinstance(wave_id, bool) or wave_id not in (1, 2, 3):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    expected_service = WAVE_BOT_SERVICE_IDS[wave_id]
+    if (payload.get("ok") is not True
+            or payload.get("service") != "BOT"
+            or payload.get("service_id") != expected_service
+            or payload.get("expected_service_id") != expected_service
+            or payload.get("configured_wave") != wave_id
+            or payload.get("identity_ok") is not True
+            or payload.get("database_ready") is not True
+            or payload.get("ready") is not True
+            or payload.get("readiness_scope") != "BOT_API_AND_DATABASE_ONLY"):
+        return False
+    manifest = payload.get("identity_manifest")
+    signature_b64 = payload.get("identity_signature_b64")
+    if not isinstance(manifest, dict) or not isinstance(signature_b64, str):
+        return False
+    bot_version = payload.get("bot_version")
+    if (not isinstance(bot_version, str) or not bot_version
+            or len(bot_version) > 80
+            or manifest.get("schema") != 1
+            or manifest.get("algorithm") != "Ed25519"
+            or manifest.get("service") != "BOT"
+            or manifest.get("service_id") != expected_service
+            or manifest.get("configured_wave") != wave_id
+            or manifest.get("bot_version") != bot_version):
+        return False
+    secret = str(CENTRAL_BRIDGE_AUTH_SECRET or "")
+    if len(secret.encode("utf-8")) < 32:
+        return False
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+        seed = hashlib.sha256(b"gold-scalper-bot-ed25519-v1\0" + secret.encode("utf-8")).digest()
+        expected_public = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        expected_public_bytes = expected_public.public_bytes(Encoding.Raw, PublicFormat.Raw)
+        supplied_public = base64.b64decode(str(manifest.get("public_key_b64") or ""), validate=True)
+        signature = base64.b64decode(signature_b64, validate=True)
+        if len(supplied_public) != 32 or len(signature) != 64:
+            return False
+        if not hmac.compare_digest(supplied_public, expected_public_bytes):
+            return False
+        expected_key_id = hashlib.sha256(expected_public_bytes).hexdigest()[:24]
+        if manifest.get("key_id") != expected_key_id:
+            return False
+        wire = json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+        Ed25519PublicKey.from_public_bytes(expected_public_bytes).verify(signature, wire)
+        return True
+    except Exception:
+        return False
+
+
 BOT_REQUEST_TIMEOUT_SECONDS = max(3, min(20, int(os.environ.get("BOT_REQUEST_TIMEOUT_SECONDS", "7"))))
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -1230,15 +1293,7 @@ def _wave_coordinator_refresh_local_readiness(wave_id):
         payload = json.loads(raw.decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WaveAuthorityError("Paired BOT is unavailable or returned invalid readiness data") from exc
-    bot_ready = bool(
-        isinstance(payload, dict) and payload.get("ok") is True
-        and payload.get("service") == "BOT" and payload.get("service_id") == expected_bot
-        and payload.get("configured_wave") == wave_id
-        and payload.get("expected_service_id") == expected_bot
-        and payload.get("identity_ok") is True and payload.get("database_ready") is True
-        and payload.get("ready") is True
-        and payload.get("readiness_scope") == "BOT_API_AND_DATABASE_ONLY"
-    )
+    bot_ready = verify_paired_bot_identity_attestation(payload, wave_id)
     if not bot_ready:
         raise WaveAuthorityError("Paired BOT identity or database readiness check failed")
     ttl = payload.get("readiness_ttl_seconds", 45)
@@ -2524,20 +2579,14 @@ def create_app():
         except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise WaveAuthorityError("Paired BOT is unavailable or returned invalid readiness data") from exc
 
-        bot_ready = bool(
-            isinstance(payload, dict)
-            and payload.get("ok") is True
-            and payload.get("service") == "BOT"
-            and payload.get("service_id") == expected_bot
-            and payload.get("configured_wave") == wave_id
-            and payload.get("expected_service_id") == expected_bot
-            and payload.get("identity_ok") is True
-            and payload.get("database_ready") is True
-            and payload.get("ready") is True
-            and payload.get("readiness_scope") == "BOT_API_AND_DATABASE_ONLY"
-        )
+        # Use the same cryptographic attestation gate as the background
+        # coordinator. Both readiness paths must authenticate the paired BOT;
+        # unsigned identity fields are never sufficient to mark a wave ready.
+        bot_ready = verify_paired_bot_identity_attestation(payload, wave_id)
         if not bot_ready:
-            raise WaveAuthorityError("Paired BOT identity or database readiness check failed")
+            raise WaveAuthorityError(
+                "Paired BOT identity signature or database readiness check failed"
+            )
 
         ttl = payload.get("readiness_ttl_seconds", 45)
         if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
