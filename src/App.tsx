@@ -706,6 +706,7 @@ export default function App() {
     const [busyAction, setBusyAction] = useState('');
     const [deleteAccountId, setDeleteAccountId] = useState<string | number | null>(null);
     const [swipedAccountId, setSwipedAccountId] = useState<string | number | null>(null);
+    const [editingAccountId, setEditingAccountId] = useState<string | number | null>(null);
     const accountSwipeStartXRef = useRef<number | null>(null);
     const accountHoldTimerRef = useRef<number | null>(null);
     const accountLongPressRef = useRef(false);
@@ -1043,24 +1044,9 @@ export default function App() {
             returnCheckTimerRef.current = null;
         };
     }, [authenticated, loadData]);
-    useEffect(() => {
-        // Keep Add Account independent from every saved account.
-        if (showCreate) {
-            setCredentials(DEFAULT_CREDENTIALS);
-            setAccountMode('demo');
-            setLiveRiskAcknowledged(false);
-            return;
-        }
-        if (!selected) {
-            setCredentials(DEFAULT_CREDENTIALS);
-            setAccountMode('demo');
-            setLiveRiskAcknowledged(false);
-            return;
-        }
-        setCredentials({ label: selected.label || '', login: String(selected.login || ''), server: selected.server || '', broker: selected.broker || '', symbol: selected.symbol || '', password: '' });
-        setAccountMode(selected.mode || 'demo');
-        setLiveRiskAcknowledged(selected.live_risk_acknowledged === true);
-    }, [selected, showCreate]);
+    // Do not mirror the polled `selected` account object into form state.
+    // loadData refreshes account objects every 15 seconds; doing so here used
+    // to overwrite the user's in-progress typing and close/reset edit forms.
     const setLicenceUserAccess = (userId: string, code: string, allowed: boolean) => run(`licence-user-${userId}-${code}`, async () => {
         await api(`/api/admin/licence-users/${encodeURIComponent(userId)}/${encodeURIComponent(code)}/access`, 'POST', { allowed });
         await loadConnectors();
@@ -1200,6 +1186,31 @@ export default function App() {
         setSelectedId(id);
         say('MT5 account registration was accepted. Waiting for the connector to connect and report its broker status.', true);
     });
+    const openAccountEditor = (account: Account) => {
+        setSelectedId(account.id);
+        setShowCreate(false);
+        setEditingAccountId(account.id);
+        setCredentials({
+            label: account.label || '',
+            login: String(account.login || ''),
+            server: account.server || '',
+            broker: account.broker || '',
+            symbol: account.symbol || '',
+            password: '',
+        });
+        setAccountMode(account.mode || 'demo');
+        setLiveRiskAcknowledged(account.live_risk_acknowledged === true);
+        setSwipedAccountId(null);
+        setDeleteAccountId(null);
+        setError('');
+        setNotice('');
+    };
+    const closeAccountEditor = () => {
+        setEditingAccountId(null);
+        setCredentials(DEFAULT_CREDENTIALS);
+        setNotice('');
+        setError('');
+    };
     const saveCredentials = () => run('credentials', async () => {
         if (!selected)
             throw new Error('Select an MT5 account first.');
@@ -1347,9 +1358,10 @@ export default function App() {
         </div>
         {hasEntitlement && <>
           <div className="row-between"><h2>MT5 Connection</h2><span className={`pill ${connected ? 'pill-green' : ''}`}>{connected ? 'CONNECTED' : 'NOT CONNECTED'}</span></div>
-          {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3><p className="muted small">Swipe an account left to reveal Edit, or right to reveal Delete. Tap an account to select it.</p>{accounts.map(a => <div key={a.id} className="stack"><button type="button" className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onPointerDown={event => { accountSwipeStartXRef.current = event.clientX; beginAccountHold(a.id); }} onPointerUp={event => { const startX = accountSwipeStartXRef.current; accountSwipeStartXRef.current = null; finishAccountHold(); if (startX !== null) { const dx = event.clientX - startX; if (dx < -45) { setSwipedAccountId(a.id); setDeleteAccountId(null); } else if (dx > 45) { setSwipedAccountId(a.id); setDeleteAccountId(a.id); } } }} onPointerLeave={() => { accountSwipeStartXRef.current = null; finishAccountHold(); }} onPointerCancel={() => { accountSwipeStartXRef.current = null; finishAccountHold(); }} onContextMenu={event => { event.preventDefault(); setDeleteAccountId(a.id); setSwipedAccountId(a.id); }} onClick={() => { if (accountLongPressRef.current) { accountLongPressRef.current = false; return; } if (String(swipedAccountId) === String(a.id)) return; setSelectedId(a.id); setShowCreate(false); }}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>{String(swipedAccountId) === String(a.id) && <div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="outline" onClick={() => { setSelectedId(a.id); setShowCreate(false); setDeleteAccountId(null); setSwipedAccountId(null); }}>Edit</Button><Button kind="danger" busy={busyAction === `delete-account-${a.id}`} disabled={Boolean(busyAction)} onClick={() => { setDeleteAccountId(a.id); void deleteSavedAccount(a); }}>Delete</Button><Button kind="outline" onClick={() => { setSwipedAccountId(null); setDeleteAccountId(null); }}>Close</Button></div>}{String(deleteAccountId) === String(a.id) && <div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="danger" busy={busyAction === `delete-account-${a.id}`} disabled={Boolean(busyAction)} onClick={() => void deleteSavedAccount(a)}>Confirm delete</Button><Button kind="outline" disabled={Boolean(busyAction)} onClick={() => setDeleteAccountId(null)}>Cancel</Button></div>}</div>)}<Button kind="outline" onClick={() => { const next = !showCreate; setShowCreate(next); setSwipedAccountId(null); setDeleteAccountId(null); if (next) { setSelectedId(null); setAccountMode('demo'); setLiveRiskAcknowledged(false); setCredentials(DEFAULT_CREDENTIALS); } }}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
+          {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3><p className="muted small">Swipe an account left to reveal Edit, or right to reveal a Delete confirmation. Tap an account to select it.</p>{accounts.map(a => <div key={a.id} className="stack"><button type="button" className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onPointerDown={event => { accountSwipeStartXRef.current = event.clientX; beginAccountHold(a.id); }} onPointerUp={event => { const startX = accountSwipeStartXRef.current; accountSwipeStartXRef.current = null; finishAccountHold(); if (startX !== null) { const dx = event.clientX - startX; if (dx < -45) { setSwipedAccountId(a.id); setDeleteAccountId(null); } else if (dx > 45) { setSwipedAccountId(a.id); setDeleteAccountId(a.id); } } }} onPointerLeave={() => { accountSwipeStartXRef.current = null; finishAccountHold(); }} onPointerCancel={() => { accountSwipeStartXRef.current = null; finishAccountHold(); }} onContextMenu={event => { event.preventDefault(); setDeleteAccountId(a.id); setSwipedAccountId(a.id); }} onClick={() => { if (accountLongPressRef.current) { accountLongPressRef.current = false; return; } if (String(swipedAccountId) === String(a.id)) return; setSelectedId(a.id); setShowCreate(false); setEditingAccountId(null); }}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>{String(swipedAccountId) === String(a.id) && <div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="outline" onClick={() => openAccountEditor(a)}>Edit</Button><Button kind="danger" disabled={Boolean(busyAction)} onClick={() => setDeleteAccountId(a.id)}>Delete</Button><Button kind="outline" onClick={() => { setSwipedAccountId(null); setDeleteAccountId(null); }}>Close</Button></div>}{String(deleteAccountId) === String(a.id) && <div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="danger" busy={busyAction === `delete-account-${a.id}`} disabled={Boolean(busyAction)} onClick={() => void deleteSavedAccount(a)}>Confirm delete</Button><Button kind="outline" disabled={Boolean(busyAction)} onClick={() => setDeleteAccountId(null)}>Cancel</Button></div>}</div>)}<Button kind="outline" onClick={() => { const next = !showCreate; setShowCreate(next); setSwipedAccountId(null); setDeleteAccountId(null); if (next) { setSelectedId(null); setEditingAccountId(null); setAccountMode('demo'); setLiveRiskAcknowledged(false); setCredentials(DEFAULT_CREDENTIALS); } }}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
           {(!selected || showCreate) && renderAccountForm(selected ? 'Add MT5 Account' : 'Connect MT5 Account')}
-          {selected && !showCreate && <div className="panel stack"><h3>Selected MT5 Account</h3><Info label="LOGIN ID" value={selected.login}/><Info label="SERVER" value={selected.server}/><Info label="SYMBOL" value={selected.symbol}/><Info label="MODE" value={selected.mode.toUpperCase()}/><Info label="CONNECTION" value={connected ? 'CONNECTED' : 'WAITING FOR MT5'}/><p className="muted small">The BOT API allows password updates on an existing account. To change the MT5 login, server or symbol, register the correct account separately.</p><Field label="NEW MT5 PASSWORD" value={credentials.password} onChange={v => updateCredential('password', v)} secret placeholder="Enter new password"/><Button kind="outline" busy={busyAction === 'credentials'} disabled={Boolean(busyAction)} onClick={() => void saveCredentials()}>Update MT5 Password</Button></div>}
+          {selected && !showCreate && editingAccountId !== selected.id && <div className="panel stack"><h3>Selected MT5 Account</h3><Info label="LOGIN ID" value={selected.login}/><Info label="SERVER" value={selected.server}/><Info label="SYMBOL" value={selected.symbol}/><Info label="MODE" value={selected.mode.toUpperCase()}/><Info label="CONNECTION" value={connected ? 'CONNECTED' : 'WAITING FOR MT5'}/><p className="muted small">Swipe this saved account left and tap Edit to open its details. The currently connected BOT API supports updating the MT5 trading password; changing the account identity (login/server/symbol) requires registering a separate account.</p><Button kind="outline" onClick={() => openAccountEditor(selected)}>Edit saved account</Button></div>}
+          {selected && !showCreate && editingAccountId === selected.id && <div className="panel stack"><h2>Edit Saved MT5 Account</h2><p className="muted small">These fields are loaded from this saved account. The current backend only exposes a confirmed update operation for the MT5 password, so identity fields are shown read-only rather than pretending changes can be saved.</p><Field label="ACCOUNT LABEL" value={credentials.label} onChange={v => updateCredential('label', v)} disabled/><Field label="MT5 LOGIN ID" value={credentials.login} onChange={v => updateCredential('login', v)} inputMode="numeric" disabled/><Field label="BROKER SERVER" value={credentials.server} onChange={v => updateCredential('server', v)} disabled/><Field label="BROKER" value={credentials.broker} onChange={v => updateCredential('broker', v)} disabled/><Field label="GOLD SYMBOL" value={credentials.symbol} onChange={v => updateCredential('symbol', v)} disabled/><Info label="ACCOUNT TYPE" value={selected.mode.toUpperCase()}/><Field label="NEW MT5 TRADING PASSWORD" value={credentials.password} onChange={v => updateCredential('password', v)} secret placeholder="Enter new MT5 trading password"/><div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="outline" busy={busyAction === 'credentials'} disabled={Boolean(busyAction) || !credentials.password} onClick={() => void saveCredentials()}>Save New Password</Button><Button kind="outline" disabled={Boolean(busyAction)} onClick={closeAccountEditor}>Cancel</Button></div></div>}
           <Button kind="outline" onClick={() => setPage('home')} icon={<House size={18}/>}>Open Dashboard</Button>
         </>}
       </section>}
