@@ -1466,7 +1466,7 @@
             </div>
 
             <div class="download-complete" id="download-complete" role="status" aria-live="polite">
-              <strong>Download complete.</strong> The APK has been handed to your Android device's download manager. If Android does not open the installer automatically, tap the downloaded <strong>GoldScalperAI.apk</strong> notification or open it from your Downloads folder and approve the installation.
+              <strong>Download complete.</strong> Your installer is ready. Tap <strong>INSTALL</strong> below to save the completed APK to your device, then open the downloaded <strong>GoldScalperAI.apk</strong> and approve Android's installation prompt.
             </div>
           </div>
 
@@ -1507,7 +1507,8 @@
     document.getElementById("year").textContent = new Date().getFullYear();
 
     (() => {
-      const apkUrl = "/download/GoldScalperAI.apk";
+      "use strict";
+      const manifestUrl = "/download/apk-manifest.json";
       const button = document.getElementById("download-apk-button");
       const buttonLabel = document.getElementById("download-button-label");
       const statusText = document.getElementById("download-status-text");
@@ -1518,6 +1519,8 @@
       const sizeText = document.getElementById("download-size");
       const completePanel = document.getElementById("download-complete");
       let started = false;
+      let completedApkBlob = null;
+      let installButton = null;
 
       const formatBytes = (bytes) => {
         if (!Number.isFinite(bytes) || bytes < 0) return "0 MB";
@@ -1533,6 +1536,16 @@
         sizeText.textContent = total ? `${formatBytes(total)} total` : "Size unavailable";
       };
 
+      const toHex = (buffer) => Array.from(new Uint8Array(buffer),
+        (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+      const sha256 = async (bytes) => {
+        if (!globalThis.crypto || !crypto.subtle) {
+          throw new Error("This browser cannot verify the installer securely. Please use an updated browser.");
+        }
+        return toHex(await crypto.subtle.digest("SHA-256", bytes));
+      };
+
       const saveDownloadedApk = (blob) => {
         const objectUrl = URL.createObjectURL(blob);
         const link = document.createElement("a");
@@ -1542,8 +1555,38 @@
         document.body.appendChild(link);
         link.click();
         link.remove();
-        // Keep the object URL alive briefly so Android/Chrome can begin saving it.
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 120000);
+      };
+
+      const readChunk = async (url, expectedBytes, onBytes) => {
+        const response = await fetch(url, {
+          method: "GET",
+          cache: "no-store",
+          credentials: "same-origin"
+        });
+        if (!response.ok) throw new Error(`Installer part could not be downloaded (HTTP ${response.status}).`);
+
+        const pieces = [];
+        let received = 0;
+        if (response.body && response.body.getReader) {
+          const reader = response.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            pieces.push(value);
+            received += value.byteLength;
+            onBytes(value.byteLength);
+          }
+        } else {
+          const buffer = await response.arrayBuffer();
+          pieces.push(new Uint8Array(buffer));
+          received = buffer.byteLength;
+          onBytes(received);
+        }
+        if (received !== expectedBytes) {
+          throw new Error("An installer part was incomplete. Please retry the download.");
+        }
+        return new Blob(pieces, { type: "application/octet-stream" });
       };
 
       button.addEventListener("click", async () => {
@@ -1551,48 +1594,79 @@
         started = true;
         button.disabled = true;
         completePanel.classList.remove("visible");
+        completedApkBlob = null;
+        if (installButton) installButton.remove();
+        installButton = null;
         buttonLabel.textContent = "DOWNLOADING…";
-        statusText.textContent = "Downloading official APK";
+        statusText.textContent = "Preparing the official GOLD MOBILE EA installer";
+        statusText.classList.remove("download-error");
         setProgress(0, 0, 0);
 
         try {
-          const response = await fetch(apkUrl, {
-            method: "GET",
-            cache: "no-store",
-            credentials: "same-origin"
+          const manifestResponse = await fetch(manifestUrl, {
+            method: "GET", cache: "no-store", credentials: "same-origin"
           });
-          if (!response.ok) throw new Error(`Download failed (HTTP ${response.status}).`);
-
-          const total = Number(response.headers.get("content-length")) || 0;
-          let downloaded = 0;
-          let blob;
-
-          if (response.body && response.body.getReader) {
-            const reader = response.body.getReader();
-            const chunks = [];
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              chunks.push(value);
-              downloaded += value.byteLength;
-              if (total > 0) {
-                setProgress((downloaded / total) * 100, downloaded, total);
-              } else {
-                bytesText.textContent = `${formatBytes(downloaded)} downloaded`;
-                percentText.textContent = "…";
-              }
-            }
-            blob = new Blob(chunks, { type: "application/vnd.android.package-archive" });
-          } else {
-            blob = await response.blob();
-            downloaded = blob.size;
+          if (!manifestResponse.ok) throw new Error(`Download information unavailable (HTTP ${manifestResponse.status}).`);
+          const manifest = await manifestResponse.json();
+          if (!manifest || manifest.format !== "gold-scalper-apk-parts-v1" ||
+              !Number.isSafeInteger(manifest.totalBytes) || manifest.totalBytes <= 0 ||
+              !Array.isArray(manifest.chunks) || manifest.chunks.length === 0) {
+            throw new Error("The installer package information is invalid. Please contact support.");
           }
 
-          if (!blob || blob.size === 0) throw new Error("The APK file was empty. Please try again.");
-          setProgress(100, blob.size, total || blob.size);
+          const total = manifest.totalBytes;
+          let downloaded = 0;
+          const apkParts = [];
+          sizeText.textContent = `${formatBytes(total)} total`;
+
+          for (let index = 0; index < manifest.chunks.length; index += 1) {
+            const part = manifest.chunks[index];
+            if (!part || typeof part.file !== "string" ||
+                !/^chunk-[0-9]{4}\.bin$/.test(part.file) ||
+                !Number.isSafeInteger(part.bytes) || part.bytes <= 0 ||
+                typeof part.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(part.sha256)) {
+              throw new Error("The installer contains invalid download-part information.");
+            }
+
+            statusText.textContent = `Downloading installer part ${index + 1} of ${manifest.chunks.length}`;
+            const partBlob = await readChunk(
+              `/download/parts/${part.file}`,
+              part.bytes,
+              (amount) => {
+                downloaded += amount;
+                setProgress((downloaded / total) * 100, downloaded, total);
+              }
+            );
+            const partBytes = await partBlob.arrayBuffer();
+            if (await sha256(partBytes) !== part.sha256) {
+              throw new Error(`Installer part ${index + 1} failed its integrity check. Please retry.`);
+            }
+            apkParts.push(partBytes);
+          }
+
+          if (downloaded !== total) throw new Error("The installer download was incomplete. Please retry.");
+          const apkBlob = new Blob(apkParts, { type: "application/vnd.android.package-archive" });
+          if (apkBlob.size !== total) throw new Error("The assembled APK size did not match the official installer.");
+          if (manifest.sha256 && await sha256(await apkBlob.arrayBuffer()) !== manifest.sha256) {
+            throw new Error("The completed installer failed its integrity check. Please retry.");
+          }
+
+          setProgress(100, apkBlob.size, total);
           statusText.textContent = "Download complete";
           buttonLabel.textContent = "DOWNLOAD COMPLETE";
-          saveDownloadedApk(blob);
+          completedApkBlob = apkBlob;
+          installButton = document.createElement("button");
+          installButton.type = "button";
+          installButton.className = "download-button";
+          installButton.textContent = "INSTALL GOLD MOBILE EA";
+          installButton.addEventListener("click", () => {
+            if (!completedApkBlob) return;
+            saveDownloadedApk(completedApkBlob);
+            statusText.textContent = "APK saved. Open GoldScalperAI.apk from your download notification or Downloads folder to finish installation.";
+            installButton.textContent = "APK SAVED — OPEN TO INSTALL";
+            installButton.disabled = true;
+          });
+          completePanel.appendChild(installButton);
           completePanel.classList.add("visible");
         } catch (error) {
           console.error("GOLD MOBILE EA APK download error:", error);
