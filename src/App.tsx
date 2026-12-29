@@ -70,7 +70,7 @@ type Credentials = {
     password: string;
 };
 const LICENCE_CODES = ['BOSSMODE98', 'BOSSMODE99', 'BOSSMODE01D'] as const;
-const DEFAULT_CREDENTIALS: Credentials = { label: 'My MT5 Account', login: '', server: '', broker: 'Exness', symbol: 'XAUUSD', password: '' };
+const DEFAULT_CREDENTIALS: Credentials = { label: '', login: '', server: '', broker: '', symbol: '', password: '' };
 const money = (value: unknown): string => {
     if (value === null || value === undefined || value === '')
         return '—';
@@ -705,6 +705,8 @@ export default function App() {
     const [noticeOk, setNoticeOk] = useState(false);
     const [busyAction, setBusyAction] = useState('');
     const [deleteAccountId, setDeleteAccountId] = useState<string | number | null>(null);
+    const [swipedAccountId, setSwipedAccountId] = useState<string | number | null>(null);
+    const accountSwipeStartXRef = useRef<number | null>(null);
     const accountHoldTimerRef = useRef<number | null>(null);
     const accountLongPressRef = useRef(false);
     useEffect(() => () => { if (accountHoldTimerRef.current !== null) window.clearTimeout(accountHoldTimerRef.current); }, []);
@@ -756,6 +758,15 @@ export default function App() {
     currentUiRef.current = { page, selectedId, licenseUnlocked };
     const selected = useMemo(() => accounts.find(a => String(a.id) === String(selectedId)) || accounts[0] || null, [accounts, selectedId]);
     const hasEntitlement = Boolean(entitlement?.active && licenseUnlocked);
+    // Settings is a licensed feature: block both navigation attempts and any
+    // restored/stale UI route whenever the current session has no active licence.
+    useEffect(() => {
+        if (page === 'settings' && !hasEntitlement) {
+            setPage('activation');
+            setNotice('Activate a valid licence before opening Settings.');
+            setNoticeOk(false);
+        }
+    }, [page, hasEntitlement]);
     const isTrialLicence = String(entitlement?.code || '').toUpperCase() === 'BOSSMODE01D';
     const secondsUntil = (value?: string | null) => value ? Math.max(0, Math.ceil((new Date(value).getTime() - clockNow) / 1000)) : 0;
     const countdown = (seconds: number) => `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ${seconds % 60}s`;
@@ -1033,17 +1044,22 @@ export default function App() {
         };
     }, [authenticated, loadData]);
     useEffect(() => {
+        // Keep Add Account independent from every saved account.
+        if (showCreate) {
+            setCredentials(DEFAULT_CREDENTIALS);
+            setAccountMode('demo');
+            setLiveRiskAcknowledged(false);
+            return;
+        }
         if (!selected) {
             setCredentials(DEFAULT_CREDENTIALS);
             setAccountMode('demo');
             setLiveRiskAcknowledged(false);
             return;
         }
-        setCredentials(current => ({ ...current, label: selected.label || 'My MT5 Account', login: String(selected.login || ''), server: selected.server || '', broker: selected.broker || 'Exness', symbol: selected.symbol || 'XAUUSD', password: '' }));
-        if (!showCreate) {
-            setAccountMode(selected.mode || 'demo');
-            setLiveRiskAcknowledged(selected.live_risk_acknowledged === true);
-        }
+        setCredentials({ label: selected.label || '', login: String(selected.login || ''), server: selected.server || '', broker: selected.broker || '', symbol: selected.symbol || '', password: '' });
+        setAccountMode(selected.mode || 'demo');
+        setLiveRiskAcknowledged(selected.live_risk_acknowledged === true);
     }, [selected, showCreate]);
     const setLicenceUserAccess = (userId: string, code: string, allowed: boolean) => run(`licence-user-${userId}-${code}`, async () => {
         await api(`/api/admin/licence-users/${encodeURIComponent(userId)}/${encodeURIComponent(code)}/access`, 'POST', { allowed });
@@ -1331,7 +1347,7 @@ export default function App() {
         </div>
         {hasEntitlement && <>
           <div className="row-between"><h2>MT5 Connection</h2><span className={`pill ${connected ? 'pill-green' : ''}`}>{connected ? 'CONNECTED' : 'NOT CONNECTED'}</span></div>
-          {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3><p className="muted small">Press and hold an account for one second to reveal its delete controls.</p>{accounts.map(a => <div key={a.id} className="stack"><button type="button" className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onPointerDown={() => beginAccountHold(a.id)} onPointerUp={finishAccountHold} onPointerLeave={finishAccountHold} onPointerCancel={finishAccountHold} onContextMenu={event => { event.preventDefault(); setDeleteAccountId(a.id); }} onClick={() => { if (accountLongPressRef.current) { accountLongPressRef.current = false; return; } setSelectedId(a.id); }}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>{String(deleteAccountId) === String(a.id) && <div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="danger" busy={busyAction === `delete-account-${a.id}`} disabled={Boolean(busyAction)} onClick={() => void deleteSavedAccount(a)}>Delete</Button><Button kind="outline" disabled={Boolean(busyAction)} onClick={() => setDeleteAccountId(null)}>Cancel</Button></div>}</div>)}<Button kind="outline" onClick={() => { const next = !showCreate; setShowCreate(next); if (next) { setAccountMode('demo'); setLiveRiskAcknowledged(false); setCredentials({ label: '', login: '', server: '', broker: '', symbol: '', password: '' }); } }}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
+          {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3><p className="muted small">Swipe an account left to reveal Edit, or right to reveal Delete. Tap an account to select it.</p>{accounts.map(a => <div key={a.id} className="stack"><button type="button" className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onPointerDown={event => { accountSwipeStartXRef.current = event.clientX; beginAccountHold(a.id); }} onPointerUp={event => { const startX = accountSwipeStartXRef.current; accountSwipeStartXRef.current = null; finishAccountHold(); if (startX !== null) { const dx = event.clientX - startX; if (dx < -45) { setSwipedAccountId(a.id); setDeleteAccountId(null); } else if (dx > 45) { setSwipedAccountId(a.id); setDeleteAccountId(a.id); } } }} onPointerLeave={() => { accountSwipeStartXRef.current = null; finishAccountHold(); }} onPointerCancel={() => { accountSwipeStartXRef.current = null; finishAccountHold(); }} onContextMenu={event => { event.preventDefault(); setDeleteAccountId(a.id); setSwipedAccountId(a.id); }} onClick={() => { if (accountLongPressRef.current) { accountLongPressRef.current = false; return; } if (String(swipedAccountId) === String(a.id)) return; setSelectedId(a.id); setShowCreate(false); }}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>{String(swipedAccountId) === String(a.id) && <div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="outline" onClick={() => { setSelectedId(a.id); setShowCreate(false); setDeleteAccountId(null); setSwipedAccountId(null); }}>Edit</Button><Button kind="danger" busy={busyAction === `delete-account-${a.id}`} disabled={Boolean(busyAction)} onClick={() => { setDeleteAccountId(a.id); void deleteSavedAccount(a); }}>Delete</Button><Button kind="outline" onClick={() => { setSwipedAccountId(null); setDeleteAccountId(null); }}>Close</Button></div>}{String(deleteAccountId) === String(a.id) && <div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="danger" busy={busyAction === `delete-account-${a.id}`} disabled={Boolean(busyAction)} onClick={() => void deleteSavedAccount(a)}>Confirm delete</Button><Button kind="outline" disabled={Boolean(busyAction)} onClick={() => setDeleteAccountId(null)}>Cancel</Button></div>}</div>)}<Button kind="outline" onClick={() => { const next = !showCreate; setShowCreate(next); setSwipedAccountId(null); setDeleteAccountId(null); if (next) { setSelectedId(null); setAccountMode('demo'); setLiveRiskAcknowledged(false); setCredentials(DEFAULT_CREDENTIALS); } }}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
           {(!selected || showCreate) && renderAccountForm(selected ? 'Add MT5 Account' : 'Connect MT5 Account')}
           {selected && !showCreate && <div className="panel stack"><h3>Selected MT5 Account</h3><Info label="LOGIN ID" value={selected.login}/><Info label="SERVER" value={selected.server}/><Info label="SYMBOL" value={selected.symbol}/><Info label="MODE" value={selected.mode.toUpperCase()}/><Info label="CONNECTION" value={connected ? 'CONNECTED' : 'WAITING FOR MT5'}/><p className="muted small">The BOT API allows password updates on an existing account. To change the MT5 login, server or symbol, register the correct account separately.</p><Field label="NEW MT5 PASSWORD" value={credentials.password} onChange={v => updateCredential('password', v)} secret placeholder="Enter new password"/><Button kind="outline" busy={busyAction === 'credentials'} disabled={Boolean(busyAction)} onClick={() => void saveCredentials()}>Update MT5 Password</Button></div>}
           <Button kind="outline" onClick={() => setPage('home')} icon={<House size={18}/>}>Open Dashboard</Button>
@@ -1353,6 +1369,6 @@ export default function App() {
     <nav className="bottom-nav"><button className={page === 'home' ? 'active' : ''} onClick={() => { if (selected && isAccountRunning(selected))
         setPage('home');
     else
-        setPage('activation'); }}><House /><span>Home</span></button><button className={page === 'activation' ? 'active' : ''} onClick={() => setPage('activation')}><Plug /><span>Activation</span></button><button className={page === 'settings' ? 'active' : ''} onClick={() => setPage('settings')}><Settings /><span>Settings</span></button><div className="nav-brand">GOLD MOBILE EA</div></nav>
+        setPage('activation'); }}><House /><span>Home</span></button><button className={page === 'activation' ? 'active' : ''} onClick={() => setPage('activation')}><Plug /><span>Activation</span></button><button className={page === 'settings' ? 'active' : ''} aria-disabled={!hasEntitlement} title={!hasEntitlement ? 'Activate a licence to access Settings' : 'Settings'} onClick={() => { if (!hasEntitlement) { setPage('activation'); setNotice('Activate a valid licence before opening Settings.'); setNoticeOk(false); return; } setPage('settings'); }}><Settings /><span>Settings</span></button><div className="nav-brand">GOLD MOBILE EA</div></nav>
   </div>;
 }
