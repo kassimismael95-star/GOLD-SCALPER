@@ -289,37 +289,72 @@ def init_db():
             )
         """)
 
-        # Additive migration: existing WEB users remain valid and default to
-        # receiving activation notices until an administrator disables eligibility.
-        # Legacy provider tables/columns are retained only for database
-        # compatibility; all former hosted-provider routes, clients and execution code are retired.
+        # Global execution authority shared by every WEB/BOT wave. Connector is
+        # the initial provider; MetaApi may be selected only through the guarded
+        # owner handover workflow. A frozen or incomplete authority never allows
+        # new entries. These additive migrations preserve existing customer data.
         con.execute("""
             CREATE TABLE IF NOT EXISTS execution_provider_control (
                 singleton_id SMALLINT PRIMARY KEY CHECK (singleton_id = 1),
-                selected_provider TEXT NOT NULL DEFAULT 'connector'
-                    CHECK (selected_provider = 'connector'),
+                selected_provider TEXT NOT NULL DEFAULT 'connector',
                 revision BIGINT NOT NULL DEFAULT 1,
+                execution_frozen BOOLEAN NOT NULL DEFAULT FALSE,
+                freeze_revision BIGINT NOT NULL DEFAULT 0,
+                freeze_reason TEXT,
+                freeze_at DOUBLE PRECISION,
+                freeze_by TEXT,
                 updated_at DOUBLE PRECISION NOT NULL
             )
         """)
+        con.execute("ALTER TABLE execution_provider_control ADD COLUMN IF NOT EXISTS execution_frozen BOOLEAN NOT NULL DEFAULT FALSE")
+        con.execute("ALTER TABLE execution_provider_control ADD COLUMN IF NOT EXISTS freeze_revision BIGINT NOT NULL DEFAULT 0")
+        con.execute("ALTER TABLE execution_provider_control ADD COLUMN IF NOT EXISTS freeze_reason TEXT")
+        con.execute("ALTER TABLE execution_provider_control ADD COLUMN IF NOT EXISTS freeze_at DOUBLE PRECISION")
+        con.execute("ALTER TABLE execution_provider_control ADD COLUMN IF NOT EXISTS freeze_by TEXT")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS execution_provider_handover (
+                id TEXT PRIMARY KEY,
+                from_provider TEXT NOT NULL CHECK (from_provider IN ('connector','metaapi')),
+                to_provider TEXT NOT NULL CHECK (to_provider IN ('connector','metaapi')),
+                expected_revision BIGINT NOT NULL CHECK (expected_revision >= 1),
+                wave_id SMALLINT NOT NULL CHECK (wave_id IN (1,2,3)),
+                wave_epoch BIGINT NOT NULL CHECK (wave_epoch >= 0),
+                state TEXT NOT NULL CHECK (state IN ('AWAITING_BOT_RECONCILIATION','CANCELLED','SUPERSEDED','COMPLETED')),
+                blocker_codes JSONB NOT NULL DEFAULT '[]'::jsonb,
+                bot_ack_json JSONB, bot_ack_signature TEXT, bot_ack_at DOUBLE PRECISION,
+                requested_by TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL,
+                phase TEXT NOT NULL DEFAULT 'FREEZE_REQUESTED',
+                freeze_revision BIGINT NOT NULL DEFAULT 0,
+                freeze_confirmed_at DOUBLE PRECISION,
+                destination_readiness_json JSONB,
+                destination_readiness_signature TEXT,
+                destination_readiness_at DOUBLE PRECISION,
+                committed_revision BIGINT, committed_at DOUBLE PRECISION,
+                committed_by TEXT, commit_receipt_json JSONB,
+                commit_receipt_signature TEXT
+            )
+        """)
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS execution_provider_handover_one_pending ON execution_provider_handover ((1)) WHERE state='AWAITING_BOT_RECONCILIATION'")
+        # Replace legacy connector-only CHECK constraints without touching rows.
+        con.execute("ALTER TABLE execution_provider_control DROP CONSTRAINT IF EXISTS execution_provider_control_selected_provider_check")
+        con.execute("ALTER TABLE execution_provider_control ADD CONSTRAINT execution_provider_control_selected_provider_check CHECK (selected_provider IN ('connector','metaapi'))")
         con.execute("""
             INSERT INTO execution_provider_control
-                (singleton_id, selected_provider, revision, updated_at)
-            VALUES (1, 'connector', 1, %s)
+                (singleton_id, selected_provider, revision, execution_frozen, freeze_revision, updated_at)
+            VALUES (1, 'connector', 1, FALSE, 0, %s)
             ON CONFLICT (singleton_id) DO NOTHING
         """, (time.time(),))
-        # Retire the former hosted provider and normalize authority to the
-        # supported Windows Connector. Increment the revision if authority changed.
+        # Any pending handover forces the singleton entry gate shut on restart.
         con.execute("""
             UPDATE execution_provider_control
-               SET selected_provider='connector', revision=revision+1, updated_at=%s
-             WHERE singleton_id=1 AND selected_provider <> 'connector'
-        """, (time.time(),))
-        # Legacy handover records remain stored for audit/history only; no
-        # provider-handover endpoints or execution paths are registered.
-        # Former provider-handover and hosted-provider account tables are no
-        # longer created or used. Existing historical tables are left untouched
-        # to preserve audit/data history; no runtime code reads or writes them.
+               SET execution_frozen=TRUE,
+                   freeze_revision=GREATEST(freeze_revision,1),
+                   freeze_reason=COALESCE(freeze_reason,'Pending provider handover requires reconciliation'),
+                   freeze_at=COALESCE(freeze_at,%s), updated_at=%s
+             WHERE singleton_id=1
+               AND EXISTS (SELECT 1 FROM execution_provider_handover WHERE state='AWAITING_BOT_RECONCILIATION')
+        """, (time.time(),time.time()))
 
         con.execute("""
             ALTER TABLE users
@@ -733,10 +768,17 @@ def read_wave_authority():
         row = con.execute(
             """SELECT w.control_id, w.active_wave, w.epoch, w.state, w.pending_wave,
                       w.changed_at, w.changed_by, w.last_error, w.block_source,
-                      p.selected_provider, p.revision AS provider_revision
+                      p.selected_provider, p.revision AS provider_revision,
+                      p.execution_frozen, p.freeze_revision, p.freeze_reason,
+                      p.freeze_at, p.freeze_by,
+                      h.id AS active_handover_id, h.phase AS handover_phase,
+                      h.freeze_revision AS handover_freeze_revision
                  FROM gs_wave_control AS w
                  CROSS JOIN execution_provider_control AS p
-                WHERE w.control_id = 1 AND p.singleton_id = 1"""
+                 LEFT JOIN execution_provider_handover AS h
+                   ON h.state='AWAITING_BOT_RECONCILIATION'
+                WHERE w.control_id = 1 AND p.singleton_id = 1
+                LIMIT 1"""
         ).fetchone()
     authority = _wave_row_dict(row)
     if not authority:
@@ -2444,6 +2486,15 @@ def create_app():
                     "state": str(authority["state"]),
                     "selected_provider": str(authority["selected_provider"]),
                     "provider_revision": int(authority["provider_revision"]),
+                    "execution_frozen": bool(authority.get("execution_frozen", True)),
+                    "freeze_revision": int(authority.get("freeze_revision") or 0),
+                    "freeze_reason": authority.get("freeze_reason"),
+                    "freeze_at": authority.get("freeze_at"),
+                    "freeze_by": authority.get("freeze_by"),
+                    "active_handover_id": str(authority["active_handover_id"]) if authority.get("active_handover_id") else None,
+                    "handover_phase": authority.get("handover_phase"),
+                    "handover_freeze_revision": int(authority["handover_freeze_revision"]) if authority.get("handover_freeze_revision") is not None else None,
+                    "entry_allowed": (authority.get("state") == "ACTIVE" and not bool(authority.get("execution_frozen", True)) and authority.get("active_handover_id") is None),
                     "pending_wave": authority.get("pending_wave"),
                     "changed_at": authority.get("changed_at").isoformat()
                         if authority.get("changed_at") else None,
