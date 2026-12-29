@@ -573,6 +573,23 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
         if role != "admin":
             raise BotBridgeError(403, "Owner administrator access is required.")
 
+    # First-time connector enrollment. The parent WEB app has already validated
+    # the customer's bearer session and CSRF token before this route is reached.
+    @bp.post("/api/connector/enrollment")
+    def customer_connector_enrollment():
+        def run():
+            actor, role, active = identity()
+            if role != "customer" or not active:
+                raise BotBridgeError(403, "Customer sign-in is required to register this computer.")
+            data = _json_object()
+            if data:
+                raise BotBridgeError(400, "No request fields are accepted for connector enrollment.")
+            result = call("POST", "/api/v1/web/users/%s/workers/enrollment" % _safe_segment(actor), {})
+            if not result.get("enrollment_token"):
+                raise BotBridgeError(502, "The BOT did not issue a connector enrollment authorization.")
+            return result
+        return respond(run)
+
     # Health
     @bp.get("/api/health/ready")
     def ready():
