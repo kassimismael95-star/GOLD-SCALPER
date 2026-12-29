@@ -2197,7 +2197,10 @@ def create_app():
             "/api/auth/verify-email",
             "/api/auth/verification/resend",
             "/api/auth/refresh",
-            # The EA authenticates with its provisioned WIX license key, not a WEB JWT.
+            # Kept public only so a disabled legacy EA receives an explicit 410
+            # instead of an unrelated browser-JWT 401. The route is disabled by
+            # default; set WIX_EA_AUTHORIZATION_ENABLED=true only when operating
+            # the separate legacy WIX EA product intentionally.
             "/api/wix/ea/authorize",
         }
 
@@ -3992,6 +3995,14 @@ def create_app():
 
     @app.post("/api/wix/ea/authorize")
     def wix_ea_authorize():
+        # The Windows connector is the sole execution provider by default. Keep
+        # the legacy WIX EA implementation available for a separately operated
+        # product, but fail closed unless an owner explicitly enables it.
+        wix_enabled = os.environ.get("WIX_EA_AUTHORIZATION_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+        if not wix_enabled:
+            disabled_response, _ = wix_public_result(False, "wix_ea_authorization_disabled")
+            return disabled_response, 410
+
         # WIX EA self-registers without a customer-facing licence key. If a legacy
         # key is supplied, its existing licence-bound authorization remains supported.
         if not rate_limit("wix-authorize:" + (request.remote_addr or "unknown"), 60, 60):
