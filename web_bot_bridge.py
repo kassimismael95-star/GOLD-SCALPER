@@ -783,7 +783,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
         def run():
             data = _json_object()
             command = str(data.get("command") or data.get("type") or "").strip().upper()
-            allowed = {"START", "STOP", "CLOSE_ALL", "EMERGENCY_STOP", "RESET"}
+            allowed = {"START", "STOP", "CLOSE_ALL", "RESET"}
             if command not in allowed:
                 raise BotBridgeError(400, "Unsupported account command.")
             actor, role, active = identity()
@@ -931,7 +931,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             require_admin()
             data = _json_object()
             command = str(data.get("type") or "").strip().upper()
-            allowed = {"START", "STOP", "CLOSE_ALL", "EMERGENCY_STOP", "RESET"}
+            allowed = {"START", "STOP", "CLOSE_ALL", "RESET"}
             if command not in allowed:
                 raise BotBridgeError(400, "Unsupported account command.")
             payload = {"type": command}
