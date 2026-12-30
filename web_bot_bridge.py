@@ -577,17 +577,10 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
     # the customer's bearer session and CSRF token before this route is reached.
     @bp.post("/api/connector/enrollment")
     def customer_connector_enrollment():
+        """Reject customer-owned workers: this installation is an owner-managed shared pool."""
         def run():
-            actor, role, active = identity()
-            if role != "customer" or not active:
-                raise BotBridgeError(403, "Customer sign-in is required to register this computer.")
-            data = _json_object()
-            if data:
-                raise BotBridgeError(400, "No request fields are accepted for connector enrollment.")
-            result = call("POST", "/api/v1/web/users/%s/workers/enrollment" % _safe_segment(actor), {})
-            if not result.get("enrollment_token"):
-                raise BotBridgeError(502, "The BOT did not issue a connector enrollment authorization.")
-            return result
+            identity()  # Require an authenticated WEB session before returning the policy denial.
+            raise BotBridgeError(403, "Customer connector enrollment is disabled. Shared Windows workers must be enrolled by the owner administrator through /api/admin/enroll-tokens.")
         return respond(run)
 
     # Health
@@ -702,12 +695,16 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
                 raise BotBridgeError(400, "A valid MT5 password is required.")
             if mode not in ("demo", "live"):
                 raise BotBridgeError(400, "Account mode must be demo or live.")
+            live_risk_acknowledged = data.get("live_risk_acknowledged") is True
+            if mode == "live" and not live_risk_acknowledged:
+                raise BotBridgeError(400, "Explicit LIVE trading risk acknowledgement is required before saving this account.")
             symbol = data.get("symbol") or data.get("symbol_hint") or "AUTO"
             result = client.request(
                 "POST", "/api/v1/web/accounts", actor, role,
                 {
                     "user_id": actor, "server": server, "login": login,
                     "password": password, "mode": mode,
+                    "live_risk_acknowledged": live_risk_acknowledged,
                     "broker": data.get("broker"), "symbol": symbol,
                 },
             )
