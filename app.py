@@ -24,6 +24,7 @@ import hashlib
 import math
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -70,6 +71,7 @@ DEFAULT_BOT_API_URLS = (
 # URLs are independently overridable per Render environment without changing
 # the service identity contract.
 WAVE_BOT_SERVICE_IDS = {1: "BOT1", 2: "BOT2", 3: "BOT3"}
+EXPECTED_PAIRED_BOT_VERSION = "5.69.25-MT5-PREFLIGHT-READY"
 WAVE_BOT_DEFAULT_URLS = {
     1: DEFAULT_BOT_API_URLS[0],
     2: DEFAULT_BOT_API_URLS[1],
@@ -120,9 +122,14 @@ def verify_paired_bot_identity_attestation(payload, wave_id):
     if not isinstance(manifest, dict) or not isinstance(signature_b64, str):
         return False
     bot_version = payload.get("bot_version")
-    if (not isinstance(bot_version, str) or not bot_version
-            or len(bot_version) > 80
+    if (not isinstance(bot_version, str) or bot_version != EXPECTED_PAIRED_BOT_VERSION
+            or isinstance(manifest.get("schema"), bool)
+            or not isinstance(manifest.get("schema"), int)
             or manifest.get("schema") != 1
+            or isinstance(payload.get("configured_wave"), bool)
+            or not isinstance(payload.get("configured_wave"), int)
+            or isinstance(manifest.get("configured_wave"), bool)
+            or not isinstance(manifest.get("configured_wave"), int)
             or manifest.get("algorithm") != "Ed25519"
             or manifest.get("service") != "BOT"
             or manifest.get("service_id") != expected_service
@@ -267,13 +274,17 @@ def db():
         sslmode="require",
         connect_timeout=10,
         row_factory=dict_row,
+        application_name="gold-scalper-web",
     ) as conn:
         yield conn
 
 
-def init_db():
+def _init_db_once():
     """Create the WEB authentication tables in PostgreSQL."""
     with db() as con:
+        # Serialize schema changes across all WEB instances and Gunicorn workers.
+        # The lock is transaction-scoped and releases automatically on commit/rollback.
+        con.execute("SELECT pg_advisory_xact_lock(731944)")
         con.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY,
@@ -341,9 +352,21 @@ def init_db():
         con.execute("ALTER TABLE execution_provider_handover ADD COLUMN IF NOT EXISTS phase TEXT NOT NULL DEFAULT 'FREEZE_REQUESTED'")
         con.execute("ALTER TABLE execution_provider_handover ADD COLUMN IF NOT EXISTS freeze_revision BIGINT NOT NULL DEFAULT 0")
         con.execute("CREATE UNIQUE INDEX IF NOT EXISTS execution_provider_handover_one_pending ON execution_provider_handover ((1)) WHERE state='AWAITING_BOT_RECONCILIATION'")
-        # Replace legacy connector-only CHECK constraints without touching rows.
-        con.execute("ALTER TABLE execution_provider_control DROP CONSTRAINT IF EXISTS execution_provider_control_selected_provider_check")
-        con.execute("ALTER TABLE execution_provider_control ADD CONSTRAINT execution_provider_control_selected_provider_check CHECK (selected_provider IN ('connector','metaapi'))")
+        # Retire MetaApi as an execution provider. Historical rows are not
+        # rewritten automatically: read_wave_authority rejects any legacy
+        # selected_provider='metaapi' value and therefore fails closed. NOT VALID
+        # preserves those rows for diagnosis while enforcing connector-only on
+        # every new or updated provider-authority row.
+        provider_constraint = con.execute("""
+            SELECT pg_get_constraintdef(oid) AS definition
+            FROM pg_constraint
+            WHERE conrelid = 'execution_provider_control'::regclass
+              AND conname = 'execution_provider_control_selected_provider_check'
+        """).fetchone()
+        provider_definition = str((provider_constraint or {}).get("definition") or "").lower()
+        if not provider_definition or "'metaapi'" in provider_definition or "'connector'" not in provider_definition:
+            con.execute("ALTER TABLE execution_provider_control DROP CONSTRAINT IF EXISTS execution_provider_control_selected_provider_check")
+            con.execute("ALTER TABLE execution_provider_control ADD CONSTRAINT execution_provider_control_selected_provider_check CHECK (selected_provider = 'connector') NOT VALID")
         con.execute("""
             INSERT INTO execution_provider_control
                 (singleton_id, selected_provider, revision, execution_frozen, freeze_revision, updated_at)
@@ -746,6 +769,24 @@ def init_db():
             )
         """)
 
+
+
+def init_db():
+    """Run WEB schema migrations under a cross-instance lock with bounded retries."""
+    max_attempts = 8
+    for attempt in range(max_attempts):
+        try:
+            _init_db_once()
+            return
+        except Exception as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
+            retryable = sqlstate in ("40P01", "40001", "55P03") or isinstance(exc, psycopg.OperationalError)
+            if not retryable or attempt == max_attempts - 1:
+                raise
+            delay = min(4.0, 0.25 * (2 ** attempt))
+            logging.warning("WEB_DB_INIT_RETRY attempt=%s/%s sqlstate=%s wait_seconds=%.2f",
+                            attempt + 1, max_attempts, sqlstate or "connection_error", delay)
+            time.sleep(delay)
 
 
 class WaveAuthorityError(RuntimeError):
@@ -2360,8 +2401,9 @@ def create_app():
         # BOOTSTRAP_ADMIN_EMAIL. This protects routes registered by blueprints too.
         if request.path.startswith("/api/admin/"):
             configured_owner = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
-            if (not configured_owner or row["role"] != "admin"
-                    or str(row["email"]).strip().lower() != configured_owner):
+            if not configured_owner:
+                return jsonify({"error": "Owner enrollment is unavailable because BOOTSTRAP_ADMIN_EMAIL is not configured."}), 503
+            if row["role"] != "admin" or str(row["email"]).strip().lower() != configured_owner:
                 return jsonify({"error": "Owner administrator access is required."}), 403
 
         if row["role"] == "customer":
@@ -3442,8 +3484,9 @@ def create_app():
     def require_admin_user():
         user = getattr(g, "current_user", None)
         owner_email = os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
-        if (not user or user.role != "admin" or not owner_email
-                or str(user.email).strip().lower() != owner_email):
+        if not owner_email:
+            return jsonify({"error": "Owner administration is unavailable because BOOTSTRAP_ADMIN_EMAIL is not configured."}), 503
+        if (not user or user.role != "admin" or str(user.email).strip().lower() != owner_email):
             return jsonify({"error": "Owner administrator access is required."}), 403
         return None
 
