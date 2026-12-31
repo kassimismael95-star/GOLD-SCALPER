@@ -1,5 +1,6 @@
 
-const CACHE_NAME = 'gold-mobile-ea-v3';
+const CACHE_NAME = 'gold-mobile-ea-v4';
+const CACHE_PREFIX = 'gold-mobile-ea-';
 const APP_SHELL_URL = '/';
 
 self.addEventListener('install', (event) => {
@@ -7,17 +8,31 @@ self.addEventListener('install', (event) => {
     (async () => {
       const cache = await caches.open(CACHE_NAME);
 
-      // Keep a copy of the application shell for offline loading.
+      // Keep the application shell available for offline loading.
       try {
-        await cache.add(APP_SHELL_URL);
+        await cache.add(
+          new Request(APP_SHELL_URL, {
+            cache: 'reload',
+          })
+        );
       } catch (error) {
-        console.warn('Could not cache the application shell:', error);
+        console.warn(
+          'Could not cache the application shell:',
+          error
+        );
       }
 
-      // Activate the new worker without waiting for the old one to close.
-      await self.skipWaiting();
+      // Intentionally do not call skipWaiting here.
+      // The user will decide when the waiting update activates.
     })()
   );
+});
+
+// Activate only after the user requests the update.
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -25,16 +40,18 @@ self.addEventListener('activate', (event) => {
     (async () => {
       const cacheNames = await caches.keys();
 
+      // Remove old GOLD MOBILE EA caches only.
       await Promise.all(
         cacheNames
           .filter(
             (name) =>
-              name.startsWith('gold-mobile-ea-') &&
+              name.startsWith(CACHE_PREFIX) &&
               name !== CACHE_NAME
           )
           .map((name) => caches.delete(name))
       );
 
+      // Allow the newly activated worker to control open pages.
       await self.clients.claim();
     })()
   );
@@ -51,7 +68,7 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   // Never cache API responses, authentication, licences,
-  // MT5 account information, credentials or trading commands.
+  // account information, credentials or trading commands.
   if (
     /\/(api|auth|payments?|accounts?|licenses?|licences?|wallet|admin)(\/|$)/i.test(
       url.pathname
@@ -71,7 +88,10 @@ self.addEventListener('fetch', (event) => {
 
           if (response.ok) {
             const cache = await caches.open(CACHE_NAME);
-            await cache.put(APP_SHELL_URL, response.clone());
+            await cache.put(
+              APP_SHELL_URL,
+              response.clone()
+            );
           }
 
           return response;
@@ -96,9 +116,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Cache only frontend assets. Never cache API data.
+  // Cache frontend assets only. Never cache API data.
   const isFrontendAsset =
-    ['script', 'style', 'image', 'font'].includes(request.destination) ||
+    ['script', 'style', 'image', 'font'].includes(
+      request.destination
+    ) ||
     url.pathname === '/manifest.json' ||
     url.pathname === '/icons/icon.svg';
 
@@ -123,12 +145,15 @@ self.addEventListener('fetch', (event) => {
 
         if (cached) return cached;
 
-        return new Response('Asset unavailable while offline.', {
-          status: 503,
-          headers: {
-            'Content-Type': 'text/plain; charset=utf-8',
-          },
-        });
+        return new Response(
+          'Asset unavailable while offline.',
+          {
+            status: 503,
+            headers: {
+              'Content-Type': 'text/plain; charset=utf-8',
+            },
+          }
+        );
       }
     })()
   );
