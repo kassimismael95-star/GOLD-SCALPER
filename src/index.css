@@ -4000,3 +4000,325 @@ code {
     transition: none !important;
   }
 }
+
+
+/* ========================================================================
+   FINAL VISUAL FINISH — GOLD MOBILE EA
+   Presentation-only layer. Keeps existing markup order and behaviour intact.
+   ======================================================================== */
+
+.ui-final-polish {
+  --polish-gold: #d8b66b;
+  --polish-gold-soft: rgba(216, 182, 107, .16);
+  --polish-line: rgba(181, 194, 207, .13);
+  --polish-panel: #11171e;
+  --polish-panel-raised: #151d26;
+  --polish-text: #edf1f5;
+  --polish-muted: #9aa7b4;
+  --polish-success: #b8e6cb;
+  --polish-success-bg: #10271d;
+  color: var(--polish-text);
+}
+
+.ui-final-polish :where(.panel, .admin-panel, .auth-card, .token-panel, .subtle-card) {
+  min-width: 0;
+  border-color: var(--polish-line);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .16), inset 0 1px 0 rgba(255, 255, 255, .018);
+}
+
+.ui-final-polish :where(.panel, .admin-panel, .auth-card, .token-panel) {
+  background-image: linear-gradient(145deg, rgba(255,255,255,.025), transparent 48%);
+}
+
+.ui-final-polish :where(h1, h2, h3, h4) {
+  text-wrap: balance;
+  letter-spacing: -.022em;
+}
+
+.ui-final-polish :where(p, .muted, .small) {
+  overflow-wrap: anywhere;
+}
+
+.ui-final-polish :where(.screen-heading, .owner-admin-topbar) {
+  gap: 12px;
+}
+
+.ui-final-polish :where(.screen-heading h1, .owner-admin-topbar h1) {
+  font-weight: 800;
+  letter-spacing: -.035em;
+}
+
+.ui-final-polish :where(.brand, .brand b) {
+  letter-spacing: .045em;
+}
+
+.ui-final-polish :where(.brand-icon, .icon-bubble) {
+  flex: 0 0 auto;
+  box-shadow: 0 0 0 1px rgba(216,182,107,.09), 0 5px 16px rgba(0,0,0,.2);
+}
+
+.ui-final-polish :where(.btn, button.btn, .auth-links button) {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+.ui-final-polish :where(.btn, button.btn) {
+  position: relative;
+  isolation: isolate;
+  font-weight: 750;
+  letter-spacing: .012em;
+  transition: transform .16s ease, border-color .16s ease, background-color .16s ease, box-shadow .16s ease, color .16s ease;
+}
+
+.ui-final-polish :where(.btn.primary, button.btn.primary) {
+  border-color: rgba(232, 201, 133, .42);
+  background: linear-gradient(135deg, #d9b96f, #b99349);
+  color: #17140d;
+  box-shadow: 0 7px 18px rgba(178, 139, 58, .14), inset 0 1px 0 rgba(255,255,255,.22);
+}
+
+.ui-final-polish :where(.btn.primary, button.btn.primary):hover:not(:disabled) {
+  border-color: rgba(245, 220, 164, .72);
+  background: linear-gradient(135deg, #e5c77f, #c5a45b);
+  box-shadow: 0 9px 22px rgba(178, 139, 58, .2), inset 0 1px 0 rgba(255,255,255,.24);
+  transform: translateY(-1px);
+}
+
+.ui-final-polish :where(.btn.outline, button.btn.outline) {
+  border-color: rgba(176, 190, 204, .2);
+  background: rgba(255,255,255,.018);
+  color: #dce3e9;
+}
+
+.ui-final-polish :where(.btn.outline, button.btn.outline):hover:not(:disabled) {
+  border-color: rgba(216,182,107,.42);
+  background: rgba(216,182,107,.065);
+  color: #f1d99f;
+}
+
+.ui-final-polish :where(button, input, select, textarea, a, summary, [tabindex]):focus-visible {
+  outline: 2px solid rgba(232, 199, 125, .9);
+  outline-offset: 3px;
+}
+
+.ui-final-polish :where(button:disabled, .btn:disabled) {
+  cursor: not-allowed;
+  filter: saturate(.55);
+  opacity: .56;
+  transform: none;
+  box-shadow: none;
+}
+
+.ui-final-polish :where(input, select, textarea) {
+  min-width: 0;
+  border-color: rgba(166, 181, 195, .2);
+  background-color: #0b1016;
+  color: #edf1f5;
+  transition: border-color .16s ease, box-shadow .16s ease, background-color .16s ease;
+}
+
+.ui-final-polish :where(input, select, textarea):hover:not(:disabled) {
+  border-color: rgba(216,182,107,.35);
+}
+
+.ui-final-polish :where(input, select, textarea):focus {
+  border-color: rgba(216,182,107,.72);
+  box-shadow: 0 0 0 3px rgba(216,182,107,.09);
+}
+
+.ui-final-polish :where(input, textarea)::placeholder {
+  color: #71808e;
+  opacity: 1;
+}
+
+.ui-final-polish :where(.field > span, .info-row > span, .metric-top > span) {
+  letter-spacing: .045em;
+}
+
+.ui-final-polish :where(.info-row) {
+  gap: 12px;
+  padding-block: 8px;
+  border-bottom: 1px solid rgba(170,184,197,.075);
+}
+
+.ui-final-polish :where(.info-row:last-child) {
+  border-bottom: 0;
+}
+
+.ui-final-polish :where(.info-row b) {
+  text-align: right;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-final-polish :where(.pill, .admin-status-chip) {
+  border-width: 1px;
+  font-weight: 800;
+  letter-spacing: .035em;
+}
+
+.ui-final-polish :where(.pill-green, .admin-status-chip.success, .admin-status-chip.active) {
+  border-color: rgba(125, 201, 157, .34);
+  background: rgba(39, 112, 72, .2);
+  color: #b8e6cb;
+}
+
+.ui-final-polish :where(.pill-amber, .admin-status-chip.pending, .admin-status-chip.warning) {
+  border-color: rgba(218, 169, 75, .32);
+  background: rgba(130, 87, 24, .18);
+  color: #e7c47e;
+}
+
+.ui-final-polish :where(.pill-red, .admin-status-chip.error, .admin-status-chip.revoked) {
+  border-color: rgba(226, 111, 119, .34);
+  background: rgba(129, 42, 49, .18);
+  color: #f0a3a8;
+}
+
+.ui-final-polish :where(.license-panel.active, .license-panel--success, .license-panel[data-license-state="active"]) {
+  border-color: rgba(135, 204, 161, .55) !important;
+  background: linear-gradient(145deg, #173a29 0%, #102a1e 58%, #0d2118 100%) !important;
+  box-shadow: 0 14px 34px rgba(0,0,0,.22), 0 0 0 1px rgba(135,204,161,.08), inset 0 1px 0 rgba(216,255,229,.06) !important;
+}
+
+.ui-final-polish :where(.license-panel.active, .license-panel--success, .license-panel[data-license-state="active"]) :where(.subtle-card, .panel, .license-meta) {
+  border-color: rgba(151, 218, 174, .22) !important;
+  background-color: rgba(6, 31, 19, .32) !important;
+}
+
+.ui-final-polish :where(.license-panel.active, .license-panel--success, .license-panel[data-license-state="active"]) :where(h2, h3, b, strong, .pill) {
+  color: #d6f2df;
+}
+
+.ui-final-polish :where(.license-panel.active, .license-panel--success, .license-panel[data-license-state="active"]) :where(.muted, .field > span, .license-meta span) {
+  color: #b2d2bd;
+}
+
+.ui-final-polish :where(.license-panel.active, .license-panel--success, .license-panel[data-license-state="active"]) :where(input, select, textarea) {
+  border-color: rgba(151,218,174,.28);
+  background-color: #0b2418;
+  color: #e3f6e9;
+}
+
+.ui-final-polish :where(.license-panel.active, .license-panel--success, .license-panel[data-license-state="active"]) :where(.btn.primary) {
+  border-color: #b2dfc2;
+  background: linear-gradient(135deg, #c8efd5, #9bd2ae);
+  color: #102318;
+}
+
+.ui-final-polish :where(.metric, .admin-kpi) {
+  border-color: rgba(176,190,204,.14);
+  border-radius: 14px;
+}
+
+.ui-final-polish :where(.metric b, .admin-kpi b, .metric strong, .admin-kpi strong) {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.ui-final-polish :where(.admin-table-wrap) {
+  border: 1px solid rgba(176,190,204,.12);
+  border-radius: 12px;
+  background: rgba(8,12,17,.35);
+}
+
+.ui-final-polish :where(.admin-table th, table th) {
+  color: #aebbc7;
+  background: rgba(255,255,255,.025);
+}
+
+.ui-final-polish :where(.admin-table td, table td) {
+  border-bottom-color: rgba(176,190,204,.075);
+}
+
+.ui-final-polish :where(.admin-table tbody tr:last-child td, table tbody tr:last-child td) {
+  border-bottom: 0;
+}
+
+.ui-final-polish :where(details > summary) {
+  border-radius: 8px;
+}
+
+.ui-final-polish :where(.auth-card) {
+  border-color: rgba(216,182,107,.22);
+  background: linear-gradient(155deg, #151b22, #0f141a 68%);
+  box-shadow: 0 24px 70px rgba(0,0,0,.36), inset 0 1px 0 rgba(255,255,255,.035);
+}
+
+.ui-final-polish :where(.auth-card .brand) {
+  margin-bottom: 8px;
+}
+
+.ui-final-polish :where(.auth-card h1) {
+  line-height: 1.15;
+}
+
+.ui-final-polish :where(.auth-links button) {
+  color: #d9bd7a;
+  text-underline-offset: 3px;
+}
+
+.ui-final-polish :where(.auth-links button:hover) {
+  color: #f1d99f;
+}
+
+.ui-final-polish :where(.owner-admin-sidebar) {
+  box-shadow: inset -1px 0 0 rgba(255,255,255,.025), 8px 0 28px rgba(0,0,0,.08);
+}
+
+.ui-final-polish :where(.owner-admin-nav button.active, .owner-admin-nav a.active, .owner-admin-nav [aria-current="page"]) {
+  box-shadow: inset 2px 0 0 #d8b66b;
+}
+
+.ui-final-polish :where(.owner-admin-content, .main-content, .customer-screen) {
+  min-width: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ui-final-polish :where(.panel, .admin-panel, .metric, .admin-kpi):hover {
+    border-color: rgba(176,190,204,.2);
+  }
+}
+
+@media (max-width: 760px) {
+  .ui-final-polish :where(.panel, .admin-panel, .auth-card, .token-panel) {
+    box-shadow: 0 8px 22px rgba(0,0,0,.14), inset 0 1px 0 rgba(255,255,255,.018);
+  }
+
+  .ui-final-polish :where(.info-row) {
+    align-items: flex-start;
+  }
+
+  .ui-final-polish :where(.info-row b) {
+    max-width: 62%;
+  }
+
+  .ui-final-polish :where(.btn, button.btn) {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 420px) {
+  .ui-final-polish :where(.panel, .admin-panel, .token-panel) {
+    padding: 14px;
+  }
+
+  .ui-final-polish :where(.info-row) {
+    gap: 8px;
+  }
+
+  .ui-final-polish :where(.info-row > span, .info-row > b) {
+    font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-final-polish *,
+  .ui-final-polish *::before,
+  .ui-final-polish *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}
