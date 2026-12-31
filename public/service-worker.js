@@ -1,20 +1,29 @@
 
-const CACHE_NAME = 'gold-mobile-ea-v4';
+const CACHE_NAME = 'gold-mobile-ea-v5';
 const CACHE_PREFIX = 'gold-mobile-ea-';
 const APP_SHELL_URL = '/';
+
+const BRANDING_ASSETS = [
+  '/manifest.json',
+  '/icons/icon.svg',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
 
-      // Keep the application shell available for offline loading.
+      // Cache the latest application shell.
       try {
-        await cache.add(
-          new Request(APP_SHELL_URL, {
-            cache: 'reload',
-          })
-        );
+        const response = await fetch(APP_SHELL_URL, {
+          cache: 'reload',
+        });
+
+        if (response.ok) {
+          await cache.put(APP_SHELL_URL, response);
+        }
       } catch (error) {
         console.warn(
           'Could not cache the application shell:',
@@ -22,16 +31,43 @@ self.addEventListener('install', (event) => {
         );
       }
 
-      // Intentionally do not call skipWaiting here.
-      // The user will decide when the waiting update activates.
+      // Cache each branding asset independently.
+      // A missing optional asset must not prevent installation.
+      await Promise.all(
+        BRANDING_ASSETS.map(async (asset) => {
+          try {
+            const response = await fetch(asset, {
+              cache: 'reload',
+            });
+
+            if (response.ok) {
+              await cache.put(asset, response);
+            } else {
+              console.warn(
+                'Branding asset returned an unsuccessful response:',
+                asset,
+                response.status
+              );
+            }
+          } catch (error) {
+            console.warn(
+              'Could not cache branding asset:',
+              asset,
+              error
+            );
+          }
+        })
+      );
+
+      // Wait for the user to choose Update Now.
     })()
   );
 });
 
-// Activate only after the user requests the update.
+// Activate the new worker only when the user requests it.
 self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'SKIP_WAITING') {
-    self.skipWaiting();
+  if (event.data?.type === 'SKIP_WAITING') {
+    event.waitUntil(self.skipWaiting());
   }
 });
 
@@ -40,7 +76,7 @@ self.addEventListener('activate', (event) => {
     (async () => {
       const cacheNames = await caches.keys();
 
-      // Remove old GOLD MOBILE EA caches only.
+      // Delete only older GOLD MOBILE EA caches.
       await Promise.all(
         cacheNames
           .filter(
@@ -51,7 +87,6 @@ self.addEventListener('activate', (event) => {
           .map((name) => caches.delete(name))
       );
 
-      // Allow the newly activated worker to control open pages.
       await self.clients.claim();
     })()
   );
@@ -64,11 +99,10 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Only handle requests belonging to this website.
+  // Handle this website only.
   if (url.origin !== self.location.origin) return;
 
-  // Never cache API responses, authentication, licences,
-  // account information, credentials or trading commands.
+  // Never intercept sensitive application endpoints.
   if (
     /\/(api|auth|payments?|accounts?|licenses?|licences?|wallet|admin)(\/|$)/i.test(
       url.pathname
@@ -77,7 +111,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Always request the newest application page first.
+  // Application navigation: network first.
   if (request.mode === 'navigate') {
     event.respondWith(
       (async () => {
@@ -88,10 +122,7 @@ self.addEventListener('fetch', (event) => {
 
           if (response.ok) {
             const cache = await caches.open(CACHE_NAME);
-            await cache.put(
-              APP_SHELL_URL,
-              response.clone()
-            );
+            await cache.put(APP_SHELL_URL, response.clone());
           }
 
           return response;
@@ -116,16 +147,18 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Cache frontend assets only. Never cache API data.
+  const isBrandingAsset =
+    BRANDING_ASSETS.includes(url.pathname);
+
   const isFrontendAsset =
     ['script', 'style', 'image', 'font'].includes(
       request.destination
-    ) ||
-    url.pathname === '/manifest.json' ||
-    url.pathname === '/icons/icon.svg';
+    );
 
-  if (!isFrontendAsset) return;
+  if (!isBrandingAsset && !isFrontendAsset) return;
 
+  // Frontend and branding assets: network first.
+  // Cached copies are used only when the network fails.
   event.respondWith(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
