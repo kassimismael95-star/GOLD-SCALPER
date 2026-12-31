@@ -35,20 +35,11 @@ if (
   let updatePromptVisible = false;
   let updateInProgress = false;
 
-  let activeRegistration: ServiceWorkerRegistration | null = null;
-
-  // Remember whether an existing worker was already controlling
-  // this page. Avoid unnecessary reloads on the first installation.
-  let hadController = Boolean(navigator.serviceWorker.controller);
-
   let updatePrompt: HTMLDivElement | null = null;
 
   const removeUpdatePrompt = () => {
-    if (updatePrompt) {
-      updatePrompt.remove();
-      updatePrompt = null;
-    }
-
+    updatePrompt?.remove();
+    updatePrompt = null;
     updatePromptVisible = false;
   };
 
@@ -77,9 +68,9 @@ if (
       justifyContent: 'center',
       padding: '20px',
       paddingBottom: 'max(20px, env(safe-area-inset-bottom))',
-      background: 'rgba(3, 7, 12, 0.68)',
-      backdropFilter: 'blur(7px)',
-      WebkitBackdropFilter: 'blur(7px)',
+      background: 'rgba(3, 7, 12, 0.72)',
+      backdropFilter: 'blur(8px)',
+      WebkitBackdropFilter: 'blur(8px)',
       fontFamily: 'Arial, Helvetica, sans-serif',
     });
 
@@ -166,12 +157,20 @@ if (
       const waitingWorker = registration.waiting;
 
       if (!waitingWorker) {
-        removeUpdatePrompt();
-        void registration.update();
+        updateButton.textContent = 'Checking for update...';
+        updateButton.disabled = true;
+
+        void registration.update().catch((error) => {
+          console.error('Update check failed:', error);
+          updateButton.disabled = false;
+          updateButton.textContent = 'Try Again';
+        });
+
         return;
       }
 
       updateInProgress = true;
+
       updateButton.disabled = true;
       laterButton.disabled = true;
       updateButton.textContent = 'Updating...';
@@ -209,14 +208,10 @@ if (
     }
   };
 
+  // Reload once when the new worker takes control.
   navigator.serviceWorker.addEventListener(
     'controllerchange',
     () => {
-      if (!hadController) {
-        hadController = true;
-        return;
-      }
-
       if (refreshing) return;
 
       refreshing = true;
@@ -231,13 +226,10 @@ if (
         updateViaCache: 'none',
       })
       .then((registration) => {
-        activeRegistration = registration;
-
         console.log(
           'GOLD MOBILE EA service worker registered.'
         );
 
-        // Check for an update that was already waiting.
         checkForWaitingUpdate(registration);
 
         registration.addEventListener(
@@ -262,28 +254,51 @@ if (
           }
         );
 
-        // Check immediately after registration.
-        void registration.update();
+        // Check for a newly deployed version.
+        void registration.update().catch((error) => {
+          console.warn(
+            'Initial update check failed:',
+            error
+          );
+        });
 
-        // Continue checking periodically.
+        // Periodic update checks.
         window.setInterval(() => {
-          void registration.update();
+          void registration.update().catch((error) => {
+            console.warn(
+              'Periodic update check failed:',
+              error
+            );
+          });
+
           checkForWaitingUpdate(registration);
         }, 60 * 60 * 1000);
 
-        // Check again when the user returns to the app.
+        // Check again when the app becomes visible.
         document.addEventListener(
           'visibilitychange',
           () => {
             if (document.visibilityState === 'visible') {
-              void registration.update();
+              void registration.update().catch((error) => {
+                console.warn(
+                  'Visibility update check failed:',
+                  error
+                );
+              });
+
               checkForWaitingUpdate(registration);
             }
           }
         );
 
         window.addEventListener('focus', () => {
-          void registration.update();
+          void registration.update().catch((error) => {
+            console.warn(
+              'Focus update check failed:',
+              error
+            );
+          });
+
           checkForWaitingUpdate(registration);
         });
       })
