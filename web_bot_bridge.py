@@ -705,6 +705,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
                     "user_id": actor, "server": server, "login": login,
                     "password": password, "mode": mode,
                     "live_risk_acknowledged": live_risk_acknowledged,
+                    "label": data.get("label") or "My MT5 Account",
                     "broker": data.get("broker"), "symbol": symbol,
                 },
             )
@@ -713,7 +714,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
                 raise BotBridgeError(502, "BOT did not return an account identifier.")
             account = {
                 "id": account_id,
-                "label": data.get("label") or "Gold Mobile EA",
+                "label": data.get("label") or "My MT5 Account",
                 "login": login,
                 "server": server,
                 "mode": result.get("mode", mode),
@@ -739,6 +740,30 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
     def get_account(account_id):
         def run():
             return _account_shape(call("GET", account_path(account_id)))
+        return respond(run)
+
+    @bp.put("/api/accounts/<account_id>")
+    def update_account(account_id):
+        def run():
+            data = _json_object()
+            actor, role, active = identity()
+            ensure_user(actor, role, active)
+            # GET first enforces tenant ownership before any update is forwarded.
+            call("GET", account_path(account_id))
+            payload = {
+                "user_id": actor,
+                "label": data.get("label"),
+                "login": data.get("login"),
+                "server": data.get("server"),
+                "broker": data.get("broker"),
+                "symbol": data.get("symbol"),
+                "mode": data.get("mode"),
+                "live_risk_acknowledged": data.get("live_risk_acknowledged") is True,
+            }
+            password = data.get("mt5_password") or data.get("password")
+            if password is not None:
+                payload["password"] = password
+            return client.request("PUT", account_path(account_id), actor, role, payload)
         return respond(run)
 
     @bp.put("/api/accounts/<account_id>/credentials")
