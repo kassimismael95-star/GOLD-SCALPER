@@ -487,7 +487,7 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
     if (section === 'search') return <div className="admin-action-grid"><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search customers, IDs or audit actions"/><button className="btn primary" onClick={() => void load('search')}>Search platform</button></div>;
     return <button className="btn outline" disabled={busy} onClick={() => void load(section)}>↻ Refresh live data</button>;
   };
-  if (product === 'select') return <div className="owner-admin-shell owner-admin-shell--selector"><main className="owner-admin-main owner-admin-main--selector" style={{width:'100%',margin:0}}>
+  if (product === 'select') return <div className="owner-admin-shell owner-admin-shell--selector ui-refined"><main className="owner-admin-main owner-admin-main--selector" style={{width:'100%',margin:0}}>
     <header className="owner-admin-topbar"><div><small>PRIVATE ADMINISTRATION / PRODUCT SELECTOR</small><h1>OWNER CONTROL CENTER</h1></div><div className="admin-top-actions"><span className="admin-owner-chip">OWNER ACCESS</span><button className="btn outline" onClick={onClose}><House size={17}/> Back to User Web</button></div></header>
     <div className="owner-admin-content owner-admin-content--selector" style={{maxWidth:1180,margin:'0 auto',width:'100%'}}>
       <div className="admin-section-toolbar"><div><h2>Select a product workspace</h2><p>Each product opens an independent administration area with its own customers, installations, controls and audit trail.</p></div></div>
@@ -503,7 +503,7 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
       <div className="owner-admin-sidebar-bottom" style={{marginTop:18}}><span className="admin-live-dot"/> Authenticated owner session{ownerEmail && <small>{ownerEmail}</small>}<button onClick={onSignOut}>Sign out</button></div>
     </div>
   </main></div>;
-  return <div className="owner-admin-shell owner-admin-shell--workspace">
+  return <div className="owner-admin-shell owner-admin-shell--workspace ui-refined">
     <aside className={`owner-admin-sidebar ${mobileNav ? 'mobile-open' : ''}`}>
       <div className="owner-admin-brand"><span className="owner-admin-mark">{product === 'wix' ? 'WX' : 'GS'}</span><div><b>{product === 'wix' ? 'WIX GOLD SCALPER BOT' : 'GOLD SCALPER AI'}</b><small>{product === 'wix' ? 'WIX COMMAND CENTER' : 'OWNER CONTROL CENTER'}</small></div><button className="admin-mobile-close" onClick={() => setMobileNav(false)}>×</button></div>
       <div className="owner-admin-nav">{['MANAGEMENT','INTELLIGENCE','SYSTEM'].map(group => <div key={group}><div className="admin-nav-label">{group}</div>{visibleNav.filter(item => item.group === group).map(item => <button key={item.id} className={`admin-nav-item ${section === item.id ? 'selected' : ''}`} onClick={() => { setSection(item.id); setMobileNav(false); }}><span>{item.label}</span>{section === item.id && <i/>}</button>)}</div>)}</div>
@@ -1316,7 +1316,7 @@ export default function App() {
     if (checking)
         return <div className="loading-screen"><Loader2 className="spin"/>Loading GOLD MOBILE EA...</div>;
     if (!authenticated)
-        return <div className="app-frame"><Auth initialNotice={authNotice} onAuthed={() => { setAuthNotice(''); initialRoutePendingRef.current = true; setAuthenticated(true); setPage('activation'); }}/></div>;
+        return <div className="app-frame ui-refined"><Auth initialNotice={authNotice} onAuthed={() => { setAuthNotice(''); initialRoutePendingRef.current = true; setAuthenticated(true); setPage('activation'); }}/></div>;
     if (page === 'admin') return <AdminPortal onClose={() => { window.history.pushState({}, '', '/'); setPage('home'); }} onSignOut={() => void doLogout()}/>;
     const telemetry = selected?.telemetry;
     const connected = Boolean(telemetry?.connected_to_broker ?? telemetry?.mt5_connected);
@@ -1337,7 +1337,7 @@ export default function App() {
     <Button busy={busyAction === 'account'} disabled={Boolean(busyAction) || (accountMode === 'live' && !liveRiskAcknowledged)} onClick={() => void createAccount()}>Save MT5 Account</Button>
     <p className="muted small">Your MT5 password is sent to the backend over HTTPS. It must be encrypted and must never be returned to the browser or stored in browser storage.</p>
   </div>;
-    return <div className="app-frame">
+    return <div className="app-frame ui-refined">
     <header className="topbar app-topbar"><div className="brand"><BrandMark /><b>GOLD MOBILE EA</b></div><div className="header-actions"><button className="round-icon" onClick={() => void refresh()} aria-label="Refresh" title="Refresh dashboard" disabled={Boolean(busyAction)}>{busyAction === 'refresh' ? <Loader2 className="spin" size={17}/> : <RotateCcw size={17}/>}</button><span className={`connection-dot ${connected ? 'on' : ''}`} title={connected ? 'MT5 connected' : 'MT5 disconnected'}><Zap size={17}/></span></div></header>
     <main className={`main-content main-content--${page}`} data-current-screen={page}>
       {page === 'activation' && <section className="stack customer-screen customer-screen--activation" aria-labelledby="activation-screen-title">
