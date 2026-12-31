@@ -2,35 +2,126 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
     <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f7fbff"/>
-      <stop offset="100%" stop-color="#dceeff"/>
+      <stop offset="0%" stop-color="#202832"/>
+      <stop offset="55%" stop-color="#10161d"/>
+      <stop offset="100%" stop-color="#080c11"/>
     </linearGradient>
+
     <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ffe6a3"/>
-      <stop offset="50%" stop-color="#d6a437"/>
-      <stop offset="100%" stop-color="#a87518"/>
+      <stop offset="0%" stop-color="#f3e3bd"/>
+      <stop offset="45%" stop-color="#c9a96d"/>
+      <stop offset="100%" stop-color="#80633a"/>
     </linearGradient>
+
+    <linearGradient id="goldBright" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f5e7c7"/>
+      <stop offset="100%" stop-color="#b18b50"/>
+    </linearGradient>
+
+    <linearGradient id="surface" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#303a44"/>
+      <stop offset="100%" stop-color="#141b23"/>
+    </linearGradient>
+
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <clipPath id="clip">
+      <rect x="30" y="30" width="452" height="452" rx="105"/>
+    </clipPath>
   </defs>
 
+  <!-- Premium dark icon body -->
   <rect width="512" height="512" rx="112" fill="url(#background)"/>
-  <rect x="30" y="30" width="452" height="452" rx="88"
-        fill="none" stroke="url(#gold)" stroke-width="18"/>
 
-  <path d="M112 370V285H174V370Z
-           M205 370V225H267V370Z
-           M298 370V155H360V370Z"
-        fill="url(#gold)"/>
+  <g clip-path="url(#clip)">
+    <circle cx="256" cy="205" r="205" fill="#ffffff" opacity=".025"/>
+    <path d="M0 400L512 245V512H0Z" fill="#000000" opacity=".16"/>
+  </g>
 
-  <path d="M105 245L202 176L275 195L398 105"
-        fill="none"
-        stroke="#173f67"
-        stroke-width="23"
-        stroke-linecap="round"
+  <!-- Outer precision frame -->
+  <rect x="27" y="27" width="458" height="458" rx="105"
+        fill="none" stroke="url(#gold)" stroke-width="8"/>
+
+  <rect x="42" y="42" width="428" height="428" rx="91"
+        fill="none" stroke="#ffffff" stroke-opacity=".07" stroke-width="2"/>
+
+  <!-- Central trading intelligence emblem -->
+  <path d="M256 91
+           L393 170
+           L393 328
+           L256 407
+           L119 328
+           L119 170Z"
+        fill="url(#surface)"
+        stroke="#c4a36b"
+        stroke-width="5"
         stroke-linejoin="round"/>
 
-  <circle cx="398" cy="105" r="20" fill="#d6a437"/>
-  <path d="M95 397H417"
-        stroke="#173f67"
-        stroke-width="12"
+  <!-- Inner geometric structure -->
+  <path d="M256 116
+           L369 181
+           L369 317
+           L256 382
+           L143 317
+           L143 181Z"
+        fill="none"
+        stroke="#ffffff"
+        stroke-opacity=".08"
+        stroke-width="2"/>
+
+  <!-- Candlestick structures -->
+  <g stroke="url(#gold)" stroke-width="9" stroke-linecap="round">
+    <path d="M177 258V306"/>
+    <path d="M177 207V233"/>
+    <path d="M256 207V327"/>
+    <path d="M335 164V204"/>
+    <path d="M335 259V294"/>
+  </g>
+
+  <g fill="url(#goldBright)">
+    <rect x="158" y="233" width="38" height="53" rx="7"/>
+    <rect x="237" y="230" width="38" height="75" rx="7"/>
+    <rect x="316" y="204" width="38" height="55" rx="7"/>
+  </g>
+
+  <!-- Automated trading signal -->
+  <path d="M157 225
+           L226 181
+           L270 195
+           L355 135"
+        fill="none"
+        stroke="url(#goldBright)"
+        stroke-width="13"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        filter="url(#glow)"/>
+
+  <!-- Signal endpoint -->
+  <circle cx="355" cy="135" r="20" fill="#c9a96d" opacity=".18"/>
+  <circle cx="355" cy="135" r="10"
+          fill="#f3e3bd"
+          stroke="#a78650"
+          stroke-width="4"/>
+
+  <!-- Precision connection nodes -->
+  <g fill="#e7d3a7">
+    <circle cx="157" cy="225" r="6"/>
+    <circle cx="226" cy="181" r="6"/>
+    <circle cx="270" cy="195" r="6"/>
+  </g>
+
+  <!-- Subtle lower technology detail -->
+  <path d="M190 351H322"
+        stroke="#c5a66d"
+        stroke-opacity=".55"
+        stroke-width="4"
         stroke-linecap="round"/>
+
+  <circle cx="256" cy="351" r="5" fill="#e4d0a3"/>
 </svg>
