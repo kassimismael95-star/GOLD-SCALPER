@@ -487,7 +487,7 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
     if (section === 'search') return <div className="admin-action-grid"><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search customers, IDs or audit actions"/><button className="btn primary" onClick={() => void load('search')}>Search platform</button></div>;
     return <button className="btn outline" disabled={busy} onClick={() => void load(section)}>↻ Refresh live data</button>;
   };
-  if (product === 'select') return <div className="owner-admin-shell"><main className="owner-admin-main owner-admin-main--selector" style={{width:'100%',margin:0}}>
+  if (product === 'select') return <div className="owner-admin-shell owner-admin-shell--selector"><main className="owner-admin-main owner-admin-main--selector" style={{width:'100%',margin:0}}>
     <header className="owner-admin-topbar"><div><small>PRIVATE ADMINISTRATION / PRODUCT SELECTOR</small><h1>OWNER CONTROL CENTER</h1></div><div className="admin-top-actions"><span className="admin-owner-chip">OWNER ACCESS</span><button className="btn outline" onClick={onClose}><House size={17}/> Back to User Web</button></div></header>
     <div className="owner-admin-content owner-admin-content--selector" style={{maxWidth:1180,margin:'0 auto',width:'100%'}}>
       <div className="admin-section-toolbar"><div><h2>Select a product workspace</h2><p>Each product opens an independent administration area with its own customers, installations, controls and audit trail.</p></div></div>
@@ -503,7 +503,7 @@ function AdminPortal({ onClose, onSignOut }: { onClose: () => void; onSignOut: (
       <div className="owner-admin-sidebar-bottom" style={{marginTop:18}}><span className="admin-live-dot"/> Authenticated owner session{ownerEmail && <small>{ownerEmail}</small>}<button onClick={onSignOut}>Sign out</button></div>
     </div>
   </main></div>;
-  return <div className="owner-admin-shell">
+  return <div className="owner-admin-shell owner-admin-shell--workspace">
     <aside className={`owner-admin-sidebar ${mobileNav ? 'mobile-open' : ''}`}>
       <div className="owner-admin-brand"><span className="owner-admin-mark">{product === 'wix' ? 'WX' : 'GS'}</span><div><b>{product === 'wix' ? 'WIX GOLD SCALPER BOT' : 'GOLD SCALPER AI'}</b><small>{product === 'wix' ? 'WIX COMMAND CENTER' : 'OWNER CONTROL CENTER'}</small></div><button className="admin-mobile-close" onClick={() => setMobileNav(false)}>×</button></div>
       <div className="owner-admin-nav">{['MANAGEMENT','INTELLIGENCE','SYSTEM'].map(group => <div key={group}><div className="admin-nav-label">{group}</div>{visibleNav.filter(item => item.group === group).map(item => <button key={item.id} className={`admin-nav-item ${section === item.id ? 'selected' : ''}`} onClick={() => { setSection(item.id); setMobileNav(false); }}><span>{item.label}</span>{section === item.id && <i/>}</button>)}</div>)}</div>
@@ -1343,7 +1343,7 @@ export default function App() {
       {page === 'activation' && <section className="stack customer-screen customer-screen--activation" aria-labelledby="activation-screen-title">
         <div className="page-heading screen-heading"><Plug /><h1 id="activation-screen-title">Account Activation</h1></div>
         {error && <Message text={error}/>}{notice && <Message text={notice} ok={noticeOk}/>}
-        <div className={`panel license-panel ${hasEntitlement ? 'active' : ''}`}>
+        <div className={`panel license-panel ${hasEntitlement ? 'active license-panel--success' : 'license-panel--inactive'}`} data-license-state={hasEntitlement ? 'active' : 'inactive'}>
           <div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h2>{hasEntitlement ? 'License Active' : 'Enter License Key'}</h2><p className="muted">{hasEntitlement ? `Your ${entitlement?.code || 'license'} is active.` : 'Enter a license key to continue.'}</p></div></div>
           {hasEntitlement && <div className="license-meta"><span>STATUS</span><b>ACTIVE</b><span>LICENSE</span><b>{entitlement?.code || 'ACTIVE'}</b><span>EXPIRES</span><b>{formatTime(entitlement?.expires_at)}</b></div>}
           {entitlement?.active && entitlement?.code?.toUpperCase() === 'BOSSMODE01D' && entitlement?.trial_uses_remaining !== undefined && <div className="license-meta"><span>TRIAL USES REMAINING</span><b>{entitlement.trial_uses_remaining}</b></div>}
