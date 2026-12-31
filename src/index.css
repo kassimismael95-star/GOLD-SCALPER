@@ -3614,3 +3614,389 @@ code {
     transition-duration: .01ms !important;
   }
 }
+
+
+/* =====================================================================
+   GOLD MOBILE EA — REFINEMENT PASS 02
+   Visual-only polish layered over the approved dark / gold / green system.
+   Screen order, navigation, content, API contracts and application logic
+   remain unchanged. These rules refine depth, rhythm, focus and hierarchy.
+   ===================================================================== */
+
+:root {
+  --gmea-gold: #d8b66b;
+  --gmea-gold-soft: rgba(216, 182, 107, .14);
+  --gmea-line: rgba(190, 203, 214, .105);
+  --gmea-line-strong: rgba(190, 203, 214, .17);
+  --gmea-shadow: 0 18px 48px rgba(0, 0, 0, .24);
+  --gmea-radius-lg: 17px;
+  --gmea-radius-md: 12px;
+}
+
+/* Quiet ambient depth; no new visual sections or layout containers. */
+.ui-refined {
+  isolation: isolate;
+}
+
+.app-frame.ui-refined {
+  background:
+    radial-gradient(ellipse at 50% -18%, rgba(216, 182, 107, .075), transparent 48%),
+    linear-gradient(180deg, #0b0e12 0%, #090b0e 48%, #080a0d 100%);
+}
+
+.owner-admin-shell.ui-refined {
+  background:
+    radial-gradient(ellipse at 88% 0%, rgba(216, 182, 107, .055), transparent 34%),
+    #090b0e;
+}
+
+/* Shared geometry: a little more deliberate, consistent and premium. */
+.ui-refined .panel,
+.ui-refined .admin-panel,
+.ui-refined .token-panel,
+.ui-refined .subtle-card,
+.ui-refined .metric,
+.ui-refined .admin-kpi {
+  border-color: var(--gmea-line);
+  border-radius: var(--gmea-radius-lg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .13);
+}
+
+.ui-refined .panel,
+.ui-refined .admin-panel,
+.ui-refined .token-panel {
+  position: relative;
+  background-image: linear-gradient(145deg, rgba(255,255,255,.018), transparent 42%);
+}
+
+.ui-refined .panel::before,
+.ui-refined .admin-panel::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto auto 18px;
+  width: 42px;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(216,182,107,.72), transparent);
+  pointer-events: none;
+}
+
+.ui-refined .subtle-card {
+  background: linear-gradient(145deg, rgba(255,255,255,.026), rgba(255,255,255,.008));
+  border-color: rgba(190,203,214,.09);
+}
+
+.ui-refined .panel h2,
+.ui-refined .panel h3,
+.ui-refined .admin-panel h2,
+.ui-refined .admin-panel h3 {
+  letter-spacing: .055em;
+  text-wrap: balance;
+}
+
+.ui-refined .screen-heading,
+.ui-refined .admin-section-toolbar {
+  gap: 14px;
+}
+
+.ui-refined .screen-heading h1,
+.ui-refined .owner-admin-topbar h1 {
+  letter-spacing: -.035em;
+  line-height: 1.12;
+  text-wrap: balance;
+}
+
+.ui-refined .muted,
+.ui-refined .small {
+  line-height: 1.55;
+}
+
+/* Brand details: restrained gold, never a bright or oversized accent. */
+.ui-refined .brand b,
+.ui-refined .owner-admin-brand b {
+  letter-spacing: .105em;
+}
+
+.ui-refined .brand-icon {
+  filter: drop-shadow(0 4px 12px rgba(216,182,107,.13));
+}
+
+.ui-refined .icon-bubble {
+  border: 1px solid rgba(216,182,107,.2);
+  box-shadow: inset 0 1px rgba(255,255,255,.035), 0 5px 14px rgba(0,0,0,.16);
+}
+
+/* Inputs: precise alignment and a clearly visible keyboard focus state. */
+.ui-refined .field {
+  gap: 8px;
+}
+
+.ui-refined .field > span {
+  letter-spacing: .075em;
+  line-height: 1.35;
+}
+
+.ui-refined .field input,
+.ui-refined .field select,
+.ui-refined .field textarea,
+.ui-refined input,
+.ui-refined select,
+.ui-refined textarea {
+  border-color: rgba(190,203,214,.15);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 2px rgba(0,0,0,.18);
+  transition: border-color .16s ease, box-shadow .16s ease, background-color .16s ease;
+}
+
+.ui-refined .field input:focus,
+.ui-refined .field select:focus,
+.ui-refined .field textarea:focus,
+.ui-refined input:focus-visible,
+.ui-refined select:focus-visible,
+.ui-refined textarea:focus-visible {
+  outline: none;
+  border-color: rgba(216,182,107,.68);
+  box-shadow: 0 0 0 3px rgba(216,182,107,.105), inset 0 1px 2px rgba(0,0,0,.16);
+}
+
+.ui-refined input:disabled,
+.ui-refined select:disabled,
+.ui-refined textarea:disabled {
+  opacity: .62;
+  cursor: not-allowed;
+}
+
+/* Buttons: consistent height, weight and restrained interaction feedback. */
+.ui-refined .btn,
+.ui-refined button.btn {
+  min-height: 42px;
+  border-radius: 10px;
+  letter-spacing: .025em;
+  font-weight: 750;
+  box-shadow: 0 5px 14px rgba(0,0,0,.12);
+  transition: transform .16s ease, filter .16s ease, border-color .16s ease, box-shadow .16s ease;
+}
+
+.ui-refined .btn:not(:disabled):hover,
+.ui-refined button.btn:not(:disabled):hover {
+  filter: brightness(1.075);
+  transform: translateY(-1px);
+  box-shadow: 0 8px 18px rgba(0,0,0,.2);
+}
+
+.ui-refined .btn:not(:disabled):active,
+.ui-refined button.btn:not(:disabled):active {
+  transform: translateY(0);
+}
+
+.ui-refined .btn:focus-visible,
+.ui-refined button:focus-visible,
+.ui-refined a:focus-visible,
+.ui-refined summary:focus-visible {
+  outline: 2px solid rgba(216,182,107,.82);
+  outline-offset: 3px;
+}
+
+.ui-refined .btn:disabled,
+.ui-refined button:disabled {
+  cursor: not-allowed;
+  filter: saturate(.65);
+}
+
+/* Status chips remain semantic: green confirmed, amber pending, red error. */
+.ui-refined .pill,
+.ui-refined .status,
+.ui-refined .badge {
+  min-height: 25px;
+  border-radius: 999px;
+  letter-spacing: .045em;
+  font-weight: 800;
+}
+
+.ui-refined .message {
+  border-radius: 12px;
+  padding: 12px 14px;
+  line-height: 1.5;
+  box-shadow: inset 0 1px rgba(255,255,255,.025);
+}
+
+.ui-refined .message.success {
+  border-color: rgba(118,190,145,.36);
+  background: linear-gradient(135deg, rgba(32,78,52,.42), rgba(21,45,31,.6));
+}
+
+.ui-refined .message.error {
+  border-color: rgba(206,112,112,.3);
+  background: linear-gradient(135deg, rgba(91,35,39,.34), rgba(45,22,25,.52));
+}
+
+/* Activated licence stays the strongest success surface in the interface. */
+.ui-refined .license-panel.active,
+.ui-refined .license-panel.active.license-panel--success,
+.ui-refined .license-panel[data-license-state="active"] {
+  border-color: rgba(137,211,164,.62);
+  box-shadow: 0 14px 34px rgba(13,47,29,.25), inset 0 0 0 1px rgba(137,211,164,.08);
+  background-image: linear-gradient(145deg, rgba(75,143,99,.2), rgba(21,46,31,.78));
+}
+
+.ui-refined .license-panel.active .subtle-card {
+  border-color: rgba(137,211,164,.24);
+  background: rgba(8,27,16,.26);
+}
+
+/* Tables and dense admin data: readable rows without visual clutter. */
+.ui-refined table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.ui-refined th {
+  letter-spacing: .065em;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.ui-refined td,
+.ui-refined th {
+  vertical-align: middle;
+}
+
+.ui-refined tbody tr {
+  transition: background-color .14s ease;
+}
+
+.ui-refined tbody tr:hover {
+  background: rgba(216,182,107,.035);
+}
+
+.ui-refined .info-row,
+.ui-refined .row-between {
+  min-width: 0;
+}
+
+.ui-refined .info-row > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Admin navigation: sharper selected state while preserving its order. */
+.ui-refined .owner-admin-sidebar {
+  border-right-color: rgba(190,203,214,.1);
+  background: linear-gradient(180deg, #11161c, #0d1116 72%, #0b0e12);
+}
+
+.ui-refined .owner-admin-nav button,
+.ui-refined .owner-admin-nav a {
+  border-radius: 9px;
+  transition: color .15s ease, background-color .15s ease, border-color .15s ease;
+}
+
+.ui-refined .owner-admin-nav button:hover,
+.ui-refined .owner-admin-nav a:hover {
+  background: rgba(216,182,107,.07);
+}
+
+.ui-refined .owner-admin-nav .active,
+.ui-refined .owner-admin-nav button[aria-current="page"],
+.ui-refined .owner-admin-nav a[aria-current="page"] {
+  border-color: rgba(216,182,107,.2);
+  background: linear-gradient(90deg, rgba(216,182,107,.12), rgba(216,182,107,.035));
+}
+
+.ui-refined .owner-admin-topbar {
+  border-bottom-color: rgba(190,203,214,.1);
+  background: rgba(10,13,17,.82);
+  backdrop-filter: blur(14px);
+}
+
+/* Dashboard metrics: consistent height and legible number hierarchy. */
+.ui-refined .metric,
+.ui-refined .admin-kpi {
+  overflow: hidden;
+  background-image: linear-gradient(145deg, rgba(255,255,255,.025), transparent 60%);
+}
+
+.ui-refined .metric strong,
+.ui-refined .metric b,
+.ui-refined .admin-kpi strong,
+.ui-refined .admin-kpi b {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.025em;
+}
+
+/* Scrollbars are subtle and only affect containers that already scroll. */
+.ui-refined * {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(160,174,187,.28) transparent;
+}
+
+.ui-refined *::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.ui-refined *::-webkit-scrollbar-thumb {
+  border-radius: 99px;
+  background: rgba(160,174,187,.25);
+}
+
+.ui-refined *::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@media (min-width: 1100px) {
+  .ui-refined .main-content {
+    padding-top: 30px;
+    padding-bottom: 42px;
+  }
+
+  .ui-refined .owner-admin-content {
+    padding: 28px 30px 42px;
+  }
+
+  .ui-refined .panel,
+  .ui-refined .admin-panel {
+    padding: 21px;
+  }
+}
+
+@media (max-width: 760px) {
+  .ui-refined .panel,
+  .ui-refined .admin-panel,
+  .ui-refined .token-panel {
+    border-radius: 14px;
+  }
+
+  .ui-refined .btn,
+  .ui-refined button.btn {
+    min-height: 43px;
+  }
+
+  .ui-refined .owner-admin-topbar {
+    backdrop-filter: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .ui-refined .screen-heading h1,
+  .ui-refined .owner-admin-topbar h1 {
+    font-size: clamp(20px, 6vw, 24px);
+  }
+
+  .ui-refined .field input,
+  .ui-refined .field select,
+  .ui-refined .field textarea {
+    min-width: 0;
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-refined .btn,
+  .ui-refined button,
+  .ui-refined input,
+  .ui-refined select,
+  .ui-refined textarea,
+  .ui-refined tbody tr {
+    transition: none !important;
+  }
+}
