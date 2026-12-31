@@ -983,7 +983,20 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
             # or expiration. The BOT generates the secret and owns its lifecycle.
             if set(data) - {"ttl_seconds"}:
                 raise BotBridgeError(400, "Only ttl_seconds may be supplied.")
-            return call("POST", "/api/v1/web/admin/enroll-tokens", {"ttl_seconds": ttl})
+            result = call("POST", "/api/v1/web/admin/enroll-tokens", {"ttl_seconds": ttl})
+            token = result.get("enrollment_token")
+            expires_at = result.get("expires_at")
+            expires_in = result.get("expires_in_seconds")
+            if (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token)
+                    or result.get("single_use") is not True
+                    or isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
+                    or not math.isfinite(float(expires_at))
+                    or not time.time() < float(expires_at) <= time.time() + 3605
+                    or isinstance(expires_in, bool) or not isinstance(expires_in, int)
+                    or not 60 <= expires_in <= 3600):
+                raise BotBridgeError(502, "The BOT returned an invalid owner enrollment authorization.")
+            return {"enrollment_token": token, "expires_at": expires_at,
+                    "expires_in_seconds": expires_in, "single_use": True}
         return respond(run)
 
     return bp
