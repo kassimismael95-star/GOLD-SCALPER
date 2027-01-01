@@ -873,10 +873,6 @@ def read_cloudflare_wave_authority():
         "changed_at": authority.get("changed_at"), "reason": authority.get("reason"),
         "active_web_base_url": web_url, "active_web_service_id": expected_web,
         "active_bot_service_id": expected_bot, "routing_allowed": bool(active),
-        "authority_state": state,
-        "previous_wave": authority.get("previous_wave"),
-        "transition_id": authority.get("transition_id"),
-        "transition_nonce": authority.get("transition_nonce"),
     }
 
 
@@ -1894,67 +1890,6 @@ def _wave_coordinator_try_monthly_return(authority):
     return {"action": "monthly_return_to_wave1", **result}
 
 
-def _wave_coordinator_reconcile_transition(snapshot):
-    """Ask the frozen old BOT for its signed receipt, then commit it at Cloudflare."""
-    from urllib.parse import urlsplit
-    old_wave = snapshot.get("previous_wave")
-    target_wave = snapshot.get("pending_wave")
-    transition_id = snapshot.get("transition_id")
-    nonce = snapshot.get("transition_nonce")
-    epoch = snapshot.get("epoch")
-    if (old_wave not in (1, 2, 3) or target_wave not in (1, 2, 3) or target_wave == old_wave
-            or not isinstance(transition_id, str) or not isinstance(nonce, str)
-            or not isinstance(epoch, int) or epoch < 1):
-        raise WaveAuthorityError("Cloudflare transition tuple is incomplete")
-    # Do not request an attestation from any service other than the allow-listed
-    # BOT paired to the old owner wave.
-    bot = configured_wave_bot_pair(old_wave)
-    body = {"transition_id": transition_id, "transition_nonce": nonce,
-            "old_wave": old_wave, "target_wave": target_wave, "epoch": epoch}
-    raw = json.dumps(body, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
-    path = "/api/v1/web/wave-failover/reconcile"
-    timestamp = str(time.time())
-    actor, role = "render-wave-coordinator", "admin"
-    wave_text, epoch_text = str(old_wave), str(epoch)
-    canonical = "\n".join([timestamp, "POST", path, actor, role,
-                           hashlib.sha256(raw).hexdigest(), wave_text, epoch_text])
-    web_secret = os.environ.get("WEB_SHARED_SECRET", "")
-    if len(web_secret.encode("utf-8")) < 32:
-        raise WaveAuthorityError("WEB_SHARED_SECRET is not configured for signed BOT coordination")
-    signature = hmac.new(web_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
-    bot_req = urllib.request.Request(bot["base_url"] + path, data=raw, method="POST", headers={
-        "Content-Type": "application/json", "Accept": "application/json",
-        "X-Web-Timestamp": timestamp, "X-Web-Signature": signature,
-        "X-Web-Actor": actor, "X-Web-Role": role,
-        "X-GS-Wave-ID": wave_text, "X-GS-Wave-Epoch": epoch_text,
-    })
-    try:
-        with urllib.request.urlopen(bot_req, timeout=20) as response:
-            receipt_response = json.loads(response.read(65537).decode("utf-8"))
-    except Exception as exc:
-        raise WaveAuthorityError("Old-owner BOT reconciliation request failed") from exc
-    if not isinstance(receipt_response, dict) or receipt_response.get("ok") is not True or not isinstance(receipt_response.get("receipt"), dict):
-        raise WaveAuthorityError("Old-owner BOT did not issue a complete reconciliation receipt")
-    authority_url = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "")).strip().rstrip("/")
-    coordinator_secret = os.environ.get("GS_WAVE_COORDINATOR_SECRET", "")
-    parsed = urlsplit(authority_url)
-    if parsed.scheme != "https" or not parsed.hostname or len(coordinator_secret.encode("utf-8")) < 32:
-        raise WaveAuthorityError("Cloudflare reconciliation coordinator configuration is incomplete")
-    commit_body = json.dumps({"receipt": receipt_response["receipt"]}, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    commit_req = urllib.request.Request(authority_url + "/api/v1/authority/reconcile", data=commit_body, method="POST", headers={
-        "Content-Type": "application/json", "Accept": "application/json",
-        "Authorization": "Bearer " + coordinator_secret,
-    })
-    try:
-        with urllib.request.urlopen(commit_req, timeout=12) as response:
-            committed = json.loads(response.read(65537).decode("utf-8"))
-    except Exception as exc:
-        raise WaveAuthorityError("Cloudflare rejected or could not confirm reconciliation commit") from exc
-    if not isinstance(committed, dict) or committed.get("ok") is not True or committed.get("transition") != "COMMITTED":
-        raise WaveAuthorityError("Cloudflare did not confirm failover activation")
-    return committed
-
-
 def _wave_coordinator_cycle(app):
     """Refresh local readiness only; Cloudflare is the sole wave authority.
 
@@ -1968,15 +1903,9 @@ def _wave_coordinator_cycle(app):
         if local_wave in (1, 2, 3):
             _wave_coordinator_refresh_local_readiness(local_wave)
         snapshot = read_cloudflare_wave_authority()
-        if snapshot.get("authority_state") == "TRANSITIONING":
-            result = _wave_coordinator_reconcile_transition(snapshot)
-            _wave_coordinator_record_status(True, "cloudflare_failover_committed",
-                                            action="automatic_failover_committed",
-                                            error=None)
-            return
         _wave_coordinator_record_status(
             True,
-            "cloudflare_authoritative_transition_control_ready",
+            "cloudflare_authoritative_transition_control_pending",
             action="readiness_only_no_legacy_transition",
             error=None,
         )
@@ -2648,6 +2577,9 @@ def create_app():
             # Temporary public access to non-mutating coordinator diagnostics.
             # This endpoint must never expose credentials or allow state changes.
             "/api/wave/coordinator/status",
+            # Read-only, fixed-destination Cloudflare connectivity diagnostic.
+            # It exposes status and safe response metadata only, never secrets.
+            "/api/diagnostics/cloudflare-authority",
             "/api/auth/register",
             "/api/auth/login",
             "/api/auth/verify-email",
@@ -3872,6 +3804,140 @@ def create_app():
             return jsonify({"error": "Owner administrator access is required."}), 403
         return None
 
+
+    @app.get("/api/diagnostics/cloudflare-authority")
+    def diagnostics_cloudflare_authority():
+        """Read-only test of WEB1's outbound connection to its fixed Worker URL.
+
+        This endpoint deliberately does not call the authority bootstrap,
+        transition, reconcile, or freeze APIs. It never sends credentials and
+        never returns configured secrets or the authority signature.
+        """
+        from urllib.parse import urlsplit
+
+        started = time.monotonic()
+        endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "")).strip().rstrip("/")
+        public_key = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "")).strip()
+        result = {
+            "ok": False,
+            "diagnostic": "cloudflare_authority_connectivity",
+            "service": "Gold Scalper WEB",
+            "configuration": {
+                "authority_url_configured": bool(endpoint),
+                "authority_public_key_configured": bool(public_key),
+            },
+            "http_status": None,
+            "response_headers": {},
+            "response": None,
+            "error_type": None,
+            "error": None,
+        }
+
+        if not endpoint or not public_key:
+            result["error_type"] = "ConfigurationError"
+            result["error"] = "GS_WAVE_AUTHORITY_URL or GS_WAVE_AUTHORITY_PUBLIC_KEY is not configured."
+            result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
+            response = jsonify(result)
+            response.headers["Cache-Control"] = "no-store"
+            return response, 200
+
+        parsed = urlsplit(endpoint)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment
+                or parsed.path not in ("", "/")):
+            result["error_type"] = "ConfigurationError"
+            result["error"] = "GS_WAVE_AUTHORITY_URL must be an HTTPS origin without a path, query, or fragment."
+            result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
+            response = jsonify(result)
+            response.headers["Cache-Control"] = "no-store"
+            return response, 200
+
+        url = endpoint + "/api/v1/authority/current"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "Cache-Control": "no-cache",
+                "User-Agent": "GoldScalper-WEB-Authority-Diagnostic/1.0",
+            },
+            method="GET",
+        )
+        safe_header_names = ("content-type", "server", "cf-ray", "cf-cache-status", "date", "retry-after")
+
+        try:
+            with urllib.request.urlopen(req, timeout=12) as upstream:
+                status = int(upstream.status)
+                raw = upstream.read(8193)
+                headers = upstream.headers
+            result["http_status"] = status
+            result["response_headers"] = {
+                name: str(headers.get(name))[:256]
+                for name in safe_header_names if headers.get(name) is not None
+            }
+            if len(raw) > 8192:
+                raw = raw[:8192]
+                result["response_truncated"] = True
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                payload = None
+            if isinstance(payload, dict):
+                authority = payload.get("authority")
+                readiness = payload.get("readiness")
+                result["response"] = {
+                    "ok": payload.get("ok") is True,
+                    "service": str(payload.get("service", ""))[:100] or None,
+                    "schema": payload.get("schema"),
+                    "authority": ({
+                        "state": authority.get("state"),
+                        "active_wave": authority.get("active_wave"),
+                        "epoch": authority.get("epoch"),
+                        "execution_frozen": authority.get("execution_frozen"),
+                        "routing_allowed": authority.get("routing_allowed"),
+                        "reason": str(authority.get("reason", ""))[:300],
+                    } if isinstance(authority, dict) else None),
+                    "readiness": ({
+                        "ready": readiness.get("ready"),
+                        "reason": str(readiness.get("reason", ""))[:300],
+                    } if isinstance(readiness, dict) else None),
+                    "signature_algorithm": payload.get("signature_algorithm"),
+                    "signature_present": isinstance(payload.get("signature"), str),
+                }
+            else:
+                result["response_body_excerpt"] = raw.decode("utf-8", errors="replace")[:2000]
+            result["ok"] = status == 200
+            if status != 200:
+                result["error"] = "Cloudflare returned a non-200 HTTP response."
+        except urllib.error.HTTPError as exc:
+            result["http_status"] = int(exc.code)
+            result["response_headers"] = {
+                name: str(exc.headers.get(name))[:256]
+                for name in safe_header_names if exc.headers and exc.headers.get(name) is not None
+            }
+            try:
+                raw = exc.read(8193)
+            except Exception:
+                raw = b""
+            if len(raw) > 8192:
+                raw = raw[:8192]
+                result["response_truncated"] = True
+            result["response_body_excerpt"] = raw.decode("utf-8", errors="replace")[:2000]
+            result["error_type"] = "HTTPError"
+            result["error"] = "Cloudflare rejected the request with HTTP %s." % int(exc.code)
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            result["error_type"] = type(reason).__name__
+            result["error"] = str(reason)[:500]
+        except Exception as exc:
+            result["error_type"] = type(exc).__name__
+            result["error"] = str(exc)[:500]
+
+        result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response, 200
 
 
 
