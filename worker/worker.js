@@ -1,21 +1,8 @@
 /**
- * Gold Scalper AI — Cloudflare Durable Objects authority
- *
- * Control plane only. Trading requests must never be proxied through this Worker.
- * The Durable Object is the sole owner of wave selection and transition state.
- *
- * TEMPORARY STATIC-ACCOUNT TEST CONFIGURATION.
- * These values are embedded only because this deployment account cannot store
- * Worker secrets. Anyone who can read this source can recover them. Rotate all
- * credentials and move them to protected Worker secrets before production.
+ * Gold Scalper AI — Cloudflare Durable Objects authority.
+ * All authority credentials are supplied as Cloudflare Worker secrets.
+ * Never embed signing or administrative credentials in this source file.
  */
-
-const STATIC_TEST_CREDENTIALS = Object.freeze({
-  AUTHORITY_SIGNING_PRIVATE_KEY: "MC4CAQAwBQYDK2VwBCIEIGUj1ZnvZjmLmxhSiTvrHnLqaesr+SCgxXjCdHb/VqvO",
-  PAIR_HEARTBEAT_SECRET: "wMTKJvl-Ae-1IYWwUE8FKfnnbmxFLrJE5EzrHXFvgadvYh2uQl3F3_UxJItlY46D",
-  AUTHORITY_ADMIN_SECRET: "o9VpX4fKVcgfEUXqcvPbDB_oNE7Wx-biH3xCYt_VK3QL1mw8cIU8rh6XHyFrhXt6",
-  AUTHORITY_COORDINATOR_SECRET: "Wy3wUjYlP96W1RKNyx8q4RoB0gTLXcsU3LlMf0GXMJMuPjQbFlFaib8O0kv0msco",
-});
 
 const API_PREFIX = "/api/v1";
 const AUTHORITY_NAME = "gold-scalper-production";
@@ -161,8 +148,8 @@ export default {
 export class WaveAuthority {
   constructor(state, env) {
     this.state = state;
-    // Explicit environment values override the temporary static test values.
-    this.env = { ...env, ...STATIC_TEST_CREDENTIALS };
+    // Secrets are read only from the protected Worker environment.
+    this.env = env;
     this.mutationQueue = Promise.resolve();
     this.ready = this.state.blockConcurrencyWhile(async () => {
       const current = await this.state.storage.get("authority_state");
@@ -319,8 +306,14 @@ export class WaveAuthority {
       if (!(await this.authorized(request, "AUTHORITY_COORDINATOR_SECRET"))) return fail(401, "COORDINATOR_AUTH_FAILED", "Trusted reconciliation authentication required");
       let body;
       try { body = await readJson(request); } catch (error) { return fail(400, "INVALID_BODY", error.message); }
-      if (body?.old_owner_fenced !== true || body?.outstanding_operations_reconciled !== true)
-        return fail(409, "RECONCILIATION_INCOMPLETE", "Both old-owner fencing and outstanding-operation reconciliation must be confirmed");
+      // Caller-supplied booleans are not evidence. The current BOT contract
+      // does not yet issue verifiable fencing/reconciliation receipts, so do
+      // not commit a handover on assertions alone.
+      if (!body || typeof body.fencing_receipt !== "string" ||
+          typeof body.reconciliation_receipt !== "string" ||
+          body.fencing_receipt.length < 32 || body.reconciliation_receipt.length < 32)
+        return fail(409, "RECONCILIATION_EVIDENCE_REQUIRED", "A verifiable old-owner fencing receipt and outstanding-operation reconciliation receipt are required");
+      return fail(409, "RECONCILIATION_VERIFIER_NOT_CONFIGURED", "Signed BOT receipt verification is not configured; authority remains frozen");
       const state = await this.load();
       if (state.state !== "TRANSITIONING" || !validWave(state.pending_wave)) return fail(409, "NO_PENDING_TRANSITION", "There is no pending transition");
       const readiness = pairReadiness(state, state.pending_wave);
