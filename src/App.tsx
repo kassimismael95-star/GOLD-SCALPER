@@ -170,6 +170,10 @@ function PasswordChangeForm({ onChanged }: {
 function OwnerMfaSetup() {
     const [secret, setSecret] = useState('');
     const [code, setCode] = useState('');
+    const [pinProof, setPinProof] = useState('');
+    const [newPin, setNewPin] = useState('');
+    const [confirmPin, setConfirmPin] = useState('');
+    const [pinConfigured, setPinConfigured] = useState(false);
     const [recovery, setRecovery] = useState<string[]>([]);
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState('');
@@ -177,7 +181,7 @@ function OwnerMfaSetup() {
     useEffect(() => {
         let active = true;
         api<any>('/api/admin/owner/session', 'GET', undefined, true)
-            .then(result => { if (active) setMfaEnabled(result?.mfa_enabled === true); })
+            .then(result => { if (active) { setMfaEnabled(result?.mfa_enabled === true); setPinConfigured(result?.pin_configured === true); } })
             .catch(error => { if (active) setMessage(getError(error)); });
         return () => { active = false; };
     }, []);
@@ -195,7 +199,16 @@ function OwnerMfaSetup() {
         catch (error) { setMessage(getError(error)); }
         finally { setBusy(false); }
     };
-    return <div className="panel stack"><h3>OWNER MULTI-FACTOR AUTHENTICATION</h3><p className="muted small">Protect owner administration with an authenticator app and one-time recovery codes.</p>{mfaEnabled === true ? <div className="subtle-card"><b>Owner MFA is ENABLED.</b><p className="small muted">Owner administration requires an authenticator code or an unused recovery code. This setup panel cannot reset an already-enabled authenticator.</p></div> : mfaEnabled === false ? <button type="button" className="btn outline" disabled={busy} onClick={() => void begin()}>{busy ? 'Please wait…' : 'Set Up Owner MFA'}</button> : <p className="muted small">Checking owner MFA status…</p>}{secret && <div className="subtle-card stack"><b>Authenticator setup key</b><code style={{overflowWrap:'anywhere'}}>{secret}</code><p className="small muted">Add this key manually in Google Authenticator, Microsoft Authenticator, or another TOTP app. Then enter the current 6-digit code below.</p><Field label="AUTHENTICATOR CODE" value={code} onChange={setCode} inputMode="numeric" placeholder="000000"/><button type="button" className="btn primary" disabled={busy} onClick={() => void enable()}>Confirm and Enable MFA</button></div>}{recovery.length > 0 && <div className="subtle-card stack"><b>Save these recovery codes securely</b>{recovery.map(item => <code key={item}>{item}</code>)}</div>}{message && <Message text={message} ok={recovery.length > 0}/>}</div>;
+    const savePin = async () => {
+        if (!/^\d{6}$/.test(pinProof.trim())) { setMessage('Enter the current 6-digit authenticator code to authorize the PIN change.'); return; }
+        if (!/^\d{6}$/.test(newPin)) { setMessage('Choose a PIN containing exactly six digits.'); return; }
+        if (newPin !== confirmPin) { setMessage('The new PIN entries do not match.'); return; }
+        setBusy(true); setMessage('');
+        try { await api<any>('/api/auth/mfa/pin', 'POST', { authenticator_code: pinProof.trim(), pin: newPin }); setPinConfigured(true); setPinProof(''); setNewPin(''); setConfirmPin(''); setMessage('Owner sign-in PIN saved. You can use it in the existing authenticator-code field.'); }
+        catch (error) { setMessage(getError(error)); }
+        finally { setBusy(false); }
+    };
+    return <div className="panel stack"><h3>OWNER MULTI-FACTOR AUTHENTICATION</h3><p className="muted small">Protect owner administration with an authenticator app and one-time recovery codes.</p>{mfaEnabled === true ? <div className="subtle-card"><b>Owner MFA is ENABLED.</b><p className="small muted">Owner administration requires an authenticator code, your configured six-digit PIN, or an unused recovery code.</p></div> : mfaEnabled === false ? <button type="button" className="btn outline" disabled={busy} onClick={() => void begin()}>{busy ? 'Please wait…' : 'Set Up Owner MFA'}</button> : <p className="muted small">Checking owner MFA status…</p>}{secret && <div className="subtle-card stack"><b>Authenticator setup key</b><code style={{overflowWrap:'anywhere'}}>{secret}</code><p className="small muted">Add this key manually in Google Authenticator, Microsoft Authenticator, or another TOTP app. Then enter the current 6-digit code below.</p><Field label="AUTHENTICATOR CODE" value={code} onChange={setCode} inputMode="numeric" placeholder="000000"/><button type="button" className="btn primary" disabled={busy} onClick={() => void enable()}>Confirm and Enable MFA</button></div>}{mfaEnabled === true && <div className="subtle-card stack"><b>{pinConfigured ? 'Change Owner Sign-In PIN' : 'Set Owner Sign-In PIN'}</b><p className="small muted">Verify with a fresh authenticator code, then choose your six-digit PIN. The sign-in screen and its existing authenticator-code field remain unchanged.</p><Field label="CURRENT AUTHENTICATOR CODE" value={pinProof} onChange={setPinProof} inputMode="numeric" placeholder="000000"/><Field label="NEW SIX-DIGIT PIN" value={newPin} onChange={setNewPin} inputMode="numeric" placeholder="000000" secret/><Field label="CONFIRM SIX-DIGIT PIN" value={confirmPin} onChange={setConfirmPin} inputMode="numeric" placeholder="000000" secret/><button type="button" className="btn primary" disabled={busy} onClick={() => void savePin()}>{busy ? 'Please wait…' : pinConfigured ? 'Change PIN' : 'Save PIN'}</button></div>}{recovery.length > 0 && <div className="subtle-card stack"><b>Save these recovery codes securely</b>{recovery.map(item => <code key={item}>{item}</code>)}</div>}{message && <Message text={message} ok={recovery.length > 0 || message.startsWith('Owner sign-in PIN saved')}/>}</div>;
 }
 
 function Auth({ onAuthed, initialNotice = '' }: {
@@ -1211,28 +1224,16 @@ export default function App() {
     const saveCredentials = () => run('credentials', async () => {
         if (!selected)
             throw new Error('Select an MT5 account first.');
-        const login = credentials.login.trim();
-        const server = credentials.server.trim();
-        const symbol = credentials.symbol.trim();
-        const label = credentials.label.trim();
-        if (!label) throw new Error('Enter an account label.');
-        if (!/^\d+$/.test(login)) throw new Error('MT5 login ID must contain numbers only.');
-        if (!server) throw new Error('Enter the broker server.');
-        if (!symbol) throw new Error('Enter the gold symbol.');
-        if (accountMode === 'live' && selected.mode !== 'live' && !liveRiskAcknowledged)
-            throw new Error('Confirm the REAL-account risk warning before changing this account to Live.');
-        const result = await api<any>(`/api/accounts/${encodeURIComponent(String(selected.id))}`, 'PUT', {
-            label, login, server, broker: credentials.broker.trim() || 'Exness', symbol,
-            mode: accountMode,
-            live_risk_acknowledged: accountMode === 'live' && (liveRiskAcknowledged || selected.mode === 'live'),
-            ...(credentials.password ? { mt5_password: credentials.password } : {}),
-        });
-        if (result?.ok !== true || result?.account_updated !== true)
-            throw new Error(result?.message || 'The server did not confirm the account update.');
+        if (!credentials.password)
+            throw new Error('Enter the new MT5 password. The BOT API requires a password for credential updates.');
+        if (credentials.login.trim() !== String(selected.login) || credentials.server.trim() !== selected.server || credentials.symbol.trim() !== selected.symbol)
+            throw new Error('This account cannot be changed to a different login, server, or symbol. Register the correct MT5 account as a new account instead.');
+        const result = await api<any>(`/api/accounts/${encodeURIComponent(String(selected.id))}/credentials`, 'PUT', { mt5_password: credentials.password });
+        if (result?.ok === false)
+            throw new Error(result.message || 'Password update failed.');
         setCredentials(c => ({ ...c, password: '' }));
-        setEditingAccountId(null);
         await loadData();
-        say('Saved MT5 account details were updated successfully.', true);
+        say('MT5 password update was accepted by the server.', true);
     });
     const waitForCommand = async (accountId: string | number, commandId: string) => {
         let latest: any = null;
@@ -1370,7 +1371,7 @@ export default function App() {
           {accounts.length > 0 && <div className="panel stack"><h3>Saved MT5 Accounts</h3><p className="muted small">Swipe an account to reveal Edit, Delete and Cancel. Tap an account to select it.</p>{accounts.map(a => <div key={a.id} className="stack"><button type="button" className={`account-choice ${String(selected?.id) === String(a.id) ? 'selected' : ''} ${a.telemetry?.connected_to_broker ? 'connected' : ''}`} onPointerDown={event => { accountSwipeStartXRef.current = event.clientX; beginAccountHold(a.id); }} onPointerUp={event => { const startX = accountSwipeStartXRef.current; accountSwipeStartXRef.current = null; finishAccountHold(); if (startX !== null) { const dx = event.clientX - startX; if (Math.abs(dx) > 45) setSwipedAccountId(a.id); } }} onPointerLeave={() => { accountSwipeStartXRef.current = null; finishAccountHold(); }} onPointerCancel={() => { accountSwipeStartXRef.current = null; finishAccountHold(); }} onContextMenu={event => { event.preventDefault(); setSwipedAccountId(a.id); }} onClick={() => { if (accountLongPressRef.current) { accountLongPressRef.current = false; return; } if (String(swipedAccountId) === String(a.id)) return; setSelectedId(a.id); setShowCreate(false); setEditingAccountId(null); }}><b>{a.label}</b><span>{a.mode.toUpperCase()} · {a.login}</span></button>{String(swipedAccountId) === String(a.id) && <div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="outline" onClick={() => openAccountEditor(a)}>Edit</Button><Button kind="danger" busy={busyAction === `delete-account-${a.id}`} disabled={Boolean(busyAction)} onClick={() => void deleteSavedAccount(a)}>Delete</Button><Button kind="outline" disabled={Boolean(busyAction)} onClick={() => setSwipedAccountId(null)}>Cancel</Button></div>}</div>)}<Button kind="outline" onClick={() => { const next = !showCreate; setShowCreate(next); setSwipedAccountId(null); if (next) { setSelectedId(null); setEditingAccountId(null); setAccountMode('demo'); setLiveRiskAcknowledged(false); setCredentials(DEFAULT_CREDENTIALS); } }}>{showCreate ? 'Cancel' : 'Add another MT5 account'}</Button></div>}
           {(!selected || showCreate) && renderAccountForm(selected ? 'Add MT5 Account' : 'Connect MT5 Account')}
           {selected && !showCreate && editingAccountId !== selected.id && <div className="panel stack"><h3>Selected MT5 Account</h3><Info label="LOGIN ID" value={selected.login}/><Info label="SERVER" value={selected.server}/><Info label="SYMBOL" value={selected.symbol}/><Info label="MODE" value={selected.mode.toUpperCase()}/><Info label="CONNECTION" value={connected ? 'CONNECTED' : 'WAITING FOR MT5'}/><p className="muted small">Swipe this saved account left and tap Edit to open its details. The currently connected BOT API supports updating the MT5 trading password; changing the account identity (login/server/symbol) requires registering a separate account.</p><Button kind="outline" onClick={() => openAccountEditor(selected)}>Edit saved account</Button></div>}
-          {selected && !showCreate && editingAccountId === selected.id && <div className="panel stack"><h2>Edit Saved MT5 Account</h2><p className="muted small">Edit the saved account details below. The account must be stopped, with no open positions and no active connector lease, before identity changes can be saved. Exness is the supported broker.</p><Field label="ACCOUNT LABEL" value={credentials.label} onChange={v => updateCredential('label', v)} placeholder="My MT5 Account"/><Field label="MT5 LOGIN ID" value={credentials.login} onChange={v => updateCredential('login', v)} inputMode="numeric" placeholder="Enter MT5 login ID"/><Field label="BROKER SERVER" value={credentials.server} onChange={v => updateCredential('server', v)} placeholder="e.g. Exness-MT5Trial"/><Field label="BROKER" value={credentials.broker} onChange={v => updateCredential('broker', v)} placeholder="Exness"/><Field label="GOLD SYMBOL" value={credentials.symbol} onChange={v => updateCredential('symbol', v)} placeholder="XAUUSD"/><label className="field"><span>ACCOUNT TYPE</span><select value={accountMode} onChange={e => { setAccountMode(e.target.value as 'demo' | 'live'); setLiveRiskAcknowledged(false); }}><option value="demo">DEMO</option><option value="live">LIVE</option></select></label>{accountMode === 'live' && selected.mode !== 'live' && <label className="check-row"><input type="checkbox" checked={liveRiskAcknowledged} onChange={e => setLiveRiskAcknowledged(e.target.checked)}/> I understand that LIVE trading risks real funds.</label>}<Field label="NEW MT5 TRADING PASSWORD (OPTIONAL)" value={credentials.password} onChange={v => updateCredential('password', v)} secret placeholder="Leave blank to keep the current password"/><div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="primary" busy={busyAction === 'credentials'} disabled={Boolean(busyAction)} onClick={() => void saveCredentials()}>Save Changes</Button><Button kind="outline" disabled={Boolean(busyAction)} onClick={closeAccountEditor}>Cancel</Button></div></div>}
+          {selected && !showCreate && editingAccountId === selected.id && <div className="panel stack"><h2>Edit Saved MT5 Account</h2><p className="muted small">These fields are loaded from this saved account. The current backend only exposes a confirmed update operation for the MT5 password, so identity fields are shown read-only rather than pretending changes can be saved.</p><Field label="ACCOUNT LABEL" value={credentials.label} onChange={v => updateCredential('label', v)} disabled/><Field label="MT5 LOGIN ID" value={credentials.login} onChange={v => updateCredential('login', v)} inputMode="numeric" disabled/><Field label="BROKER SERVER" value={credentials.server} onChange={v => updateCredential('server', v)} disabled/><Field label="BROKER" value={credentials.broker} onChange={v => updateCredential('broker', v)} disabled/><Field label="GOLD SYMBOL" value={credentials.symbol} onChange={v => updateCredential('symbol', v)} disabled/><Info label="ACCOUNT TYPE" value={selected.mode.toUpperCase()}/><Field label="NEW MT5 TRADING PASSWORD" value={credentials.password} onChange={v => updateCredential('password', v)} secret placeholder="Enter new MT5 trading password"/><div className="row" style={{gap:8,flexWrap:'wrap'}}><Button kind="outline" busy={busyAction === 'credentials'} disabled={Boolean(busyAction) || !credentials.password} onClick={() => void saveCredentials()}>Save New Password</Button><Button kind="outline" disabled={Boolean(busyAction)} onClick={closeAccountEditor}>Cancel</Button></div></div>}
           <Button kind="outline" onClick={() => setPage('home')} icon={<House size={18}/>}>Open Dashboard</Button>
         </>}
       </section>}
