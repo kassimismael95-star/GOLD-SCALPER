@@ -71,7 +71,7 @@ DEFAULT_BOT_API_URLS = (
 # URLs are independently overridable per Render environment without changing
 # the service identity contract.
 WAVE_BOT_SERVICE_IDS = {1: "BOT1", 2: "BOT2", 3: "BOT3"}
-EXPECTED_PAIRED_BOT_VERSION = "5.69.25-MT5-PREFLIGHT-READY"
+EXPECTED_PAIRED_BOT_VERSION = "5.69.22-OWNER-ENROLLMENT-HARDENED"
 WAVE_BOT_DEFAULT_URLS = {
     1: DEFAULT_BOT_API_URLS[0],
     2: DEFAULT_BOT_API_URLS[1],
