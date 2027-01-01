@@ -4,10 +4,13 @@
  * Control plane only. Trading requests must never be proxied through this Worker.
  * The Durable Object is the sole owner of wave selection and transition state.
  *
- * TEMPORARY STATIC-ACCOUNT TEST CONFIGURATION.
- * These values are embedded only because this deployment account cannot store
- * Worker secrets. Anyone who can read this source can recover them. Rotate all
- * credentials and move them to protected Worker secrets before production.
+ * Required Worker secrets (configured later with `wrangler secret put`):
+ *   AUTHORITY_SIGNING_PRIVATE_KEY - base64 PKCS#8 DER Ed25519 private key; Worker-only
+ *   PAIR_HEARTBEAT_SECRET     - random >= 32-byte secret shared by trusted WEB/BOT services
+ *   AUTHORITY_ADMIN_SECRET    - random >= 32-byte secret for administrative controls
+ *   AUTHORITY_COORDINATOR_SECRET - random >= 32-byte secret for trusted reconciliation commits
+ *
+ * Never put secret values in this file, wrangler.jsonc, frontend code, or Git.
  */
 
 const STATIC_TEST_CREDENTIALS = Object.freeze({
@@ -114,6 +117,9 @@ function defaultState() {
     reason: "Awaiting authenticated readiness and explicit bootstrap",
     pairs: {},
     history: [],
+    transition_id: null,
+    transition_nonce: null,
+    consumed_receipts: [],
   };
 }
 
@@ -161,7 +167,9 @@ export default {
 export class WaveAuthority {
   constructor(state, env) {
     this.state = state;
-    // Explicit environment values override the temporary static test values.
+    // Temporary compatibility with the existing static test deployment.
+    // Explicit platform bindings override these values. Move all credentials
+    // to protected Worker secrets and rotate them before production.
     this.env = { ...STATIC_TEST_CREDENTIALS, ...env };
     this.mutationQueue = Promise.resolve();
     this.ready = this.state.blockConcurrencyWhile(async () => {
@@ -216,6 +224,8 @@ export class WaveAuthority {
         routing_allowed: state.routing_allowed && state.state === "ACTIVE" && readiness.ready,
         pending_wave: state.pending_wave,
         previous_wave: state.previous_wave,
+        transition_id: state.transition_id || null,
+        transition_nonce: state.transition_nonce || null,
         changed_at: state.changed_at,
         reason: state.reason,
       },
@@ -306,6 +316,8 @@ export class WaveAuthority {
       state.previous_wave = state.active_wave;
       state.pending_wave = body.target_wave;
       state.epoch += 1;
+      state.transition_id = crypto.randomUUID();
+      state.transition_nonce = encodeBase64(crypto.getRandomValues(new Uint8Array(24)));
       state.state = "TRANSITIONING";
       state.execution_frozen = true;
       state.routing_allowed = false;
@@ -318,25 +330,68 @@ export class WaveAuthority {
     if (path === `${API_PREFIX}/authority/reconcile` && request.method === "POST") {
       if (!(await this.authorized(request, "AUTHORITY_COORDINATOR_SECRET"))) return fail(401, "COORDINATOR_AUTH_FAILED", "Trusted reconciliation authentication required");
       let body;
-      try { body = await readJson(request); } catch (error) { return fail(400, "INVALID_BODY", error.message); }
-      if (body?.old_owner_fenced !== true || body?.outstanding_operations_reconciled !== true)
-        return fail(409, "RECONCILIATION_INCOMPLETE", "Both old-owner fencing and outstanding-operation reconciliation must be confirmed");
+      try { body = await readJson(request, 65_536); } catch (error) { return fail(400, "INVALID_BODY", error.message); }
       const state = await this.load();
-      if (state.state !== "TRANSITIONING" || !validWave(state.pending_wave)) return fail(409, "NO_PENDING_TRANSITION", "There is no pending transition");
-      const readiness = pairReadiness(state, state.pending_wave);
-      if (!readiness.ready) return fail(409, "TARGET_NOT_READY", `Target pair lost readiness: ${readiness.reason}`);
-      const from = state.previous_wave;
-      const to = state.pending_wave;
-      state.active_wave = to;
+      if (state.state !== "TRANSITIONING" || !validWave(state.previous_wave) || !validWave(state.pending_wave))
+        return fail(409, "NO_PENDING_TRANSITION", "There is no complete pending transition to reconcile");
+      const receipt = body?.receipt;
+      const claims = receipt?.claims;
+      const signature = receipt?.signature;
+      if (!claims || typeof claims !== "object" || typeof signature !== "string")
+        return fail(400, "SIGNED_RECEIPT_REQUIRED", "A BOT-signed reconciliation receipt is required");
+      const oldWave = state.previous_wave;
+      const expected = {
+        schema: 1,
+        purpose: "gold-scalper-wave-failover-reconciliation-v1",
+        transition_id: state.transition_id,
+        transition_nonce: state.transition_nonce,
+        old_wave: oldWave,
+        target_wave: state.pending_wave,
+        epoch: state.epoch,
+        bot_service_id: `BOT${oldWave}`,
+      };
+      for (const [key, value] of Object.entries(expected)) {
+        if (claims[key] !== value) return fail(409, "RECEIPT_BINDING_MISMATCH", `Receipt field ${key} does not match the pending transition`);
+      }
+      const issuedAt = Number(claims.issued_at_ms);
+      const now = Date.now();
+      if (!Number.isFinite(issuedAt) || Math.abs(now - issuedAt) > 30_000)
+        return fail(409, "RECEIPT_STALE", "Receipt timestamp is outside the 30-second acceptance window");
+      if (claims.old_owner_fenced !== true || claims.execution_gate_state !== "FENCED")
+        return fail(409, "OLD_OWNER_NOT_FENCED", "BOT has not supplied durable old-owner fencing evidence");
+      if (claims.broker_reconciliation_complete !== true || claims.unknown_operations !== 0 || claims.unresolved_actions !== 0 || claims.unresolved_intents !== 0 || claims.unresolved_commands !== 0)
+        return fail(409, "BROKER_RECONCILIATION_INCOMPLETE", "Broker reconciliation contains unknown or unresolved work");
+      if (!Number.isInteger(claims.checked_accounts) || claims.checked_accounts < 0 || typeof claims.snapshot_digest !== "string" || !/^[a-f0-9]{64}$/.test(claims.snapshot_digest))
+        return fail(400, "RECEIPT_EVIDENCE_INVALID", "Receipt evidence summary is malformed");
+      const publicKeyB64 = this.env[`BOT${oldWave}_AUTHORITY_PUBLIC_KEY`];
+      if (!publicKeyB64) return fail(503, "BOT_PUBLIC_KEY_MISSING", `BOT${oldWave} Ed25519 public key is not configured on the authority Worker`);
+      try {
+        const key = await crypto.subtle.importKey("raw", decodeBase64(publicKeyB64), { name: "Ed25519" }, false, ["verify"]);
+        const signatureBytes = decodeBase64(signature.replace(/^ed25519:/, ""));
+        const wire = new TextEncoder().encode(JSON.stringify(claims));
+        const valid = await crypto.subtle.verify("Ed25519", key, signatureBytes, wire);
+        if (!valid) return fail(401, "RECEIPT_SIGNATURE_INVALID", "BOT reconciliation receipt signature is invalid");
+      } catch (error) {
+        return fail(400, "RECEIPT_SIGNATURE_MALFORMED", "BOT reconciliation receipt signature or public key is malformed");
+      }
+      const receiptId = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(claims) + signature));
+      const receiptIdHex = Array.from(new Uint8Array(receiptId)).map(x => x.toString(16).padStart(2, "0")).join("");
+      if ((state.consumed_receipts || []).includes(receiptIdHex)) return fail(409, "RECEIPT_REPLAYED", "This reconciliation receipt has already been consumed");
+      const readiness = pairReadiness(state, state.pending_wave, now);
+      if (!readiness.ready) return fail(409, "TARGET_NOT_READY", `Replacement pair is no longer ready: ${readiness.reason}`);
+      state.consumed_receipts = [...(state.consumed_receipts || []), receiptIdHex].slice(-100);
+      const old = state.active_wave;
+      state.active_wave = state.pending_wave;
       state.pending_wave = null;
-      state.previous_wave = from;
       state.state = "ACTIVE";
       state.execution_frozen = false;
       state.routing_allowed = true;
-      state.reason = "Transition committed after old-owner fencing and operation reconciliation";
-      state.history.push({ at: new Date().toISOString(), action: "TRANSITION_COMMITTED", from, to, epoch: state.epoch });
+      state.reason = "Automatic failover committed after verified BOT fencing and broker reconciliation receipt";
+      state.history.push({ at: new Date(now).toISOString(), action: "FAILOVER_COMMITTED", from: old, to: state.active_wave, epoch: state.epoch, receipt_id: receiptIdHex, checked_accounts: claims.checked_accounts });
+      state.transition_id = null;
+      state.transition_nonce = null;
       await this.save(state);
-      return json({ ok: true, transition: "COMMITTED", authority: await this.snapshot(state) });
+      return json({ ok: true, transition: "COMMITTED", active_wave: state.active_wave, epoch: state.epoch, receipt_id: receiptIdHex, authority: await this.snapshot(state) });
     }
 
     if (path === `${API_PREFIX}/authority/freeze` && request.method === "POST") {
@@ -376,6 +431,8 @@ export class WaveAuthority {
       const candidates = [1, 2, 3].filter((wave) => wave !== state.previous_wave && pairReadiness(state, wave, now).ready);
       if (candidates.length) {
         state.pending_wave = candidates[0];
+        if (!state.transition_id) state.transition_id = crypto.randomUUID();
+        if (!state.transition_nonce) state.transition_nonce = encodeBase64(crypto.getRandomValues(new Uint8Array(24)));
         state.reason = "A healthy replacement pair became available; awaiting fencing and reconciliation";
         state.history.push({ at: new Date(now).toISOString(), action: "FAILOVER_CANDIDATE_SELECTED", candidate: state.pending_wave, epoch: state.epoch });
         await this.save(state);
@@ -397,6 +454,8 @@ export class WaveAuthority {
         const previous = state.active_wave;
         const candidates = [1, 2, 3].filter((wave) => wave !== previous && pairReadiness(state, wave, now).ready);
         state.epoch += 1;
+        state.transition_id = crypto.randomUUID();
+        state.transition_nonce = encodeBase64(crypto.getRandomValues(new Uint8Array(24)));
         state.previous_wave = previous;
         state.pending_wave = candidates.length ? candidates[0] : null;
         state.state = "TRANSITIONING";
