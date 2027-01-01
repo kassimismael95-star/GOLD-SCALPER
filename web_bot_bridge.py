@@ -152,8 +152,10 @@ class BotBridge:
     def _validate_path(path):
         if not isinstance(path, str):
             raise BotBridgeError(400, "Invalid BOT API path.")
-        if (not path.startswith("/api/v1/web/") or path.startswith("//")
-                or "\\" in path or "#" in path or "?" in path
+        allowed_prefixes = ("/api/v1/web/", "/api/v1/workers/")
+        allowed_exact = {"/api/v1/wave/identity", "/api/v1/engine/config"}
+        if (not (path.startswith(allowed_prefixes) or path in allowed_exact)
+                or path.startswith("//") or "\\" in path or "#" in path or "?" in path
                 or re.search(r"[\x00-\x20\x7f]", path)):
             raise BotBridgeError(400, "Invalid BOT API path.")
         for segment in path.split("/"):
@@ -220,6 +222,14 @@ class BotBridge:
                     or parsed.path not in ("", "/")
                     or (port is not None and not (1 <= port <= 65535))):
                 raise BotBridgeError(503, "The active wave BOT endpoint is invalid.")
+            # The authority resolver may select only a BOT URL already present
+            # in this WEB deployment's configured allow-list. This prevents a
+            # compromised/misconfigured resolver from turning the bridge into
+            # an arbitrary signed-request proxy.
+            normalized = base_url.rstrip("/")
+            configured = {item.rstrip("/") for item in self.base_urls}
+            if normalized not in configured:
+                raise BotBridgeError(503, "The active BOT endpoint is not in this WEB service's configured pairing allow-list.")
             # Exactly one candidate: this resolver is the same configured-wave
             # pairing returned by app.py at /api/wave/current as bot_route.
             # GET retry and mutation retry cannot drift to a different wave or BOT.
@@ -248,7 +258,7 @@ class BotBridge:
             self._unhealthy_until[url] = time.monotonic() + self.cooldown
             self._last_failure[url] = str(reason)[:160]
 
-    def request(self, method, path, actor, role, payload=None, query=None):
+    def request(self, method, path, actor, role, payload=None, query=None, upstream_headers=None):
         method = str(method).upper()
         if method not in ALLOWED_METHODS:
             raise BotBridgeError(405, "Unsupported BOT method.")
@@ -288,6 +298,15 @@ class BotBridge:
             "X-Web-Role": role, "X-Web-Signature": signature,
             "X-GS-Wave-ID": wave_id, "X-GS-Wave-Epoch": wave_epoch,
         }
+        if upstream_headers is not None:
+            if not isinstance(upstream_headers, dict) or set(upstream_headers) - {"Authorization"}:
+                raise BotBridgeError(400, "Unsupported upstream authentication headers.")
+            bearer = upstream_headers.get("Authorization", "")
+            if bearer and (not isinstance(bearer, str) or not bearer.startswith("Bearer ")
+                           or len(bearer) > 8192 or "\r" in bearer or "\n" in bearer):
+                raise BotBridgeError(400, "Invalid worker bearer authentication.")
+            if bearer:
+                headers["Authorization"] = bearer
 
         if self.route_resolver is not None:
             route_info = getattr(self, "_active_route_log", None)
