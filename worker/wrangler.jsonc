@@ -1,0 +1,25 @@
+{
+  "name": "gold-scalper",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-31",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WAVE_AUTHORITY",
+        "class_name": "WaveAuthority"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1-wave-authority-sqlite",
+      "new_sqlite_classes": [
+        "WaveAuthority"
+      ]
+    }
+  ]
+}
