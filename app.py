@@ -810,7 +810,15 @@ def read_cloudflare_wave_authority():
             parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
         raise WaveAuthorityError("Cloudflare wave authority URL is invalid")
     url = endpoint + "/api/v1/authority/current"
-    req = urllib.request.Request(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"}, method="GET")
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "Cache-Control": "no-cache",
+            "User-Agent": "GoldScalper-WEB-Authority-Diagnostic/1.0",
+        },
+        method="GET",
+    )
     try:
         with urllib.request.urlopen(req, timeout=5) as response:
             if response.status != 200:
@@ -1481,7 +1489,8 @@ def _publish_cloudflare_pair_heartbeats(wave_id, web_database_ok, bot_database_o
             base_url + "/api/v1/heartbeat", data=raw, method="POST",
             headers={"Authorization": "Bearer " + secret,
                      "Content-Type": "application/json", "Accept": "application/json",
-                     "Cache-Control": "no-store"},
+                     "Cache-Control": "no-store",
+                     "User-Agent": "GoldScalper-WEB-Authority-Diagnostic/1.0"},
         )
         try:
             with urllib.request.urlopen(req, timeout=5) as response:
