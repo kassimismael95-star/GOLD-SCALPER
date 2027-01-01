@@ -801,8 +801,8 @@ def read_cloudflare_wave_authority():
     GS_WAVE_AUTHORITY_PUBLIC_KEY (base64 DER SubjectPublicKeyInfo).
     """
     from urllib.parse import urlsplit
-    endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "")).strip().rstrip("/")
-    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAGJ8NmLXlqUuxGefxGteRYZ8ncrhaxDsQsUfxMho406Y=")).strip()
+    endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
+    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY=")).strip()
     if not endpoint or not public_key_b64:
         raise WaveAuthorityError("Cloudflare wave authority URL/public key is not configured")
     parsed = urlsplit(endpoint)
@@ -1489,8 +1489,8 @@ def _publish_cloudflare_pair_heartbeats(wave_id, web_database_ok, bot_database_o
     """
     if isinstance(wave_id, bool) or wave_id not in (1, 2, 3):
         raise WaveAuthorityError("Cannot publish heartbeat for an invalid wave")
-    base_url = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "")).strip().rstrip("/")
-    secret = str(os.environ.get("GS_WAVE_HEARTBEAT_SECRET", "")).strip()
+    base_url = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
+    secret = str(os.environ.get("GS_WAVE_HEARTBEAT_SECRET", "VDSwLBRsupGmI39YLaRSLgqUYtPHNVTq-g5W-zj_lN-OYUpxeUDlSJDsfMg7dhf")).strip()
     if not base_url or len(secret.encode("utf-8")) < 32:
         raise WaveAuthorityError("Cloudflare heartbeat URL or private heartbeat secret is not configured")
     from urllib.parse import urlsplit
@@ -3881,8 +3881,8 @@ def create_app():
         from urllib.parse import urlsplit
 
         started = time.monotonic()
-        endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "")).strip().rstrip("/")
-        public_key = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "")).strip()
+        endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
+        public_key = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY=")).strip()
         result = {
             "ok": False,
             "diagnostic": "cloudflare_authority_connectivity",
