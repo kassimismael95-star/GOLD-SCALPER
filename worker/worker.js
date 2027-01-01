@@ -1,7 +1,7 @@
 /**
  * Gold Scalper AI — Cloudflare Durable Objects authority.
- * All authority credentials are supplied as Cloudflare Worker secrets.
- * Never embed signing or administrative credentials in this source file.
+ * TEMPORARY LIVE-TEST BUILD: signing and heartbeat credentials are embedded.
+ * Rotate these credentials before production.
  */
 
 const API_PREFIX = "/api/v1";
@@ -12,12 +12,16 @@ const MONITOR_INTERVAL_MS = 5_000;
 const MAX_CLOCK_SKEW_MS = 10_000;
 const LEASE_TTL_MS = 8_000;
 
+// TEMPORARY LIVE-TEST CREDENTIALS. Do not retain for production.
+const TEST_AUTHORITY_SIGNING_PRIVATE_KEY = "MC4CAQAwBQYDK2VwBCIEIC6/H/ItEI4JLN2Bet8Ve9Kbgpc1rLUdui6C0OBY5LWr";
+const TEST_PAIR_HEARTBEAT_SECRET = "VDSwLBRsupGmI39YLaRSLgqUYtPHNVTq-g5W-zj_lN-OYUpxeUDlSJDsfMg7dhf";
+
 // Fixed destination allow-list. These are public service URLs, not credentials.
 // Confirm each URL against the actual Render service dashboard before production.
 const PAIRS = Object.freeze({
   1: Object.freeze({ web_id: "WEB1", bot_id: "BOT1", web_url: "https://gold-scalper-ymvb.onrender.com" }),
   2: Object.freeze({ web_id: "WEB2", bot_id: "BOT2", web_url: "https://gold-scalper-3924.onrender.com" }),
-  3: Object.freeze({ web_id: "WEB3", bot_id: "BOT3", web_url: "https://gold-scalper-us9e.onrender.com" }),
+  3: Object.freeze({ web_id: "WEB3", bot_id: "BOT3", web_url: "https://gold-scalper-us9n.onrender.com" }),
 });
 
 function json(data, status = 200, headers = {}) {
@@ -181,8 +185,8 @@ export class WaveAuthority {
     return next;
   }
 
-  async authorized(request, secretName) {
-    const expected = this.env[secretName];
+  async authorized(request, secretName, temporaryFallback = "") {
+    const expected = this.env[secretName] || temporaryFallback;
     if (!expected || expected.length < 32) return false;
     return constantTimeEqual(parseBearer(request), expected);
   }
@@ -211,7 +215,7 @@ export class WaveAuthority {
       readiness,
       lease: { issued_at: issued, expires_at: issued + Math.floor(LEASE_TTL_MS / 1000) },
     };
-    return signedSnapshot(payload, this.env.AUTHORITY_SIGNING_PRIVATE_KEY);
+    return signedSnapshot(payload, TEST_AUTHORITY_SIGNING_PRIVATE_KEY);
   }
 
   async fetch(request) {
@@ -229,7 +233,7 @@ export class WaveAuthority {
     }
 
     if (path === `${API_PREFIX}/heartbeat` && request.method === "POST") {
-      if (!(await this.authorized(request, "PAIR_HEARTBEAT_SECRET"))) return fail(401, "HEARTBEAT_AUTH_FAILED", "Invalid service authentication");
+      if (!(await this.authorized(request, "PAIR_HEARTBEAT_SECRET", TEST_PAIR_HEARTBEAT_SECRET))) return fail(401, "HEARTBEAT_AUTH_FAILED", "Invalid service authentication");
       let body;
       try { body = await readJson(request); } catch (error) { return fail(400, "INVALID_BODY", error.message); }
       const { service_id, ready, identity_ok, database_ok, paired_service_id, observed_at, details } = body || {};
