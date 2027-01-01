@@ -849,9 +849,39 @@ def read_cloudflare_wave_authority():
     active_web = payload.get("active_web")
     active_bot = payload.get("active_bot")
     lease = payload.get("lease")
-    if not all(isinstance(x, dict) for x in (authority, active_web, active_bot, lease)):
+    if not isinstance(authority, dict) or not isinstance(lease, dict):
         raise WaveAuthorityError("Cloudflare authority snapshot is incomplete")
+
+    # A signed UNINITIALIZED snapshot legitimately has no selected WEB/BOT.
+    # Preserve that state as blocked instead of misclassifying it as malformed.
     wave, epoch = authority.get("active_wave"), authority.get("epoch")
+    if wave is None:
+        if (authority.get("state") != "UNINITIALIZED"
+                or authority.get("execution_frozen") is not True
+                or authority.get("routing_allowed") is not False
+                or active_web is not None or active_bot is not None
+                or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch != 0):
+            raise WaveAuthorityError("Cloudflare uninitialized authority snapshot is invalid")
+        try:
+            expires_at = int(lease.get("expires_at"))
+            issued_at = int(lease.get("issued_at"))
+        except (TypeError, ValueError):
+            raise WaveAuthorityError("Cloudflare authority lease is invalid")
+        now = int(time.time())
+        if expires_at < now or issued_at > now + 10 or expires_at <= issued_at:
+            raise WaveAuthorityError("Cloudflare authority lease is expired or invalid")
+        return {
+            "active_wave": None, "epoch": 0, "state": "BLOCKED",
+            "selected_provider": "connector", "provider_revision": 1,
+            "execution_frozen": True, "pending_wave": authority.get("pending_wave"),
+            "changed_at": authority.get("changed_at"),
+            "reason": authority.get("reason") or "Authority is awaiting authenticated readiness and explicit bootstrap",
+            "active_web_base_url": None, "active_web_service_id": None,
+            "active_bot_service_id": None, "routing_allowed": False,
+        }
+
+    if not isinstance(active_web, dict) or not isinstance(active_bot, dict):
+        raise WaveAuthorityError("Cloudflare active authority snapshot is incomplete")
     if (isinstance(wave, bool) or wave not in (1, 2, 3) or isinstance(epoch, bool)
             or not isinstance(epoch, int) or epoch < 1):
         raise WaveAuthorityError("Cloudflare authority wave or epoch is invalid")
@@ -2774,12 +2804,13 @@ def create_app():
         try:
             authority = read_cloudflare_wave_authority()
             local_wave = _configured_web_wave()
-            wave_id = int(authority["active_wave"])
-            pair = configured_wave_bot_pair(wave_id)
+            wave_id = authority.get("active_wave")
             active = authority["state"] == "ACTIVE" and authority["routing_allowed"]
+            pair = configured_wave_bot_pair(int(wave_id)) if wave_id in (1, 2, 3) else None
             payload = {
                 "ok": True,
-                "bot_route": {"service_id": pair["service_id"], "base_url": pair["base_url"]},
+                "bot_route": ({"service_id": pair["service_id"], "base_url": pair["base_url"]}
+                              if active and pair else None),
                 "authority": {
                     "active_wave": wave_id, "epoch": int(authority["epoch"]),
                     "state": "ACTIVE" if active else "BLOCKED",
@@ -2796,7 +2827,7 @@ def create_app():
                 "routing_allowed": bool(active),
                 "local_web": {
                     "service_id": _web_service_identity(), "configured_wave": local_wave,
-                    "is_active_wave_instance": local_wave == wave_id,
+                    "is_active_wave_instance": bool(wave_id in (1, 2, 3) and local_wave == wave_id),
                 },
             }
             return _wave_response_headers(jsonify(payload)), 200
