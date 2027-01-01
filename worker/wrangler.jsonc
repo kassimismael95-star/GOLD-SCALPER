@@ -1,4 +1,5 @@
 {
+  "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "gold-scalper",
   "main": "worker.js",
   "compatibility_date": "2026-12-31",
@@ -12,6 +13,11 @@
     "run_worker_first": [
       "/api/v1/*"
     ]
+  },
+  "vars": {
+    "BOT1_AUTHORITY_PUBLIC_KEY": "wkb1dW3EAgF4C5QF2eIBppVf1ZuGA5sp6jVFRDT3yiQ=",
+    "BOT2_AUTHORITY_PUBLIC_KEY": "wkb1dW3EAgF4C5QF2eIBppVf1ZuGA5sp6jVFRDT3yiQ=",
+    "BOT3_AUTHORITY_PUBLIC_KEY": "wkb1dW3EAgF4C5QF2eIBppVf1ZuGA5sp6jVFRDT3yiQ="
   },
   "durable_objects": {
     "bindings": [
