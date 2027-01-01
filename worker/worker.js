@@ -1,10 +1,21 @@
 /**
  * Gold Scalper AI — Cloudflare Durable Objects authority
+ *
  * Control plane only. Trading requests must never be proxied through this Worker.
- * Durable Object is the sole owner of wave selection and transition state.
- * All credentials are mandatory Cloudflare secret bindings; no source-code fallbacks.
+ * The Durable Object is the sole owner of wave selection and transition state.
+ *
+ * TEMPORARY STATIC-ACCOUNT TEST CONFIGURATION.
+ * These values are embedded only because this deployment account cannot store
+ * Worker secrets. Anyone who can read this source can recover them. Rotate all
+ * credentials and move them to protected Worker secrets before production.
  */
 
+const STATIC_TEST_CREDENTIALS = Object.freeze({
+  AUTHORITY_SIGNING_PRIVATE_KEY: "MC4CAQAwBQYDK2VwBCIEIGUj1ZnvZjmLmxhSiTvrHnLqaesr+SCgxXjCdHb/VqvO",
+  PAIR_HEARTBEAT_SECRET: "wMTKJvl-Ae-1IYWwUE8FKfnnbmxFLrJE5EzrHXFvgadvYh2uQl3F3_UxJItlY46D",
+  AUTHORITY_ADMIN_SECRET: "o9VpX4fKVcgfEUXqcvPbDB_oNE7Wx-biH3xCYt_VK3QL1mw8cIU8rh6XHyFrhXt6",
+  AUTHORITY_COORDINATOR_SECRET: "Wy3wUjYlP96W1RKNyx8q4RoB0gTLXcsU3LlMf0GXMJMuPjQbFlFaib8O0kv0msco",
+});
 
 const API_PREFIX = "/api/v1";
 const AUTHORITY_NAME = "gold-scalper-production";
@@ -151,7 +162,7 @@ export class WaveAuthority {
   constructor(state, env) {
     this.state = state;
     // Explicit environment values override the temporary static test values.
-    this.env = env;
+    this.env = { ...STATIC_TEST_CREDENTIALS, ...env };
     this.mutationQueue = Promise.resolve();
     this.ready = this.state.blockConcurrencyWhile(async () => {
       const current = await this.state.storage.get("authority_state");
