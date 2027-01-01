@@ -395,6 +395,7 @@ def _init_db_once():
         con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_mfa_pending_secret_enc TEXT")
         con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_mfa_last_counter BIGINT NOT NULL DEFAULT -1")
         con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_mfa_enabled_at DOUBLE PRECISION")
+        con.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_mfa_pin_hash TEXT")
         con.execute("""
             CREATE TABLE IF NOT EXISTS owner_mfa_recovery_codes (
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -3235,6 +3236,16 @@ def create_app():
                                 (counter, row["id"], counter),
                             )
                             accepted = cur.rowcount == 1
+            # Owner may use a separately configured permanent six-digit PIN in
+            # the existing authenticator-code field. It is stored as a slow
+            # password hash and remains protected by the login rate limiter.
+            if not accepted and re.fullmatch(r"\d{6}", supplied_mfa):
+                pin_hash = row.get("owner_mfa_pin_hash")
+                if pin_hash:
+                    try:
+                        accepted = check_password_hash(pin_hash, supplied_mfa)
+                    except (ValueError, TypeError):
+                        accepted = False
             if not accepted:
                 normalized_recovery = supplied_mfa.upper().replace(" ", "")
                 recovery_hash = token_hash(normalized_recovery)
@@ -3797,13 +3808,14 @@ def create_app():
         if denied:
             return denied
         with db() as con:
-            mfa_row = con.execute("SELECT owner_mfa_enabled,owner_mfa_enabled_at FROM users WHERE id=%s", (str(actor.id),)).fetchone()
+            mfa_row = con.execute("SELECT owner_mfa_enabled,owner_mfa_enabled_at,owner_mfa_pin_hash FROM users WHERE id=%s", (str(actor.id),)).fetchone()
             recovery_row = con.execute("SELECT COUNT(*) AS remaining FROM owner_mfa_recovery_codes WHERE user_id=%s AND used_at IS NULL", (str(actor.id),)).fetchone()
         return jsonify({
             "authorized": True,
             "owner": {"id": str(actor.id), "email": str(actor.email), "role": str(actor.role)},
             "mfa_enabled": bool(mfa_row and mfa_row["owner_mfa_enabled"]),
             "mfa_enabled_at": mfa_row["owner_mfa_enabled_at"] if mfa_row else None,
+            "pin_configured": bool(mfa_row and mfa_row.get("owner_mfa_pin_hash")),
             "recovery_codes_remaining": int(recovery_row["remaining"] or 0) if recovery_row else 0,
             "generated_at": time.time(),
         })
@@ -3872,6 +3884,39 @@ def create_app():
             con.execute("DELETE FROM refresh_tokens WHERE user_id=%s", (str(actor.id),))
             record_owner_audit(con, actor, "owner_mfa_enabled", "owner", str(actor.id), {"recovery_codes_generated": len(recovery_codes)})
         return jsonify({"ok": True, "mfa_enabled": True, "recovery_codes": recovery_codes, "recovery_codes_remaining": len(recovery_codes)})
+
+    @app.post("/api/auth/mfa/pin")
+    def owner_mfa_set_pin():
+        actor, denied = owner_admin_or_response()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        proof = str(data.get("authenticator_code", "")).strip()
+        pin = str(data.get("pin", "")).strip()
+        if not re.fullmatch(r"\d{6}", pin):
+            return jsonify({"error": "Choose a PIN containing exactly six digits."}), 400
+        if not rate_limit("owner-mfa-pin:" + str(actor.id), 5, 900):
+            return jsonify({"error": "Too many PIN setup attempts. Try again later."}), 429
+        with db() as con:
+            row = con.execute(
+                "SELECT owner_mfa_enabled,owner_mfa_secret_enc,owner_mfa_last_counter FROM users WHERE id=%s FOR UPDATE",
+                (str(actor.id),),
+            ).fetchone()
+            if not row or not row["owner_mfa_enabled"] or not row["owner_mfa_secret_enc"]:
+                return jsonify({"error": "Enable authenticator MFA before setting an owner PIN."}), 409
+            try:
+                secret = decrypt_owner_mfa_secret(row["owner_mfa_secret_enc"])
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 500
+            counter = verify_totp(secret, proof)
+            if counter is None or counter <= int(row["owner_mfa_last_counter"] or -1):
+                return jsonify({"error": "Enter a fresh, current authenticator code to set or change the PIN."}), 401
+            con.execute(
+                "UPDATE users SET owner_mfa_pin_hash=%s,owner_mfa_last_counter=%s WHERE id=%s",
+                (generate_password_hash(pin, method="scrypt"), counter, str(actor.id)),
+            )
+            record_owner_audit(con, actor, "owner_mfa_pin_set", "owner", str(actor.id), {"pin_configured": True})
+        return jsonify({"ok": True, "pin_configured": True})
 
     @app.get("/api/admin/owner/overview")
     def owner_admin_overview():
