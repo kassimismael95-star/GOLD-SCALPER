@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import React, { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, Bot, CheckCircle2, Eye, EyeOff, House, KeyRound, Layers, Loader2, LockKeyhole, LogOut, Plug, Power, RotateCcw, Settings, Square, TrendingUp, Wallet, Zap, Monitor, ShieldCheck, } from 'lucide-react';
+import { AlertTriangle, ArrowUp, Bot, CheckCircle2, Eye, EyeOff, House, KeyRound, Layers, Loader2, LockKeyhole, LogOut, Plug, Power, RotateCcw, Settings, Square, TrendingUp, Wallet, Zap, Monitor, ShieldCheck, } from 'lucide-react';
 import { api, ownerAdminApi, clearAuthTokens, logout, restoreSession, saveTokens, getWaveAuthority, type WaveAuthoritySnapshot } from '@/lib/api';
 import './index.css';
 type Page = 'activation' | 'home' | 'settings' | 'admin';
@@ -178,6 +178,8 @@ function OwnerMfaSetup() {
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState('');
     const [mfaEnabled, setMfaEnabled] = useState<boolean | null>(null);
+    const [pinPanelOpen, setPinPanelOpen] = useState(false);
+    const lastTapAt = useRef(0);
     useEffect(() => {
         let active = true;
         api<any>('/api/admin/owner/session', 'GET', undefined, true)
@@ -204,11 +206,47 @@ function OwnerMfaSetup() {
         if (!/^\d{6}$/.test(newPin)) { setMessage('Choose a PIN containing exactly six digits.'); return; }
         if (newPin !== confirmPin) { setMessage('The new PIN entries do not match.'); return; }
         setBusy(true); setMessage('');
-        try { await api<any>('/api/auth/mfa/pin', 'POST', { authenticator_code: pinProof.trim(), pin: newPin }); setPinConfigured(true); setPinProof(''); setNewPin(''); setConfirmPin(''); setMessage('Owner sign-in PIN saved. You can use it in the existing authenticator-code field.'); }
+        try {
+            await api<any>('/api/auth/mfa/pin', 'POST', { authenticator_code: pinProof.trim(), pin: newPin });
+            setPinConfigured(true); setPinProof(''); setNewPin(''); setConfirmPin('');
+            setPinPanelOpen(false);
+            setMessage('Owner sign-in PIN saved. You can use it in the existing authenticator-code field.');
+        }
         catch (error) { setMessage(getError(error)); }
         finally { setBusy(false); }
     };
-    return <div className="panel stack"><h3>OWNER MULTI-FACTOR AUTHENTICATION</h3><p className="muted small">Protect owner administration with an authenticator app and one-time recovery codes.</p>{mfaEnabled === true ? <div className="subtle-card"><b>Owner MFA is ENABLED.</b><p className="small muted">Owner administration requires an authenticator code, your configured six-digit PIN, or an unused recovery code.</p></div> : mfaEnabled === false ? <button type="button" className="btn outline" disabled={busy} onClick={() => void begin()}>{busy ? 'Please wait…' : 'Set Up Owner MFA'}</button> : <p className="muted small">Checking owner MFA status…</p>}{secret && <div className="subtle-card stack"><b>Authenticator setup key</b><code style={{overflowWrap:'anywhere'}}>{secret}</code><p className="small muted">Add this key manually in Google Authenticator, Microsoft Authenticator, or another TOTP app. Then enter the current 6-digit code below.</p><Field label="AUTHENTICATOR CODE" value={code} onChange={setCode} inputMode="numeric" placeholder="000000"/><button type="button" className="btn primary" disabled={busy} onClick={() => void enable()}>Confirm and Enable MFA</button></div>}{mfaEnabled === true && <div className="subtle-card stack"><b>{pinConfigured ? 'Change Owner Sign-In PIN' : 'Set Owner Sign-In PIN'}</b><p className="small muted">Verify with a fresh authenticator code, then choose your six-digit PIN. The sign-in screen and its existing authenticator-code field remain unchanged.</p><Field label="CURRENT AUTHENTICATOR CODE" value={pinProof} onChange={setPinProof} inputMode="numeric" placeholder="000000"/><Field label="NEW SIX-DIGIT PIN" value={newPin} onChange={setNewPin} inputMode="numeric" placeholder="000000" secret/><Field label="CONFIRM SIX-DIGIT PIN" value={confirmPin} onChange={setConfirmPin} inputMode="numeric" placeholder="000000" secret/><button type="button" className="btn primary" disabled={busy} onClick={() => void savePin()}>{busy ? 'Please wait…' : pinConfigured ? 'Change PIN' : 'Save PIN'}</button></div>}{recovery.length > 0 && <div className="subtle-card stack"><b>Save these recovery codes securely</b>{recovery.map(item => <code key={item}>{item}</code>)}</div>}{message && <Message text={message} ok={recovery.length > 0 || message.startsWith('Owner sign-in PIN saved')}/>}</div>;
+    const handleCompactTap = () => {
+        const now = Date.now();
+        if (now - lastTapAt.current < 450) {
+            lastTapAt.current = 0;
+            if (mfaEnabled === true) { setMessage(''); setPinPanelOpen(true); }
+        } else {
+            lastTapAt.current = now;
+        }
+    };
+    return <div className="panel stack">
+        <button type="button" className="btn outline" onClick={handleCompactTap} onDoubleClick={() => { if (mfaEnabled === true) { setMessage(''); setPinPanelOpen(true); } }} aria-expanded={pinPanelOpen} aria-label="Double tap to open Owner MFA settings" style={{display:'flex',alignItems:'center',justifyContent:'space-between',width:'100%',textAlign:'left'}}>
+            <span style={{display:'flex',alignItems:'center',gap:10,fontWeight:850}}><ShieldCheck size={18}/><span>OWNER MFA SETTINGS</span></span>
+            <span className={`pill ${mfaEnabled === true ? 'pill-green' : ''}`}>{mfaEnabled === true ? 'ENABLED' : mfaEnabled === false ? 'NOT ENABLED' : 'CHECKING'}</span>
+        </button>
+        <div className="subtle-card stack">
+            {mfaEnabled === true ? <><b>Owner MFA is ENABLED.</b><p className="small muted" style={{margin:0}}>Double tap Owner MFA settings to manage your six-digit sign-in PIN.</p></> : mfaEnabled === false ? <><p className="small muted" style={{margin:0}}>Protect owner administration with an authenticator app and one-time recovery codes.</p><button type="button" className="btn outline" disabled={busy} onClick={() => void begin()}>{busy ? 'Please wait…' : 'Set Up Owner MFA'}</button></> : <p className="muted small">Checking owner MFA status…</p>}
+        </div>
+        {secret && <div className="subtle-card stack"><b>Authenticator setup key</b><code style={{overflowWrap:'anywhere'}}>{secret}</code><p className="small muted">Add this key manually in Google Authenticator, Microsoft Authenticator, or another TOTP app. Then enter the current 6-digit code below.</p><Field label="AUTHENTICATOR CODE" value={code} onChange={setCode} inputMode="numeric" placeholder="000000"/><button type="button" className="btn primary" disabled={busy} onClick={() => void enable()}>Confirm and Enable MFA</button></div>}
+        {mfaEnabled === true && pinPanelOpen && <div className="subtle-card stack">
+            <div style={{display:'flex',alignItems:'center',gap:10}}>
+                <button type="button" className="btn outline compact" onClick={() => { setPinPanelOpen(false); setMessage(''); }} aria-label="Back to Owner MFA settings" title="Back to Owner MFA settings" style={{minWidth:42,padding:'8px 10px'}}><ArrowUp size={20}/></button>
+                <div><b>Change Owner Sign-In PIN</b><p className="small muted" style={{margin:'3px 0 0'}}>Back to Owner MFA settings</p></div>
+            </div>
+            <p className="small muted">Verify with a fresh authenticator code, then choose your six-digit PIN. The sign-in screen and its existing authenticator-code field remain unchanged.</p>
+            <Field label="CURRENT AUTHENTICATOR CODE" value={pinProof} onChange={setPinProof} inputMode="numeric" placeholder="000000"/>
+            <Field label="NEW SIX-DIGIT PIN" value={newPin} onChange={setNewPin} inputMode="numeric" placeholder="000000" secret/>
+            <Field label="CONFIRM SIX-DIGIT PIN" value={confirmPin} onChange={setConfirmPin} inputMode="numeric" placeholder="000000" secret/>
+            <button type="button" className="btn primary" disabled={busy} onClick={() => void savePin()}>{busy ? 'Please wait…' : pinConfigured ? 'Change PIN' : 'Save PIN'}</button>
+        </div>}
+        {recovery.length > 0 && <div className="subtle-card stack"><b>Save these recovery codes securely</b>{recovery.map(item => <code key={item}>{item}</code>)}</div>}
+        {message && <Message text={message} ok={recovery.length > 0 || message.startsWith('Owner sign-in PIN saved')}/>}
+    </div>;
 }
 
 function Auth({ onAuthed, initialNotice = '' }: {
