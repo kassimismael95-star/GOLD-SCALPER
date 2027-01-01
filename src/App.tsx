@@ -143,6 +143,18 @@ function PasswordChangeForm({ onChanged }: {
     const [confirmPassword, setConfirmPassword] = useState('');
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState('');
+    const [passwordPanelOpen, setPasswordPanelOpen] = useState(false);
+    const lastTapAt = useRef(0);
+    const handleCompactTap = () => {
+        const now = Date.now();
+        if (now - lastTapAt.current < 450) {
+            lastTapAt.current = 0;
+            setMessage('');
+            setPasswordPanelOpen(true);
+        } else {
+            lastTapAt.current = now;
+        }
+    };
     const submit = async (e: FormEvent<HTMLFormElement>) => {
         e.preventDefault();
         setMessage('');
@@ -165,7 +177,25 @@ function PasswordChangeForm({ onChanged }: {
             setBusy(false);
         }
     };
-    return <div className="panel stack"><div className="row"><span className="icon-bubble"><LockKeyhole /></span><div><h3>CHANGE PASSWORD</h3><p className="muted small">Update the password used to sign in to GOLD MOBILE EA.</p></div></div><form onSubmit={submit} className="stack"><Field label="CURRENT PASSWORD" value={currentPassword} onChange={setCurrentPassword} secret autoComplete="current-password"/><Field label="NEW PASSWORD" value={newPassword} onChange={setNewPassword} secret/><Field label="CONFIRM NEW PASSWORD" value={confirmPassword} onChange={setConfirmPassword} secret/>{message && <Message text={message}/>}<button className="btn primary" type="submit" disabled={busy}>{busy && <Loader2 className="spin" size={19}/>}{busy ? 'Changing Password...' : 'Change Password'}</button></form></div>;
+    return <div className="panel stack">
+        <button type="button" className="btn outline" onClick={handleCompactTap} onDoubleClick={() => { setMessage(''); setPasswordPanelOpen(true); }} aria-expanded={passwordPanelOpen} aria-label="Double tap to open Change Password" style={{display:'flex',alignItems:'center',gap:10,width:'100%',textAlign:'left'}}>
+            <span className="icon-bubble"><LockKeyhole /></span>
+            <span style={{display:'flex',flexDirection:'column',alignItems:'flex-start',gap:3}}><b>CHANGE PASSWORD</b><span className="muted small">Update the password used to sign in to GOLD MOBILE EA.</span></span>
+        </button>
+        {passwordPanelOpen && <div className="subtle-card stack">
+            <div style={{display:'flex',alignItems:'center',gap:10}}>
+                <button type="button" className="btn outline compact" onClick={() => { setPasswordPanelOpen(false); setMessage(''); }} aria-label="Back to Change Password" title="Back to Change Password" style={{minWidth:42,padding:'8px 10px'}}><ArrowUp size={20}/></button>
+                <div><b>Change Password</b><p className="small muted" style={{margin:'3px 0 0'}}>Back to Settings</p></div>
+            </div>
+            <form onSubmit={submit} className="stack">
+                <Field label="CURRENT PASSWORD" value={currentPassword} onChange={setCurrentPassword} secret autoComplete="current-password"/>
+                <Field label="NEW PASSWORD" value={newPassword} onChange={setNewPassword} secret/>
+                <Field label="CONFIRM NEW PASSWORD" value={confirmPassword} onChange={setConfirmPassword} secret/>
+                {message && <Message text={message}/>}
+                <button className="btn primary" type="submit" disabled={busy}>{busy && <Loader2 className="spin" size={19}/>}{busy ? 'Changing Password...' : 'Change Password'}</button>
+            </form>
+        </div>}
+    </div>;
 }
 function OwnerMfaSetup() {
     const [secret, setSecret] = useState('');
