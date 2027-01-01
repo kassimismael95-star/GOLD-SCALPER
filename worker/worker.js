@@ -162,7 +162,7 @@ export class WaveAuthority {
   constructor(state, env) {
     this.state = state;
     // Explicit environment values override the temporary static test values.
-    this.env = { ...STATIC_TEST_CREDENTIALS, ...env };
+    this.env = { ...env, ...STATIC_TEST_CREDENTIALS };
     this.mutationQueue = Promise.resolve();
     this.ready = this.state.blockConcurrencyWhile(async () => {
       const current = await this.state.storage.get("authority_state");
