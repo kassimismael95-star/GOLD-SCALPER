@@ -1357,67 +1357,119 @@ def _wave_coordinator_local_wave():
 
 
 def _wave_coordinator_refresh_local_readiness(wave_id):
-    """Refresh only this WEB deployment's exact paired BOT attestation."""
-    if wave_id not in (1, 2, 3) or _wave_coordinator_local_wave() != wave_id:
-        raise WaveAuthorityError("This WEB process cannot attest another wave")
-    service_id = os.environ.get("GS_WEB_SERVICE_ID", "").strip().upper()
-    if not service_id:
-        service_id = f"WEB{wave_id}"
-    if service_id != f"WEB{wave_id}":
-        raise WaveAuthorityError("Local WEB service identity does not match configured wave")
-    pair = configured_wave_bot_pair(wave_id)
-    expected_bot = f"BOT{wave_id}"
-    req = urllib.request.Request(
-        pair["base_url"].rstrip("/") + "/api/v1/wave/identity",
-        headers={"Accept": "application/json", "Cache-Control": "no-cache"},
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=BOT_REQUEST_TIMEOUT_SECONDS) as response:
-            if int(getattr(response, "status", 200)) != 200:
-                raise WaveAuthorityError("Paired BOT readiness probe returned a non-200 status")
-            raw = response.read(65537)
-        if len(raw) > 65536:
-            raise WaveAuthorityError("Paired BOT readiness response exceeded the size limit")
-        payload = json.loads(raw.decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise WaveAuthorityError("Paired BOT is unavailable or returned invalid readiness data") from exc
-    bot_ready = verify_paired_bot_identity_attestation(payload, wave_id)
-    if not bot_ready:
-        raise WaveAuthorityError("Paired BOT identity or database readiness check failed")
-    ttl = payload.get("readiness_ttl_seconds", 45)
-    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
-        ttl = 45
-    ttl = max(10, min(int(ttl), 90))
-    detail = {
-        "web_probe": "identity_and_database",
-        "bot_probe": "identity_and_database",
-        "bot_version": str(payload.get("bot_version") or "")[:80],
-        "bot_readiness_scope": "BOT_API_AND_DATABASE_ONLY",
-    }
-    with db() as con:
-        con.execute(
-            """INSERT INTO gs_wave_readiness
-                   (wave_id, web_service_id, bot_service_id, web_ready, bot_ready,
-                    observed_at, expires_at, web_revision, bot_revision, detail)
-               VALUES (%s, %s, %s, TRUE, TRUE, NOW(),
-                       NOW() + (%s * INTERVAL '1 second'), %s, %s, %s)
-               ON CONFLICT (wave_id) DO UPDATE SET
-                   web_service_id = EXCLUDED.web_service_id,
-                   bot_service_id = EXCLUDED.bot_service_id,
-                   web_ready = TRUE, bot_ready = TRUE, observed_at = NOW(),
-                   expires_at = EXCLUDED.expires_at,
-                   web_revision = EXCLUDED.web_revision,
-                   bot_revision = EXCLUDED.bot_revision, detail = EXCLUDED.detail""",
-            (wave_id, f"WEB{wave_id}", expected_bot, ttl,
-             os.environ.get("RENDER_GIT_COMMIT", "")[:120],
-             str(payload.get("bot_version") or "")[:80],
-             json.dumps(detail, separators=(",", ":"))),
-        )
-    return {"wave_id": wave_id, "web_service_id": f"WEB{wave_id}",
-            "bot_service_id": expected_bot, "web_ready": True, "bot_ready": True,
-            "readiness_ttl_seconds": ttl, "bot_version": detail["bot_version"]}
+    """Refresh this WEB deployment's exact paired BOT attestation.
 
+    Diagnostics deliberately include stage/reason and non-secret identity
+    metadata only. No bridge secret, public key bytes, signature, or headers
+    are written to logs.
+    """
+    logger = logging.getLogger("gold_scalper.wave_readiness")
+    stage = "validate_local_wave"
+    started = time.monotonic()
+    try:
+        if wave_id not in (1, 2, 3) or _wave_coordinator_local_wave() != wave_id:
+            raise WaveAuthorityError("This WEB process cannot attest another wave")
+        service_id = os.environ.get("GS_WEB_SERVICE_ID", "").strip().upper()
+        if not service_id:
+            service_id = f"WEB{wave_id}"
+        if service_id != f"WEB{wave_id}":
+            raise WaveAuthorityError("Local WEB service identity does not match configured wave")
+
+        stage = "validate_bot_configuration"
+        pair = configured_wave_bot_pair(wave_id)
+        expected_bot = f"BOT{wave_id}"
+        from urllib.parse import urlsplit
+        bot_host = urlsplit(pair["base_url"]).hostname or "unknown"
+        req = urllib.request.Request(
+            pair["base_url"].rstrip("/") + "/api/v1/wave/identity",
+            headers={"Accept": "application/json", "Cache-Control": "no-cache"},
+            method="GET",
+        )
+
+        stage = "bot_http_probe"
+        try:
+            with urllib.request.urlopen(req, timeout=BOT_REQUEST_TIMEOUT_SECONDS) as response:
+                status = int(getattr(response, "status", 200))
+                if status != 200:
+                    raise WaveAuthorityError(f"Paired BOT readiness probe returned HTTP {status}")
+                raw = response.read(65537)
+            if len(raw) > 65536:
+                raise WaveAuthorityError("Paired BOT readiness response exceeded the 65536-byte limit")
+            stage = "decode_bot_response"
+            payload = json.loads(raw.decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "WAVE_READINESS_PROBE_FAILED wave=%s stage=%s bot_host=%s cause_type=%s cause=%s elapsed_ms=%s",
+                wave_id, stage, bot_host, type(exc).__name__, str(exc)[:300],
+                int((time.monotonic() - started) * 1000),
+            )
+            raise WaveAuthorityError("Paired BOT is unavailable or returned invalid readiness data") from exc
+
+        stage = "verify_bot_attestation"
+        if not verify_paired_bot_identity_attestation(payload, wave_id):
+            manifest = payload.get("identity_manifest") if isinstance(payload, dict) else None
+            manifest = manifest if isinstance(manifest, dict) else {}
+            logger.warning(
+                "WAVE_READINESS_ATTESTATION_REJECTED wave=%s bot_host=%s flags=%s service_id=%s expected_service_id=%s configured_wave=%s bot_version=%s manifest_service_id=%s manifest_wave=%s manifest_algorithm=%s manifest_schema=%s secret_configured=%s elapsed_ms=%s",
+                wave_id, bot_host,
+                {key: payload.get(key) for key in ("ok", "identity_ok", "database_ready", "ready", "readiness_scope") if isinstance(payload, dict)},
+                str(payload.get("service_id", ""))[:40] if isinstance(payload, dict) else "",
+                str(payload.get("expected_service_id", ""))[:40] if isinstance(payload, dict) else "",
+                payload.get("configured_wave") if isinstance(payload, dict) else None,
+                str(payload.get("bot_version", ""))[:80] if isinstance(payload, dict) else "",
+                str(manifest.get("service_id", ""))[:40], manifest.get("configured_wave"),
+                str(manifest.get("algorithm", ""))[:20], manifest.get("schema"),
+                len(str(CENTRAL_BRIDGE_AUTH_SECRET or "").encode("utf-8")) >= 32,
+                int((time.monotonic() - started) * 1000),
+            )
+            raise WaveAuthorityError("Paired BOT identity or database readiness attestation was rejected")
+
+        stage = "validate_readiness_ttl"
+        ttl = payload.get("readiness_ttl_seconds", 45)
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
+            ttl = 45
+        ttl = max(10, min(int(ttl), 90))
+        detail = {
+            "web_probe": "identity_and_database",
+            "bot_probe": "identity_and_database",
+            "bot_version": str(payload.get("bot_version") or "")[:80],
+            "bot_readiness_scope": "BOT_API_AND_DATABASE_ONLY",
+        }
+
+        stage = "persist_readiness"
+        with db() as con:
+            con.execute(
+                """INSERT INTO gs_wave_readiness
+                       (wave_id, web_service_id, bot_service_id, web_ready, bot_ready,
+                        observed_at, expires_at, web_revision, bot_revision, detail)
+                   VALUES (%s, %s, %s, TRUE, TRUE, NOW(),
+                           NOW() + (%s * INTERVAL '1 second'), %s, %s, %s)
+                   ON CONFLICT (wave_id) DO UPDATE SET
+                       web_service_id = EXCLUDED.web_service_id,
+                       bot_service_id = EXCLUDED.bot_service_id,
+                       web_ready = TRUE, bot_ready = TRUE, observed_at = NOW(),
+                       expires_at = EXCLUDED.expires_at,
+                       web_revision = EXCLUDED.web_revision,
+                       bot_revision = EXCLUDED.bot_revision, detail = EXCLUDED.detail""",
+                (wave_id, f"WEB{wave_id}", expected_bot, ttl,
+                 os.environ.get("RENDER_GIT_COMMIT", "")[:120],
+                 str(payload.get("bot_version") or "")[:80],
+                 json.dumps(detail, separators=(",", ":"))),
+            )
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        logger.info("WAVE_LOCAL_READINESS_REFRESH_SUCCEEDED wave=%s bot_host=%s bot_version=%s ttl_seconds=%s elapsed_ms=%s",
+                    wave_id, bot_host, detail["bot_version"], ttl, elapsed_ms)
+        return {"wave_id": wave_id, "web_service_id": f"WEB{wave_id}",
+                "bot_service_id": expected_bot, "web_ready": True, "bot_ready": True,
+                "readiness_ttl_seconds": ttl, "bot_version": detail["bot_version"]}
+    except Exception as exc:
+        # Preserve the original exception for the worker's structured log.
+        try:
+            exc.wave_readiness_stage = stage
+            exc.wave_readiness_elapsed_ms = int((time.monotonic() - started) * 1000)
+        except Exception:
+            pass
+        raise
 
 def _wave_coordinator_service_ids():
     """Load explicit Render service IDs; infer only this process's own WEB ID."""
@@ -1831,9 +1883,18 @@ def _wave_coordinator_worker_loop(app):
         if local_wave in (1, 2, 3):
             try:
                 _wave_coordinator_refresh_local_readiness(local_wave)
-            except Exception as exc:
-                app.logger.warning("WAVE_LOCAL_READINESS_REFRESH_FAILED wave=%s error_type=%s",
-                                   local_wave, type(exc).__name__)
+            except WaveAuthorityError as exc:
+                cause = exc.__cause__
+                app.logger.warning(
+                    "WAVE_LOCAL_READINESS_REFRESH_FAILED wave=%s stage=%s error_type=%s reason=%s cause_type=%s cause=%s elapsed_ms=%s",
+                    local_wave, getattr(exc, "wave_readiness_stage", "unknown"),
+                    type(exc).__name__, str(exc)[:300],
+                    type(cause).__name__ if cause else "none",
+                    str(cause)[:300] if cause else "none",
+                    getattr(exc, "wave_readiness_elapsed_ms", 0),
+                )
+            except Exception:
+                app.logger.exception("WAVE_LOCAL_READINESS_REFRESH_UNEXPECTED_FAILURE wave=%s", local_wave)
         try:
             _wave_coordinator_cycle(app)
         except Exception:
@@ -3810,6 +3871,9 @@ def create_app():
         with db() as con:
             mfa_row = con.execute("SELECT owner_mfa_enabled,owner_mfa_enabled_at,owner_mfa_pin_hash FROM users WHERE id=%s", (str(actor.id),)).fetchone()
             recovery_row = con.execute("SELECT COUNT(*) AS remaining FROM owner_mfa_recovery_codes WHERE user_id=%s AND used_at IS NULL", (str(actor.id),)).fetchone()
+        app.logger.info("OWNER_MFA_STATUS_READ actor_id=%s mfa_enabled=%s pin_configured=%s",
+                        str(actor.id)[:80], bool(mfa_row and mfa_row["owner_mfa_enabled"]),
+                        bool(mfa_row and mfa_row.get("owner_mfa_pin_hash")))
         return jsonify({
             "authorized": True,
             "owner": {"id": str(actor.id), "email": str(actor.email), "role": str(actor.role)},
@@ -3887,36 +3951,86 @@ def create_app():
 
     @app.post("/api/auth/mfa/pin")
     def owner_mfa_set_pin():
+        started = time.monotonic()
+        stage = "authorize_owner"
         actor, denied = owner_admin_or_response()
         if denied:
+            app.logger.warning("OWNER_MFA_PIN_REJECTED stage=%s status=authorization_denied elapsed_ms=%s",
+                               stage, int((time.monotonic() - started) * 1000))
             return denied
+
         data = request.get_json(silent=True) or {}
         proof = str(data.get("authenticator_code", "")).strip()
         pin = str(data.get("pin", "")).strip()
+        actor_id = str(actor.id)
+        # Never log the PIN or authenticator proof, even on validation failure.
         if not re.fullmatch(r"\d{6}", pin):
+            app.logger.warning("OWNER_MFA_PIN_REJECTED stage=validate_pin status=400 actor_id=%s",
+                               actor_id[:80])
             return jsonify({"error": "Choose a PIN containing exactly six digits."}), 400
-        if not rate_limit("owner-mfa-pin:" + str(actor.id), 5, 900):
-            return jsonify({"error": "Too many PIN setup attempts. Try again later."}), 429
-        with db() as con:
-            row = con.execute(
-                "SELECT owner_mfa_enabled,owner_mfa_secret_enc,owner_mfa_last_counter FROM users WHERE id=%s FOR UPDATE",
-                (str(actor.id),),
-            ).fetchone()
-            if not row or not row["owner_mfa_enabled"] or not row["owner_mfa_secret_enc"]:
-                return jsonify({"error": "Enable authenticator MFA before setting an owner PIN."}), 409
-            try:
-                secret = decrypt_owner_mfa_secret(row["owner_mfa_secret_enc"])
-            except ValueError as exc:
-                return jsonify({"error": str(exc)}), 500
-            counter = verify_totp(secret, proof)
-            if counter is None or counter <= int(row["owner_mfa_last_counter"] or -1):
-                return jsonify({"error": "Enter a fresh, current authenticator code to set or change the PIN."}), 401
-            con.execute(
-                "UPDATE users SET owner_mfa_pin_hash=%s,owner_mfa_last_counter=%s WHERE id=%s",
-                (generate_password_hash(pin, method="scrypt"), counter, str(actor.id)),
-            )
-            record_owner_audit(con, actor, "owner_mfa_pin_set", "owner", str(actor.id), {"pin_configured": True})
-        return jsonify({"ok": True, "pin_configured": True})
+
+        stage = "rate_limit"
+        try:
+            if not rate_limit("owner-mfa-pin:" + actor_id, 5, 900):
+                app.logger.warning("OWNER_MFA_PIN_REJECTED stage=%s status=429 actor_id=%s",
+                                   stage, actor_id[:80])
+                return jsonify({"error": "Too many PIN setup attempts. Try again later."}), 429
+
+            stage = "database_lock_and_verify"
+            with db() as con:
+                # A stuck row lock should produce a controlled response instead
+                # of leaving the browser waiting until its generic request timeout.
+                con.execute("SET LOCAL lock_timeout = '5s'")
+                con.execute("SET LOCAL statement_timeout = '12s'")
+                row = con.execute(
+                    "SELECT owner_mfa_enabled,owner_mfa_secret_enc,owner_mfa_last_counter FROM users WHERE id=%s FOR UPDATE",
+                    (actor_id,),
+                ).fetchone()
+                if not row or not row["owner_mfa_enabled"] or not row["owner_mfa_secret_enc"]:
+                    app.logger.warning("OWNER_MFA_PIN_REJECTED stage=%s status=409 actor_id=%s reason=mfa_not_enabled",
+                                       stage, actor_id[:80])
+                    return jsonify({"error": "Enable authenticator MFA before setting an owner PIN."}), 409
+
+                stage = "decrypt_authenticator_secret"
+                try:
+                    secret = decrypt_owner_mfa_secret(row["owner_mfa_secret_enc"])
+                except ValueError:
+                    app.logger.exception("OWNER_MFA_PIN_FAILED stage=%s actor_id=%s", stage, actor_id[:80])
+                    return jsonify({"error": "The saved authenticator configuration could not be verified. Contact the administrator before retrying."}), 500
+
+                stage = "verify_authenticator_code"
+                counter = verify_totp(secret, proof)
+                if counter is None or counter <= int(row["owner_mfa_last_counter"] or -1):
+                    app.logger.warning("OWNER_MFA_PIN_REJECTED stage=%s status=401 actor_id=%s reason=invalid_or_replayed_code",
+                                       stage, actor_id[:80])
+                    return jsonify({"error": "Enter a fresh, current authenticator code to set or change the PIN."}), 401
+
+                stage = "hash_pin"
+                pin_hash = generate_password_hash(pin, method="scrypt")
+                stage = "persist_pin_and_audit"
+                updated = con.execute(
+                    "UPDATE users SET owner_mfa_pin_hash=%s,owner_mfa_last_counter=%s WHERE id=%s AND owner_mfa_enabled=TRUE",
+                    (pin_hash, counter, actor_id),
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError("Owner PIN update did not affect exactly one enabled owner row")
+                record_owner_audit(con, actor, "owner_mfa_pin_set", "owner", actor_id,
+                                   {"pin_configured": True})
+
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            app.logger.info("OWNER_MFA_PIN_SAVED actor_id=%s elapsed_ms=%s", actor_id[:80], elapsed_ms)
+            return jsonify({"ok": True, "pin_configured": True})
+
+        except (pg_errors.DeadlockDetected, pg_errors.LockNotAvailable, pg_errors.QueryCanceled) as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            app.logger.exception("OWNER_MFA_PIN_DATABASE_WAIT_FAILED stage=%s actor_id=%s elapsed_ms=%s sqlstate=%s",
+                                 stage, actor_id[:80], elapsed_ms, getattr(exc, "sqlstate", None))
+            return jsonify({"error": "The Owner security record is busy. No success was confirmed; check Owner MFA status before trying again."}), 503
+        except Exception as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            app.logger.exception("OWNER_MFA_PIN_FAILED stage=%s actor_id=%s elapsed_ms=%s error_type=%s",
+                                 stage, actor_id[:80], elapsed_ms, type(exc).__name__)
+            return jsonify({"error": "Owner PIN setup could not be confirmed. Check Owner MFA status before retrying."}), 500
 
     @app.get("/api/admin/owner/overview")
     def owner_admin_overview():
