@@ -190,12 +190,12 @@ class BotBridge:
             raise BotBridgeError(502, "BOT returned an unexpected response.")
         return result
 
-    def _ordered_urls(self):
+    def _ordered_urls(self, path):
         if self.route_resolver is None:
             raise BotBridgeError(503, "Shared wave authority is required; BOT routing is blocked.")
         if self.route_resolver is not None:
             try:
-                route = self.route_resolver()
+                route = self.route_resolver(path)
             except BotBridgeError:
                 raise
             except Exception as exc:
@@ -207,9 +207,10 @@ class BotBridge:
             state = route.get("state")
             service_id = route.get("service_id")
             base_url = route.get("base_url")
+            control_plane = state == "CONTROL_PLANE" and self._is_control_plane_path(path) and epoch == 0
             if (isinstance(wave, bool) or wave not in (1, 2, 3)
                     or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
-                    or state != "ACTIVE" or service_id != "BOT%d" % wave
+                    or (state != "ACTIVE" and not control_plane) or service_id != "BOT%d" % wave
                     or not isinstance(base_url, str) or not base_url):
                 raise BotBridgeError(503, "Shared wave authority is blocked or has an invalid BOT pairing.")
             try:
@@ -248,6 +249,26 @@ class BotBridge:
             self._probe_cursor = (self._probe_cursor + 1) % len(self.base_urls)
             return self.base_urls[start:] + self.base_urls[:start]
 
+    @staticmethod
+    def _is_control_plane_path(path):
+        """Narrow allow-list for non-execution requests permitted before bootstrap."""
+        if not isinstance(path, str):
+            return False
+        exact = {
+            "/api/v1/web/users/sync", "/api/v1/web/accounts",
+            "/api/v1/web/admin/accounts", "/api/v1/web/admin/workers",
+            "/api/v1/web/admin/connectors", "/api/v1/web/admin/audit",
+            "/api/v1/web/admin/entitlements",
+        }
+        if path in exact:
+            return True
+        patterns = (
+            r"/api/v1/web/users/[A-Za-z0-9_.:@+-]{1,200}/licence/activate",
+            r"/api/v1/web/users/[A-Za-z0-9_.:@+-]{1,200}/accounts",
+            r"/api/v1/web/users/[A-Za-z0-9_.:@+-]{1,200}/entitlement",
+        )
+        return any(re.fullmatch(pattern, path) for pattern in patterns)
+
     def _mark_healthy(self, url):
         with self._lock:
             self._unhealthy_until.pop(url, None)
@@ -282,7 +303,7 @@ class BotBridge:
         if len(raw) > MAX_REQUEST_BYTES:
             raise BotBridgeError(413, "Request payload is too large.")
 
-        urls = self._ordered_urls()
+        urls = self._ordered_urls(path)
         route_identity = getattr(self, "_active_route_identity", None)
         if not route_identity or len(route_identity) != 2:
             raise BotBridgeError(503, "Shared wave authority identity is unavailable; BOT routing is blocked.")
