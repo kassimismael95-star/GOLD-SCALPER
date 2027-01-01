@@ -802,7 +802,7 @@ def read_cloudflare_wave_authority():
     """
     from urllib.parse import urlsplit
     endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "")).strip().rstrip("/")
-    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "")).strip()
+    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAGJ8NmLXlqUuxGefxGteRYZ8ncrhaxDsQsUfxMho406Y=")).strip()
     if not endpoint or not public_key_b64:
         raise WaveAuthorityError("Cloudflare wave authority URL/public key is not configured")
     parsed = urlsplit(endpoint)
@@ -1460,7 +1460,7 @@ def _publish_cloudflare_pair_heartbeats(wave_id, web_database_ok, bot_database_o
     if isinstance(wave_id, bool) or wave_id not in (1, 2, 3):
         raise WaveAuthorityError("Cannot publish heartbeat for an invalid wave")
     base_url = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "")).strip().rstrip("/")
-    secret = str(os.environ.get("GS_PAIR_HEARTBEAT_SECRET", "")).strip()
+    secret = str(os.environ.get("GS_PAIR_HEARTBEAT_SECRET", "wMTKJvl-Ae-1IYWwUE8FKfnnbmxFLrJE5EzrHXFvgadvYh2uQl3F3_UxJItlY46D")).strip()
     if not base_url or len(secret.encode("utf-8")) < 32:
         raise WaveAuthorityError("Cloudflare heartbeat URL or private heartbeat secret is not configured")
     from urllib.parse import urlsplit
