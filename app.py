@@ -802,7 +802,7 @@ def read_cloudflare_wave_authority():
     """
     from urllib.parse import urlsplit
     endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "")).strip().rstrip("/")
-    public_key_b64 = "MCowBQYDK2VwAyEAGJ8NmLXlqUuxGefxGteRYZ8ncrhaxDsQsUfxMho406Y=".strip()
+    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAGJ8NmLXlqUuxGefxGteRYZ8ncrhaxDsQsUfxMho406Y=")).strip()
     if not endpoint or not public_key_b64:
         raise WaveAuthorityError("Cloudflare wave authority URL/public key is not configured")
     parsed = urlsplit(endpoint)
@@ -3744,23 +3744,48 @@ def create_app():
     # Resolve every BOT request from the single shared Neon wave authority.
     # There is deliberately no cross-wave fallback: if authority is blocked,
     # missing, or invalid, BOT traffic fails closed.
-    def resolve_active_bot_route():
+    def resolve_active_bot_route(path=None):
         authority = read_cloudflare_wave_authority()
         local_wave = _configured_web_wave()
-        wave_id = authority.get("active_wave")
-        if authority.get("state") != "ACTIVE" or not authority.get("routing_allowed"):
-            raise WaveAuthorityError("BOT routing is blocked by Cloudflare wave authority")
-        if local_wave != wave_id:
-            raise WaveAuthorityError("This WEB instance is not the active WEB/BOT pair")
+        if local_wave not in (1, 2, 3):
+            raise WaveAuthorityError("This WEB service has no valid fixed wave identity")
         pair = configured_wave_bot_pair(local_wave)
         expected_service_id = WAVE_BOT_SERVICE_IDS.get(local_wave)
-        if pair.get("service_id") != expected_service_id or authority.get("active_bot_service_id") != expected_service_id:
+        if pair.get("service_id") != expected_service_id:
+            raise WaveAuthorityError("Configured WEB/BOT pairing is invalid")
+
+        # Only a very small set of account/licence provisioning operations may
+        # reach this WEB's fixed BOT before bootstrap. They carry signed WEB
+        # authentication and epoch 0; this never enables execution routing.
+        control_plane_exact = {
+            "/api/v1/web/users/sync", "/api/v1/web/accounts",
+            "/api/v1/web/admin/accounts", "/api/v1/web/admin/workers",
+            "/api/v1/web/admin/connectors", "/api/v1/web/admin/audit",
+            "/api/v1/web/admin/entitlements",
+        }
+        control_plane_patterns = (
+            r"/api/v1/web/users/[A-Za-z0-9_.:@+-]{1,200}/licence/activate",
+            r"/api/v1/web/users/[A-Za-z0-9_.:@+-]{1,200}/accounts",
+            r"/api/v1/web/users/[A-Za-z0-9_.:@+-]{1,200}/entitlement",
+        )
+        control_plane = path in control_plane_exact or bool(
+            isinstance(path, str) and any(re.fullmatch(pattern, path) for pattern in control_plane_patterns)
+        )
+        if authority.get("state") != "ACTIVE" or not authority.get("routing_allowed"):
+            if not control_plane or authority.get("active_wave") is not None:
+                raise WaveAuthorityError("BOT execution routing is blocked by Cloudflare wave authority")
+            return {
+                "active_wave": local_wave, "epoch": 0, "state": "CONTROL_PLANE",
+                "service_id": pair.get("service_id"), "base_url": pair.get("base_url"),
+            }
+        wave_id = authority.get("active_wave")
+        if local_wave != wave_id:
+            raise WaveAuthorityError("This WEB instance is not the active WEB/BOT pair")
+        if authority.get("active_bot_service_id") != expected_service_id:
             raise WaveAuthorityError("Active WEB/BOT service identity does not match its pairing")
         return {
-            "active_wave": wave_id,
-            "epoch": authority.get("epoch"),
-            "state": authority.get("state"),
-            "service_id": pair.get("service_id"),
+            "active_wave": wave_id, "epoch": authority.get("epoch"),
+            "state": authority.get("state"), "service_id": pair.get("service_id"),
             "base_url": pair.get("base_url"),
         }
 
