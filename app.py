@@ -1490,7 +1490,7 @@ def _publish_cloudflare_pair_heartbeats(wave_id, web_database_ok, bot_database_o
     if isinstance(wave_id, bool) or wave_id not in (1, 2, 3):
         raise WaveAuthorityError("Cannot publish heartbeat for an invalid wave")
     base_url = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "")).strip().rstrip("/")
-    secret = "wMTKJvl-Ae-1IYWwUE8FKfnnbmxFLrJE5EzrHXFvgadvYh2uQl3F3_UxJItlY46D".strip()
+    secret = str(os.environ.get("GS_WAVE_HEARTBEAT_SECRET", "")).strip()
     if not base_url or len(secret.encode("utf-8")) < 32:
         raise WaveAuthorityError("Cloudflare heartbeat URL or private heartbeat secret is not configured")
     from urllib.parse import urlsplit
