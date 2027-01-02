@@ -842,7 +842,7 @@ def read_cloudflare_wave_authority():
         public_der = base64.b64decode(public_key_b64, validate=True)
         signature = base64.b64decode(signature_b64, validate=True)
         public_key = serialization.load_der_public_key(public_der)
-        public_key.verify(signature, json.dumps(signed, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        public_key.verify(signature, json.dumps(signed, sort_keys=False, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     except Exception as exc:
         raise WaveAuthorityError("Cloudflare authority signature verification failed") from exc
     authority = payload.get("authority")
@@ -4011,7 +4011,28 @@ def create_app():
                 payload = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 payload = None
+            signature_verified = False
+            signature_error = None
             if isinstance(payload, dict):
+                try:
+                    signature_text = payload.get("signature")
+                    if payload.get("signature_algorithm") != "Ed25519" or not isinstance(signature_text, str):
+                        raise ValueError("Cloudflare authority signature is missing or unsupported")
+                    signed_payload = dict(payload)
+                    signed_payload.pop("signature", None)
+                    public_der = base64.b64decode(public_key, validate=True)
+                    signature_bytes = base64.b64decode(signature_text, validate=True)
+                    verify_key = serialization.load_der_public_key(public_der)
+                    verify_key.verify(
+                        signature_bytes,
+                        json.dumps(signed_payload, sort_keys=False, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+                    )
+                    signature_verified = True
+                except Exception as verify_exc:
+                    signature_error = type(verify_exc).__name__
+                result["signature_verified"] = signature_verified
+                if signature_error:
+                    result["signature_error_type"] = signature_error
                 authority = payload.get("authority")
                 readiness = payload.get("readiness")
                 result["response"] = {
@@ -4035,9 +4056,12 @@ def create_app():
                 }
             else:
                 result["response_body_excerpt"] = raw.decode("utf-8", errors="replace")[:2000]
-            result["ok"] = status == 200
+            result["ok"] = status == 200 and signature_verified
             if status != 200:
                 result["error"] = "Cloudflare returned a non-200 HTTP response."
+            elif not signature_verified:
+                result["error_type"] = "SignatureVerificationError"
+                result["error"] = "Cloudflare returned HTTP 200, but its Ed25519 authority signature did not verify."
         except urllib.error.HTTPError as exc:
             result["http_status"] = int(exc.code)
             result["response_headers"] = {
