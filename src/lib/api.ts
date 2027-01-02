@@ -53,7 +53,7 @@ type RefreshResult = 'refreshed' | 'invalid' | 'unavailable';
 const DEFAULT_WEB_API_URLS = [
   'https://gold-scalper-ymvb.onrender.com',
   'https://gold-scalper-3924.onrender.com',
-  'https://gold-scalper-us9n.onrender.com',
+  'https://gold-scalper-us9e.onrender.com',
 ];
 
 function normalizeApiBase(value: string): string | null {
@@ -81,13 +81,11 @@ const API_BASE_URLS = [
   DEFAULT_WEB_API_URLS[2],
 ].map((url) => url.replace(/\/+$/, ''));
 
-/** Snapshot returned by the Cloudflare-authoritative WEB compatibility endpoint. */
+/** Snapshot returned by the shared Neon-backed wave authority. */
 export interface WaveAuthoritySnapshot {
   active_wave: 1 | 2 | 3;
   epoch: number;
   state: 'ACTIVE' | 'BLOCKED';
-  execution_frozen: boolean;
-  freeze_reason: string | null;
   selected_provider: 'connector';
   provider_revision: number;
   pending_wave: number | null;
@@ -124,18 +122,14 @@ function parseWaveAuthority(payload: unknown): WaveAuthoritySnapshot | null {
   const wave = value.active_wave;
   const epoch = value.epoch;
   const state = value.state;
-  const executionFrozen = value.execution_frozen;
   const selectedProvider = value.selected_provider;
   const providerRevision = value.provider_revision;
   if ((wave !== 1 && wave !== 2 && wave !== 3) ||
       typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0 ||
       (state !== 'ACTIVE' && state !== 'BLOCKED') ||
-      typeof executionFrozen !== 'boolean' ||
-      executionFrozen !== (state !== 'ACTIVE') ||
       selectedProvider !== 'connector' ||
       typeof providerRevision !== 'number' || !Number.isSafeInteger(providerRevision) || providerRevision < 1 ||
       typeof root.routing_allowed !== 'boolean' ||
-      root.routing_allowed !== (state === 'ACTIVE') ||
       typeof bot.service_id !== 'string' || bot.service_id !== `BOT${wave}` ||
       typeof bot.base_url !== 'string' || normalizeApiBase(bot.base_url) !== bot.base_url.replace(/\/+$/, '') ||
       typeof local.service_id !== 'string') return null;
@@ -143,8 +137,6 @@ function parseWaveAuthority(payload: unknown): WaveAuthoritySnapshot | null {
     active_wave: wave,
     epoch,
     state,
-    execution_frozen: executionFrozen,
-    freeze_reason: typeof value.freeze_reason === 'string' ? value.freeze_reason : null,
     selected_provider: selectedProvider,
     provider_revision: providerRevision,
     pending_wave: typeof value.pending_wave === 'number' ? value.pending_wave : null,
