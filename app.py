@@ -802,7 +802,7 @@ def read_cloudflare_wave_authority():
     """
     from urllib.parse import urlsplit
     endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY=")).strip()
+    public_key_b64 = "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY="  # TEMP LIVE TEST: must match worker.js signing key
     if not endpoint or not public_key_b64:
         raise WaveAuthorityError("Cloudflare wave authority URL/public key is not configured")
     parsed = urlsplit(endpoint)
@@ -1490,7 +1490,7 @@ def _publish_cloudflare_pair_heartbeats(wave_id, web_database_ok, bot_database_o
     if isinstance(wave_id, bool) or wave_id not in (1, 2, 3):
         raise WaveAuthorityError("Cannot publish heartbeat for an invalid wave")
     base_url = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-    secret = str(os.environ.get("GS_WAVE_HEARTBEAT_SECRET", "VDSwLBRsupGmI39YLaRSLgqUYtPHNVTq-g5W-zj_lN-OYUpxeUDlSJDsfMg7dhf")).strip()
+    secret = "VDSwLBRsupGmI39YLaRSLgqUYtPHNVTq-g5W-zj_lN-OYUpxeUDlSJDsfMg7dhf"  # TEMP LIVE TEST: must match worker.js heartbeat secret
     if not base_url or len(secret.encode("utf-8")) < 32:
         raise WaveAuthorityError("Cloudflare heartbeat URL or private heartbeat secret is not configured")
     from urllib.parse import urlsplit
@@ -3805,6 +3805,71 @@ def create_app():
     # and the Windows Connector's restricted worker transport.
     bot_admin_client = active_pair_bridge
 
+    # Cloudflare-only transition proof endpoint. The Worker authenticates with
+    # the same temporary coordinator credential used by this matched test build.
+    _TEMP_WAVE_COORDINATOR_SECRET = "GS-COORD-2027-01-02-8uYx2NfQ5pV7rT9wK3mL6cD1aH4sJ0eB"
+
+    @app.post("/api/internal/cloudflare/wave-failover/reconcile")
+    def cloudflare_wave_failover_reconcile():
+        supplied = request.headers.get("Authorization", "")
+        expected = "Bearer " + (os.environ.get("GS_WAVE_COORDINATOR_SECRET") or _TEMP_WAVE_COORDINATOR_SECRET)
+        if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "invalid_json"}), 400
+        old_wave, target_wave, epoch = data.get("old_wave"), data.get("target_wave"), data.get("epoch")
+        transition_id, nonce = str(data.get("transition_id") or ""), str(data.get("transition_nonce") or "")
+        if (isinstance(old_wave, bool) or old_wave not in (1, 2, 3)
+                or isinstance(target_wave, bool) or target_wave not in (1, 2, 3) or target_wave == old_wave
+                or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1
+                or not re.fullmatch(r"[0-9a-fA-F-]{36}", transition_id)
+                or not re.fullmatch(r"[A-Za-z0-9_+/=-]{20,128}", nonce)):
+            return jsonify({"ok": False, "error": "invalid_transition_tuple"}), 400
+        local_wave = _wave_coordinator_local_wave()
+        if local_wave != old_wave:
+            return jsonify({"ok": False, "error": "request_not_sent_to_old_owner_web"}), 409
+        try:
+            pair = configured_wave_bot_pair(old_wave)
+            # Independently validate BOT identity using this WEB's existing
+            # CENTRAL_BRIDGE_AUTH_SECRET-derived Ed25519 trust anchor.
+            identity_req = urllib.request.Request(
+                pair["base_url"] + "/api/v1/wave/identity",
+                headers={"Accept": "application/json", "Cache-Control": "no-store"}, method="GET")
+            with urllib.request.urlopen(identity_req, timeout=BOT_REQUEST_TIMEOUT_SECONDS) as response:
+                identity_raw = response.read(65537)
+            if len(identity_raw) > 65536:
+                raise WaveAuthorityError("BOT identity response exceeded limit")
+            identity_payload = json.loads(identity_raw.decode("utf-8"))
+            if not verify_paired_bot_identity_attestation(identity_payload, old_wave):
+                raise WaveAuthorityError("BOT identity attestation failed")
+            # This dedicated bridge pins exactly the old BOT and signs the
+            # existing WEB-to-BOT request contract for the transition epoch.
+            old_owner_bridge = BotBridge(
+                base_url=pair["base_url"], timeout=BOT_REQUEST_TIMEOUT_SECONDS,
+                secret=os.environ.get("WEB_SHARED_SECRET", ""),
+                route_resolver=lambda: {"active_wave": old_wave, "epoch": epoch,
+                    "state": "ACTIVE", "service_id": "BOT%d" % old_wave,
+                    "base_url": pair["base_url"]})
+            receipt_result = old_owner_bridge.request(
+                "POST", "/api/v1/web/wave-failover/reconcile",
+                "cloudflare-wave-coordinator", "webadmin", payload=data)
+            receipt = receipt_result.get("receipt") if isinstance(receipt_result, dict) else None
+            if (not isinstance(receipt, dict) or receipt_result.get("ok") is not True
+                    or receipt_result.get("fenced") is not True
+                    or receipt_result.get("broker_reconciliation_complete") is not True):
+                return jsonify({"ok": False, "error": "bot_reconciliation_blocked",
+                                "blockers": receipt_result.get("blockers", []) if isinstance(receipt_result, dict) else []}), 409
+            return jsonify({"ok": True, "bot_service_id": pair["service_id"],
+                            "bot_public_key_b64": identity_payload["identity_manifest"]["public_key_b64"],
+                            "receipt": receipt, "broker_reconciliation_complete": True,
+                            "old_owner_fenced": True}), 200
+        except BotBridgeError as exc:
+            return jsonify({"ok": False, "error": "bot_bridge_rejected", "message": str(exc)[:200]}), exc.status
+        except Exception as exc:
+            app.logger.warning("CLOUDFLARE_FAILOVER_RECONCILIATION_BLOCKED wave=%s type=%s", old_wave, type(exc).__name__)
+            return jsonify({"ok": False, "error": "old_owner_reconciliation_unavailable"}), 503
+
     @app.post("/api/connector/transport")
     def connector_worker_transport():
         """Forward one allow-listed worker API call through this paired WEB only."""
@@ -3882,7 +3947,7 @@ def create_app():
 
         started = time.monotonic()
         endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-        public_key = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY=")).strip()
+        public_key = "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY="  # TEMP LIVE TEST: must match worker.js signing key
         result = {
             "ok": False,
             "diagnostic": "cloudflare_authority_connectivity",
