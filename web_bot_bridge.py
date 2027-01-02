@@ -199,7 +199,14 @@ class BotBridge:
             except BotBridgeError:
                 raise
             except Exception as exc:
-                raise BotBridgeError(503, "Shared wave authority is unavailable; BOT routing is blocked.") from exc
+                # Preserve the fail-closed route decision, but record the exact
+                # resolver failure in WEB logs. This makes signature/configuration
+                # failures diagnosable without exposing details to browser clients.
+                current_app.logger.error(
+                    "BOT_ROUTE_AUTHORITY_RESOLUTION_FAILED error_type=%s reason=%s",
+                    type(exc).__name__, str(exc)[:240],
+                )
+                raise BotBridgeError(503, "Shared wave authority is unavailable or failed verification; BOT routing is blocked.") from exc
             if not isinstance(route, dict):
                 raise BotBridgeError(503, "Shared wave authority returned an invalid BOT route.")
             wave = route.get("active_wave")
