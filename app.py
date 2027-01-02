@@ -842,7 +842,7 @@ def read_cloudflare_wave_authority():
         public_der = base64.b64decode(public_key_b64, validate=True)
         signature = base64.b64decode(signature_b64, validate=True)
         public_key = serialization.load_der_public_key(public_der)
-        public_key.verify(signature, json.dumps(signed, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        public_key.verify(signature, json.dumps(signed, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     except Exception as exc:
         raise WaveAuthorityError("Cloudflare authority signature verification failed") from exc
     authority = payload.get("authority")
