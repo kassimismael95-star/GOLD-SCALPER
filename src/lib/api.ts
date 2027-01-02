@@ -53,7 +53,7 @@ type RefreshResult = 'refreshed' | 'invalid' | 'unavailable';
 const DEFAULT_WEB_API_URLS = [
   'https://gold-scalper-ymvb.onrender.com',
   'https://gold-scalper-3924.onrender.com',
-  'https://gold-scalper-us9e.onrender.com',
+  'https://gold-scalper-us9n.onrender.com',
 ];
 
 function normalizeApiBase(value: string): string | null {
