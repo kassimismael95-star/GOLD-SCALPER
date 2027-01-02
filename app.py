@@ -48,7 +48,6 @@ from flask import Flask, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
 from cryptography.fernet import Fernet, InvalidToken
-from cryptography.hazmat.primitives import serialization
 
 from web_bot_bridge import BotBridge, BotBridgeError, create_blueprint
 
@@ -791,129 +790,6 @@ def init_db():
             time.sleep(delay)
 
 
-def read_cloudflare_wave_authority():
-    """Fetch and cryptographically verify the Cloudflare Durable Object snapshot.
-
-    The Worker is the sole wave-selection authority. This function deliberately
-    has no PostgreSQL fallback: missing configuration, stale leases, invalid
-    signatures, or non-ACTIVE states all fail closed.
-    Required public configuration: GS_WAVE_AUTHORITY_URL and
-    GS_WAVE_AUTHORITY_PUBLIC_KEY (base64 DER SubjectPublicKeyInfo; defaults to the public key paired with the Worker test fallback key).
-    """
-    from urllib.parse import urlsplit
-    endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY=")).strip()
-    if not endpoint or not public_key_b64:
-        raise WaveAuthorityError("Cloudflare wave authority URL/public key is not configured")
-    parsed = urlsplit(endpoint)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or
-            parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
-        raise WaveAuthorityError("Cloudflare wave authority URL is invalid")
-    url = endpoint + "/api/v1/authority/current"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "Cache-Control": "no-cache",
-            "User-Agent": "GoldScalper-WEB-Authority-Diagnostic/1.0",
-        },
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=5) as response:
-            if response.status != 200:
-                raise WaveAuthorityError("Cloudflare wave authority is unavailable")
-            raw = response.read(65537)
-        if len(raw) > 65536:
-            raise WaveAuthorityError("Cloudflare authority response exceeded its size limit")
-        payload = json.loads(raw.decode("utf-8"))
-    except WaveAuthorityError:
-        raise
-    except Exception as exc:
-        raise WaveAuthorityError("Cloudflare wave authority request failed") from exc
-    if not isinstance(payload, dict) or payload.get("ok") is not True:
-        raise WaveAuthorityError("Cloudflare wave authority returned an invalid response")
-    signature_b64 = payload.get("signature")
-    if payload.get("signature_algorithm") != "Ed25519" or not isinstance(signature_b64, str):
-        raise WaveAuthorityError("Cloudflare authority signature is missing or unsupported")
-    signed = dict(payload)
-    signed.pop("signature", None)
-    try:
-        public_der = base64.b64decode(public_key_b64, validate=True)
-        signature = base64.b64decode(signature_b64, validate=True)
-        public_key = serialization.load_der_public_key(public_der)
-        public_key.verify(signature, json.dumps(signed, sort_keys=False, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-    except Exception as exc:
-        raise WaveAuthorityError("Cloudflare authority signature verification failed") from exc
-    authority = payload.get("authority")
-    active_web = payload.get("active_web")
-    active_bot = payload.get("active_bot")
-    lease = payload.get("lease")
-    if not isinstance(authority, dict) or not isinstance(lease, dict):
-        raise WaveAuthorityError("Cloudflare authority snapshot is incomplete")
-
-    # A signed UNINITIALIZED snapshot legitimately has no selected WEB/BOT.
-    # Preserve that state as blocked instead of misclassifying it as malformed.
-    wave, epoch = authority.get("active_wave"), authority.get("epoch")
-    if wave is None:
-        if (authority.get("state") != "UNINITIALIZED"
-                or authority.get("execution_frozen") is not True
-                or authority.get("routing_allowed") is not False
-                or active_web is not None or active_bot is not None
-                or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch != 0):
-            raise WaveAuthorityError("Cloudflare uninitialized authority snapshot is invalid")
-        try:
-            expires_at = int(lease.get("expires_at"))
-            issued_at = int(lease.get("issued_at"))
-        except (TypeError, ValueError):
-            raise WaveAuthorityError("Cloudflare authority lease is invalid")
-        now = int(time.time())
-        if expires_at < now or issued_at > now + 10 or expires_at <= issued_at:
-            raise WaveAuthorityError("Cloudflare authority lease is expired or invalid")
-        return {
-            "active_wave": None, "epoch": 0, "state": "BLOCKED",
-            "selected_provider": "connector", "provider_revision": 1,
-            "execution_frozen": True, "pending_wave": authority.get("pending_wave"),
-            "changed_at": authority.get("changed_at"),
-            "reason": authority.get("reason") or "Authority is awaiting authenticated readiness and explicit bootstrap",
-            "active_web_base_url": None, "active_web_service_id": None,
-            "active_bot_service_id": None, "routing_allowed": False,
-        }
-
-    if not isinstance(active_web, dict) or not isinstance(active_bot, dict):
-        raise WaveAuthorityError("Cloudflare active authority snapshot is incomplete")
-    if (isinstance(wave, bool) or wave not in (1, 2, 3) or isinstance(epoch, bool)
-            or not isinstance(epoch, int) or epoch < 1):
-        raise WaveAuthorityError("Cloudflare authority wave or epoch is invalid")
-    try:
-        expires_at = int(lease.get("expires_at"))
-        issued_at = int(lease.get("issued_at"))
-    except (TypeError, ValueError):
-        raise WaveAuthorityError("Cloudflare authority lease is invalid")
-    now = int(time.time())
-    if expires_at < now or issued_at > now + 10 or expires_at <= issued_at:
-        raise WaveAuthorityError("Cloudflare authority lease is expired or invalid")
-    expected_web = {1: "WEB1", 2: "WEB2", 3: "WEB3"}[wave]
-    expected_bot = {1: "BOT1", 2: "BOT2", 3: "BOT3"}[wave]
-    if active_web.get("service_id") != expected_web or active_bot.get("service_id") != expected_bot:
-        raise WaveAuthorityError("Cloudflare authority returned a mismatched WEB/BOT pair")
-    web_url = str(active_web.get("base_url") or "").rstrip("/")
-    web_parsed = urlsplit(web_url)
-    if web_parsed.scheme != "https" or not web_parsed.hostname or web_parsed.path not in ("", "/"):
-        raise WaveAuthorityError("Cloudflare authority returned an invalid WEB endpoint")
-    state = authority.get("state")
-    active = state == "ACTIVE" and authority.get("execution_frozen") is False and authority.get("routing_allowed") is True and payload.get("readiness", {}).get("ready") is True
-    return {
-        "active_wave": wave, "epoch": epoch,
-        "state": "ACTIVE" if active else "BLOCKED",
-        "selected_provider": "connector", "provider_revision": 1,
-        "execution_frozen": not active, "pending_wave": authority.get("pending_wave"),
-        "changed_at": authority.get("changed_at"), "reason": authority.get("reason"),
-        "active_web_base_url": web_url, "active_web_service_id": expected_web,
-        "active_bot_service_id": expected_bot, "routing_allowed": bool(active),
-    }
-
-
 class WaveAuthorityError(RuntimeError):
     """Base exception for safe wave-authority operations."""
 
@@ -1480,62 +1356,6 @@ def _wave_coordinator_local_wave():
     return value if value in (1, 2, 3) else None
 
 
-def _publish_cloudflare_pair_heartbeats(wave_id, web_database_ok, bot_database_ok, bot_version):
-    """Publish WEB and independently attested BOT readiness to Cloudflare.
-
-    The BOT heartbeat is emitted only after its signed identity manifest and
-    database-ready assertion have been verified by this WEB. Both heartbeat
-    writes use the private pair secret and the same exact wave pairing.
-    """
-    if isinstance(wave_id, bool) or wave_id not in (1, 2, 3):
-        raise WaveAuthorityError("Cannot publish heartbeat for an invalid wave")
-    base_url = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-    secret = "VDSwLBRsupGmI39YLaRSLgqUYtPHNVTq-g5W-zj_lN-OYUpxeUDlSJDsfMg7dhf"  # TEMP LIVE TEST: must match worker.js heartbeat secret
-    if not base_url or len(secret.encode("utf-8")) < 32:
-        raise WaveAuthorityError("Cloudflare heartbeat URL or private heartbeat secret is not configured")
-    from urllib.parse import urlsplit
-    parsed = urlsplit(base_url)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
-            or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
-        raise WaveAuthorityError("Cloudflare heartbeat endpoint is invalid")
-    web_id, bot_id = f"WEB{wave_id}", f"BOT{wave_id}"
-    observed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    services = (
-        (web_id, bot_id, bool(web_database_ok), "WEB_API_AND_DATABASE"),
-        (bot_id, web_id, bool(bot_database_ok), "BOT_API_AND_DATABASE_ONLY"),
-    )
-    for service_id, paired_id, database_ok, scope in services:
-        body = {
-            "service_id": service_id,
-            "ready": bool(database_ok),
-            "identity_ok": True,
-            "database_ok": bool(database_ok),
-            "paired_service_id": paired_id,
-            "observed_at": observed_at,
-            "details": {"version": str(bot_version or "")[:80], "readiness_scope": scope},
-        }
-        raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            base_url + "/api/v1/heartbeat", data=raw, method="POST",
-            headers={"Authorization": "Bearer " + secret,
-                     "Content-Type": "application/json", "Accept": "application/json",
-                     "Cache-Control": "no-store",
-                     "User-Agent": "GoldScalper-WEB-Authority-Diagnostic/1.0"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=5) as response:
-                response_raw = response.read(16385)
-                if response.status != 200 or len(response_raw) > 16384:
-                    raise WaveAuthorityError(f"Cloudflare rejected {service_id} heartbeat")
-                result = json.loads(response_raw.decode("utf-8")) if response_raw else {}
-            if not isinstance(result, dict) or result.get("ok") is not True or result.get("accepted") is not True:
-                raise WaveAuthorityError(f"Cloudflare did not accept {service_id} heartbeat")
-        except WaveAuthorityError:
-            raise
-        except Exception as exc:
-            raise WaveAuthorityError(f"Cloudflare {service_id} heartbeat publication failed") from exc
-
-
 def _wave_coordinator_refresh_local_readiness(wave_id):
     """Refresh this WEB deployment's exact paired BOT attestation.
 
@@ -1636,16 +1456,6 @@ def _wave_coordinator_refresh_local_readiness(wave_id):
                  str(payload.get("bot_version") or "")[:80],
                  json.dumps(detail, separators=(",", ":"))),
             )
-        # Publish authenticated service heartbeats to Cloudflare only after
-        # this WEB has verified the paired BOT's signed identity and database
-        # readiness, and the WEB database write above has succeeded.
-        _publish_cloudflare_pair_heartbeats(
-            wave_id=wave_id,
-            web_database_ok=True,
-            bot_database_ok=True,
-            bot_version=detail["bot_version"],
-        )
-
         elapsed_ms = int((time.monotonic() - started) * 1000)
         logger.info("WAVE_LOCAL_READINESS_REFRESH_SUCCEEDED wave=%s bot_host=%s bot_version=%s ttl_seconds=%s elapsed_ms=%s",
                     wave_id, bot_host, detail["bot_version"], ttl, elapsed_ms)
@@ -1930,35 +1740,7 @@ def _wave_coordinator_try_monthly_return(authority):
 
 
 def _wave_coordinator_cycle(app):
-    """Refresh local readiness only; Cloudflare is the sole wave authority.
-
-    The former PostgreSQL coordinator remains below for historical compatibility,
-    but it must never execute while Cloudflare owns wave selection. Transition,
-    fencing and reconciliation are intentionally held until a verified
-    Cloudflare control-plane integration can prove broker-side fencing.
-    """
-    try:
-        local_wave = _wave_coordinator_local_wave()
-        if local_wave in (1, 2, 3):
-            _wave_coordinator_refresh_local_readiness(local_wave)
-        snapshot = read_cloudflare_wave_authority()
-        _wave_coordinator_record_status(
-            True,
-            "cloudflare_authoritative_transition_control_pending",
-            action="readiness_only_no_legacy_transition",
-            error=None,
-        )
-        return
-    except Exception as exc:
-        _wave_coordinator_record_status(
-            False,
-            "cloudflare_authority_unavailable",
-            action="legacy_transition_suppressed",
-            error=type(exc).__name__,
-        )
-        return
-
-    # Retained unreachable legacy implementation for rollback/reference only.
+    """Fail-closed coordinator pass with explicit bootstrap/owner block semantics."""
     enabled, config_detail = _wave_coordinator_is_configured()
     if not enabled:
         _wave_coordinator_record_status(False, config_detail, action="configuration_incomplete")
@@ -2612,13 +2394,9 @@ def create_app():
             # and must remain reachable by the dashboard, connector and EA.
             "/api/wave/current",
             "/api/wave/readiness",
-            "/api/connector/transport",
             # Temporary public access to non-mutating coordinator diagnostics.
             # This endpoint must never expose credentials or allow state changes.
             "/api/wave/coordinator/status",
-            # Read-only, fixed-destination Cloudflare connectivity diagnostic.
-            # It exposes status and safe response metadata only, never secrets.
-            "/api/diagnostics/cloudflare-authority",
             "/api/auth/register",
             "/api/auth/login",
             "/api/auth/verify-email",
@@ -2800,40 +2578,55 @@ def create_app():
 
     @app.get("/api/wave/current")
     def wave_current():
-        """Return a legacy-shaped, signed-authority-derived snapshot for clients/BOT."""
+        """Return the one shared authority snapshot; never infer a default wave."""
         try:
-            authority = read_cloudflare_wave_authority()
+            authority = read_wave_authority()
             local_wave = _configured_web_wave()
-            wave_id = authority.get("active_wave")
-            active = authority["state"] == "ACTIVE" and authority["routing_allowed"]
-            pair = configured_wave_bot_pair(int(wave_id)) if wave_id in (1, 2, 3) else None
+            active_bot_pair = configured_wave_bot_pair(int(authority["active_wave"]))
             payload = {
                 "ok": True,
-                "bot_route": ({"service_id": pair["service_id"], "base_url": pair["base_url"]}
-                              if active and pair else None),
-                "authority": {
-                    "active_wave": wave_id, "epoch": int(authority["epoch"]),
-                    "state": "ACTIVE" if active else "BLOCKED",
-                    "selected_provider": "connector", "provider_revision": 1,
-                    "execution_frozen": not active, "freeze_revision": int(authority["epoch"]),
-                    "freeze_reason": authority.get("reason") if not active else None,
-                    "freeze_at": authority.get("changed_at") if not active else None,
-                    "freeze_by": "cloudflare-wave-authority" if not active else None,
-                    "active_handover_id": None, "handover_phase": None,
-                    "handover_freeze_revision": None,
-                    "entry_allowed": bool(active), "pending_wave": authority.get("pending_wave"),
-                    "changed_at": authority.get("changed_at"),
+                "bot_route": {
+                    "service_id": active_bot_pair["service_id"],
+                    "base_url": active_bot_pair["base_url"],
                 },
-                "routing_allowed": bool(active),
+                "authority": {
+                    "active_wave": int(authority["active_wave"]),
+                    "epoch": int(authority["epoch"]),
+                    "state": str(authority["state"]),
+                    "selected_provider": str(authority["selected_provider"]),
+                    "provider_revision": int(authority["provider_revision"]),
+                    "execution_frozen": bool(authority.get("execution_frozen", True)),
+                    "freeze_revision": int(authority.get("freeze_revision") or 0),
+                    "freeze_reason": authority.get("freeze_reason"),
+                    "freeze_at": authority.get("freeze_at"),
+                    "freeze_by": authority.get("freeze_by"),
+                    "active_handover_id": str(authority["active_handover_id"]) if authority.get("active_handover_id") else None,
+                    "handover_phase": authority.get("handover_phase"),
+                    "handover_freeze_revision": int(authority["handover_freeze_revision"]) if authority.get("handover_freeze_revision") is not None else None,
+                    "entry_allowed": (authority.get("state") == "ACTIVE" and not bool(authority.get("execution_frozen", True)) and authority.get("active_handover_id") is None),
+                    "pending_wave": authority.get("pending_wave"),
+                    "changed_at": authority.get("changed_at").isoformat()
+                        if authority.get("changed_at") else None,
+                },
+                "routing_allowed": authority["state"] == "ACTIVE",
                 "local_web": {
-                    "service_id": _web_service_identity(), "configured_wave": local_wave,
-                    "is_active_wave_instance": bool(wave_id in (1, 2, 3) and local_wave == wave_id),
+                    "service_id": _web_service_identity(),
+                    "configured_wave": local_wave,
+                    "is_active_wave_instance": (
+                        local_wave is not None
+                        and local_wave == int(authority["active_wave"])
+                    ),
                 },
             }
             return _wave_response_headers(jsonify(payload)), 200
         except Exception:
-            app.logger.exception("CLOUDFLARE_WAVE_AUTHORITY_READ_FAILED endpoint=current")
-            response = jsonify({"ok": False, "error": "WAVE_AUTHORITY_UNAVAILABLE", "routing_allowed": False})
+            app.logger.exception("WAVE_AUTHORITY_READ_FAILED endpoint=current")
+            response = jsonify({
+                "ok": False,
+                "error": "Wave authority is unavailable; routing must remain blocked.",
+                "routing_allowed": False,
+                "authority": None,
+            })
             return _wave_response_headers(response), 503
 
     @app.get("/api/wave/readiness")
@@ -3049,12 +2842,6 @@ def create_app():
         actor, denied = owner_admin_or_response()
         if denied:
             return denied
-        return jsonify({
-            "ok": False,
-            "error": "Wave activation is temporarily disabled until Cloudflare transition fencing and broker-operation reconciliation are fully integrated.",
-            "routing_allowed": False,
-            "authority_unchanged": True,
-        }), 503
         data = request.get_json(silent=True) or {}
         target_wave = data.get("target_wave")
         expected_epoch = data.get("expected_epoch")
@@ -3108,12 +2895,6 @@ def create_app():
         actor, denied = owner_admin_or_response()
         if denied:
             return denied
-        return jsonify({
-            "ok": False,
-            "error": "Monthly wave return is disabled until Cloudflare transition fencing and broker-operation reconciliation are fully integrated.",
-            "routing_allowed": False,
-            "authority_unchanged": True,
-        }), 503
         data = request.get_json(silent=True) or {}
         expected_epoch = data.get("expected_epoch")
         if (isinstance(expected_epoch, bool) or not isinstance(expected_epoch, int)
@@ -3195,12 +2976,6 @@ def create_app():
         actor, denied = owner_admin_or_response()
         if denied:
             return denied
-        return jsonify({
-            "ok": False,
-            "error": "Legacy PostgreSQL wave blocking is disabled; use the authenticated Cloudflare authority freeze control after its admin integration is configured.",
-            "routing_allowed": False,
-            "authority_unchanged": True,
-        }), 503
         data = request.get_json(silent=True) or {}
         expected_epoch = data.get("expected_epoch")
         reason = str(data.get("reason", "")).strip()[:1000]
@@ -3744,184 +3519,37 @@ def create_app():
     # Resolve every BOT request from the single shared Neon wave authority.
     # There is deliberately no cross-wave fallback: if authority is blocked,
     # missing, or invalid, BOT traffic fails closed.
-    def resolve_active_bot_route(path=None):
-        authority = read_cloudflare_wave_authority()
-        local_wave = _configured_web_wave()
-        if local_wave not in (1, 2, 3):
-            raise WaveAuthorityError("This WEB service has no valid fixed wave identity")
-        pair = configured_wave_bot_pair(local_wave)
-        expected_service_id = WAVE_BOT_SERVICE_IDS.get(local_wave)
-        if pair.get("service_id") != expected_service_id:
-            raise WaveAuthorityError("Configured WEB/BOT pairing is invalid")
-
-        # Only a very small set of account/licence provisioning operations may
-        # reach this WEB's fixed BOT before bootstrap. They carry signed WEB
-        # authentication and epoch 0; this never enables execution routing.
-        control_plane_exact = {
-            "/api/v1/web/users/sync", "/api/v1/web/accounts",
-            "/api/v1/web/admin/accounts", "/api/v1/web/admin/workers",
-            "/api/v1/web/admin/connectors", "/api/v1/web/admin/audit",
-            "/api/v1/web/admin/entitlements",
-        }
-        control_plane_patterns = (
-            r"/api/v1/web/users/[A-Za-z0-9_.:@+-]{1,200}/licence/activate",
-            r"/api/v1/web/users/[A-Za-z0-9_.:@+-]{1,200}/accounts",
-            r"/api/v1/web/users/[A-Za-z0-9_.:@+-]{1,200}/entitlement",
-        )
-        control_plane = path in control_plane_exact or bool(
-            isinstance(path, str) and any(re.fullmatch(pattern, path) for pattern in control_plane_patterns)
-        )
-        if authority.get("state") != "ACTIVE" or not authority.get("routing_allowed"):
-            if not control_plane or authority.get("active_wave") is not None:
-                raise WaveAuthorityError("BOT execution routing is blocked by Cloudflare wave authority")
-            return {
-                "active_wave": local_wave, "epoch": 0, "state": "CONTROL_PLANE",
-                "service_id": pair.get("service_id"), "base_url": pair.get("base_url"),
-            }
+    def resolve_active_bot_route():
+        authority = read_wave_authority()
+        if authority.get("state") != "ACTIVE":
+            raise WaveAuthorityError("BOT routing is blocked by the shared wave authority")
         wave_id = authority.get("active_wave")
-        if local_wave != wave_id:
-            raise WaveAuthorityError("This WEB instance is not the active WEB/BOT pair")
-        if authority.get("active_bot_service_id") != expected_service_id:
-            raise WaveAuthorityError("Active WEB/BOT service identity does not match its pairing")
+        pair = configured_wave_bot_pair(wave_id)
+        expected_service_id = WAVE_BOT_SERVICE_IDS.get(wave_id)
+        if pair.get("service_id") != expected_service_id:
+            raise WaveAuthorityError("Active wave BOT service identity does not match its pairing")
         return {
-            "active_wave": wave_id, "epoch": authority.get("epoch"),
-            "state": authority.get("state"), "service_id": pair.get("service_id"),
+            "active_wave": wave_id,
+            "epoch": authority.get("epoch"),
+            "state": authority.get("state"),
+            "service_id": pair.get("service_id"),
             "base_url": pair.get("base_url"),
         }
 
     # Preserve signed WEB/BOT authentication, licence callback, and admin
     # behavior while making both customer and admin BOT calls wave-authoritative.
     active_bot_route = resolve_active_bot_route
-    active_pair_bridge = BotBridge(timeout=BOT_REQUEST_TIMEOUT_SECONDS,
-                                   route_resolver=active_bot_route)
     app.register_blueprint(
         create_blueprint(
             get_bridge_identity,
-            bridge=active_pair_bridge,
+            bridge=BotBridge(timeout=BOT_REQUEST_TIMEOUT_SECONDS,
+                             route_resolver=active_bot_route),
             on_licence_activated=on_licence_activated,
         )
     )
-    # Reuse the exact same active-wave route resolver for owner-only controls
-    # and the Windows Connector's restricted worker transport.
-    bot_admin_client = active_pair_bridge
-
-    # Cloudflare-only transition proof endpoint. The Worker authenticates with
-    # the same temporary coordinator credential used by this matched test build.
-    _TEMP_WAVE_COORDINATOR_SECRET = "GS-COORD-2027-01-02-8uYx2NfQ5pV7rT9wK3mL6cD1aH4sJ0eB"
-
-    @app.post("/api/internal/cloudflare/wave-failover/reconcile")
-    def cloudflare_wave_failover_reconcile():
-        supplied = request.headers.get("Authorization", "")
-        expected = "Bearer " + (os.environ.get("GS_WAVE_COORDINATOR_SECRET") or _TEMP_WAVE_COORDINATOR_SECRET)
-        if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
-            return jsonify({"ok": False, "error": "unauthorized"}), 401
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return jsonify({"ok": False, "error": "invalid_json"}), 400
-        old_wave, target_wave, epoch = data.get("old_wave"), data.get("target_wave"), data.get("epoch")
-        transition_id, nonce = str(data.get("transition_id") or ""), str(data.get("transition_nonce") or "")
-        if (isinstance(old_wave, bool) or old_wave not in (1, 2, 3)
-                or isinstance(target_wave, bool) or target_wave not in (1, 2, 3) or target_wave == old_wave
-                or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1
-                or not re.fullmatch(r"[0-9a-fA-F-]{36}", transition_id)
-                or not re.fullmatch(r"[A-Za-z0-9_+/=-]{20,128}", nonce)):
-            return jsonify({"ok": False, "error": "invalid_transition_tuple"}), 400
-        local_wave = _wave_coordinator_local_wave()
-        if local_wave != old_wave:
-            return jsonify({"ok": False, "error": "request_not_sent_to_old_owner_web"}), 409
-        try:
-            pair = configured_wave_bot_pair(old_wave)
-            # Independently validate BOT identity using this WEB's existing
-            # CENTRAL_BRIDGE_AUTH_SECRET-derived Ed25519 trust anchor.
-            identity_req = urllib.request.Request(
-                pair["base_url"] + "/api/v1/wave/identity",
-                headers={"Accept": "application/json", "Cache-Control": "no-store"}, method="GET")
-            with urllib.request.urlopen(identity_req, timeout=BOT_REQUEST_TIMEOUT_SECONDS) as response:
-                identity_raw = response.read(65537)
-            if len(identity_raw) > 65536:
-                raise WaveAuthorityError("BOT identity response exceeded limit")
-            identity_payload = json.loads(identity_raw.decode("utf-8"))
-            if not verify_paired_bot_identity_attestation(identity_payload, old_wave):
-                raise WaveAuthorityError("BOT identity attestation failed")
-            # This dedicated bridge pins exactly the old BOT and signs the
-            # existing WEB-to-BOT request contract for the transition epoch.
-            old_owner_bridge = BotBridge(
-                base_url=pair["base_url"], timeout=BOT_REQUEST_TIMEOUT_SECONDS,
-                secret=os.environ.get("WEB_SHARED_SECRET", ""),
-                route_resolver=lambda: {"active_wave": old_wave, "epoch": epoch,
-                    "state": "ACTIVE", "service_id": "BOT%d" % old_wave,
-                    "base_url": pair["base_url"]})
-            receipt_result = old_owner_bridge.request(
-                "POST", "/api/v1/web/wave-failover/reconcile",
-                "cloudflare-wave-coordinator", "webadmin", payload=data)
-            receipt = receipt_result.get("receipt") if isinstance(receipt_result, dict) else None
-            if (not isinstance(receipt, dict) or receipt_result.get("ok") is not True
-                    or receipt_result.get("fenced") is not True
-                    or receipt_result.get("broker_reconciliation_complete") is not True):
-                return jsonify({"ok": False, "error": "bot_reconciliation_blocked",
-                                "blockers": receipt_result.get("blockers", []) if isinstance(receipt_result, dict) else []}), 409
-            return jsonify({"ok": True, "bot_service_id": pair["service_id"],
-                            "bot_public_key_b64": identity_payload["identity_manifest"]["public_key_b64"],
-                            "receipt": receipt, "broker_reconciliation_complete": True,
-                            "old_owner_fenced": True}), 200
-        except BotBridgeError as exc:
-            return jsonify({"ok": False, "error": "bot_bridge_rejected", "message": str(exc)[:200]}), exc.status
-        except Exception as exc:
-            app.logger.warning("CLOUDFLARE_FAILOVER_RECONCILIATION_BLOCKED wave=%s type=%s", old_wave, type(exc).__name__)
-            return jsonify({"ok": False, "error": "old_owner_reconciliation_unavailable"}), 503
-
-    @app.post("/api/connector/transport")
-    def connector_worker_transport():
-        """Forward one allow-listed worker API call through this paired WEB only."""
-        if request.content_length is not None and request.content_length > 1_048_576:
-            return jsonify({"error": "Worker transport envelope exceeds the size limit."}), 413
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict) or set(data) - {"method", "path", "body", "query"}:
-            return jsonify({"error": "A valid bounded JSON transport envelope is required."}), 400
-        method = str(data.get("method") or "").upper()
-        path = data.get("path")
-        body = data.get("body")
-        query = data.get("query")
-        if method not in ("GET", "POST", "PUT", "DELETE"):
-            return jsonify({"error": "Unsupported worker transport method."}), 405
-        if (not isinstance(path, str) or "?" in path or "#" in path or "\\" in path
-                or not (path.startswith("/api/v1/workers/")
-                or path in ("/api/v1/wave/identity", "/api/v1/engine/config"))):
-            return jsonify({"error": "Worker transport path is not permitted."}), 403
-        if query is not None and (not isinstance(query, dict) or len(query) > 64
-                or any(not isinstance(k, str) or len(k) > 128 for k in query)):
-            return jsonify({"error": "Worker transport query must be a bounded object."}), 400
-        if body is not None and not isinstance(body, dict):
-            return jsonify({"error": "Worker transport body must be an object."}), 400
-        # Bind every request to the exact Cloudflare authority generation seen
-        # by the connector. A stale connector cannot silently ride a newer WEB
-        # epoch after a transition or freeze.
-        try:
-            current_route = active_bot_route()
-            supplied_wave = request.headers.get("X-GS-Wave-ID", "")
-            supplied_epoch = request.headers.get("X-GS-Wave-Epoch", "")
-            if (not supplied_wave.isdigit() or not supplied_epoch.isdigit()
-                    or int(supplied_wave) != int(current_route.get("active_wave"))
-                    or int(supplied_epoch) != int(current_route.get("epoch"))):
-                return jsonify({"error": "Connector authority epoch is stale or mismatched."}), 409
-        except WaveAuthorityError:
-            return jsonify({"error": "Cloudflare wave authority is unavailable or blocked."}), 503
-        token = request.headers.get("X-Connector-Worker-Token", "")
-        if token and (len(token) > 4096 or "\r" in token or "\n" in token):
-            return jsonify({"error": "Worker token is malformed."}), 400
-        if path.startswith("/api/v1/workers/") and path != "/api/v1/workers/register" and not token:
-            return jsonify({"error": "Worker authentication is required."}), 401
-        try:
-            result = active_pair_bridge.request(
-                method, path, "windows-connector-transport", "customer",
-                payload=body, query=query,
-                upstream_headers={"Authorization": "Bearer " + token} if token else {},
-            )
-            return jsonify(result), 200
-        except BotBridgeError as exc:
-            return jsonify({"error": str(exc)}), exc.status
-        except WaveAuthorityError:
-            return jsonify({"error": "Cloudflare wave authority is unavailable or blocked."}), 503
+    # Reuse the exact same active-wave route resolver for owner-only controls.
+    bot_admin_client = BotBridge(timeout=BOT_REQUEST_TIMEOUT_SECONDS,
+                                 route_resolver=active_bot_route)
 
     # Admin-only notification controls. The global auth/CSRF middleware above
     # protects these routes; authorization is checked against the DB-backed role.
@@ -3934,164 +3562,6 @@ def create_app():
             return jsonify({"error": "Owner administrator access is required."}), 403
         return None
 
-
-    @app.get("/api/diagnostics/cloudflare-authority")
-    def diagnostics_cloudflare_authority():
-        """Read-only test of WEB1's outbound connection to its fixed Worker URL.
-
-        This endpoint deliberately does not call the authority bootstrap,
-        transition, reconcile, or freeze APIs. It never sends credentials and
-        never returns configured secrets or the authority signature.
-        """
-        from urllib.parse import urlsplit
-
-        started = time.monotonic()
-        endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-        public_key = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY=")).strip()
-        result = {
-            "ok": False,
-            "diagnostic": "cloudflare_authority_connectivity",
-            "service": "Gold Scalper WEB",
-            "configuration": {
-                "authority_url_configured": bool(endpoint),
-                "authority_public_key_configured": bool(public_key),
-            },
-            "http_status": None,
-            "response_headers": {},
-            "response": None,
-            "error_type": None,
-            "error": None,
-        }
-
-        if not endpoint or not public_key:
-            result["error_type"] = "ConfigurationError"
-            result["error"] = "GS_WAVE_AUTHORITY_URL or GS_WAVE_AUTHORITY_PUBLIC_KEY is not configured."
-            result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
-            response = jsonify(result)
-            response.headers["Cache-Control"] = "no-store"
-            return response, 200
-
-        parsed = urlsplit(endpoint)
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.username
-                or parsed.password or parsed.query or parsed.fragment
-                or parsed.path not in ("", "/")):
-            result["error_type"] = "ConfigurationError"
-            result["error"] = "GS_WAVE_AUTHORITY_URL must be an HTTPS origin without a path, query, or fragment."
-            result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
-            response = jsonify(result)
-            response.headers["Cache-Control"] = "no-store"
-            return response, 200
-
-        url = endpoint + "/api/v1/authority/current"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Accept": "application/json",
-                "Cache-Control": "no-cache",
-                "User-Agent": "GoldScalper-WEB-Authority-Diagnostic/1.0",
-            },
-            method="GET",
-        )
-        safe_header_names = ("content-type", "server", "cf-ray", "cf-cache-status", "date", "retry-after")
-
-        try:
-            with urllib.request.urlopen(req, timeout=12) as upstream:
-                status = int(upstream.status)
-                raw = upstream.read(8193)
-                headers = upstream.headers
-            result["http_status"] = status
-            result["response_headers"] = {
-                name: str(headers.get(name))[:256]
-                for name in safe_header_names if headers.get(name) is not None
-            }
-            if len(raw) > 8192:
-                raw = raw[:8192]
-                result["response_truncated"] = True
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                payload = None
-            signature_verified = False
-            signature_error = None
-            if isinstance(payload, dict):
-                try:
-                    signature_text = payload.get("signature")
-                    if payload.get("signature_algorithm") != "Ed25519" or not isinstance(signature_text, str):
-                        raise ValueError("Cloudflare authority signature is missing or unsupported")
-                    signed_payload = dict(payload)
-                    signed_payload.pop("signature", None)
-                    public_der = base64.b64decode(public_key, validate=True)
-                    signature_bytes = base64.b64decode(signature_text, validate=True)
-                    verify_key = serialization.load_der_public_key(public_der)
-                    verify_key.verify(
-                        signature_bytes,
-                        json.dumps(signed_payload, sort_keys=False, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
-                    )
-                    signature_verified = True
-                except Exception as verify_exc:
-                    signature_error = type(verify_exc).__name__
-                result["signature_verified"] = signature_verified
-                if signature_error:
-                    result["signature_error_type"] = signature_error
-                authority = payload.get("authority")
-                readiness = payload.get("readiness")
-                result["response"] = {
-                    "ok": payload.get("ok") is True,
-                    "service": str(payload.get("service", ""))[:100] or None,
-                    "schema": payload.get("schema"),
-                    "authority": ({
-                        "state": authority.get("state"),
-                        "active_wave": authority.get("active_wave"),
-                        "epoch": authority.get("epoch"),
-                        "execution_frozen": authority.get("execution_frozen"),
-                        "routing_allowed": authority.get("routing_allowed"),
-                        "reason": str(authority.get("reason", ""))[:300],
-                    } if isinstance(authority, dict) else None),
-                    "readiness": ({
-                        "ready": readiness.get("ready"),
-                        "reason": str(readiness.get("reason", ""))[:300],
-                    } if isinstance(readiness, dict) else None),
-                    "signature_algorithm": payload.get("signature_algorithm"),
-                    "signature_present": isinstance(payload.get("signature"), str),
-                }
-            else:
-                result["response_body_excerpt"] = raw.decode("utf-8", errors="replace")[:2000]
-            result["ok"] = status == 200 and signature_verified
-            if status != 200:
-                result["error"] = "Cloudflare returned a non-200 HTTP response."
-            elif not signature_verified:
-                result["error_type"] = "SignatureVerificationError"
-                result["error"] = "Cloudflare returned HTTP 200, but its Ed25519 authority signature did not verify."
-        except urllib.error.HTTPError as exc:
-            result["http_status"] = int(exc.code)
-            result["response_headers"] = {
-                name: str(exc.headers.get(name))[:256]
-                for name in safe_header_names if exc.headers and exc.headers.get(name) is not None
-            }
-            try:
-                raw = exc.read(8193)
-            except Exception:
-                raw = b""
-            if len(raw) > 8192:
-                raw = raw[:8192]
-                result["response_truncated"] = True
-            result["response_body_excerpt"] = raw.decode("utf-8", errors="replace")[:2000]
-            result["error_type"] = "HTTPError"
-            result["error"] = "Cloudflare rejected the request with HTTP %s." % int(exc.code)
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", exc)
-            result["error_type"] = type(reason).__name__
-            result["error"] = str(reason)[:500]
-        except Exception as exc:
-            result["error_type"] = type(exc).__name__
-            result["error"] = str(exc)[:500]
-
-        result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
-        response = jsonify(result)
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        return response, 200
 
 
 
