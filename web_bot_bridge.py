@@ -49,7 +49,7 @@ DEFAULT_BOT_API_URLS = (
     "https://gold-trading-bot-lrqo.onrender.com",
 )
 
-ALLOWED_ROLES = {"customer", "admin", "webadmin"}
+ALLOWED_ROLES = {"customer", "admin"}
 ALLOWED_METHODS = {"GET", "POST", "PUT", "DELETE"}
 
 # Shared provider contract version. The bridge remains transport-only: it does
@@ -152,10 +152,8 @@ class BotBridge:
     def _validate_path(path):
         if not isinstance(path, str):
             raise BotBridgeError(400, "Invalid BOT API path.")
-        allowed_prefixes = ("/api/v1/web/", "/api/v1/workers/")
-        allowed_exact = {"/api/v1/wave/identity", "/api/v1/engine/config"}
-        if (not (path.startswith(allowed_prefixes) or path in allowed_exact)
-                or path.startswith("//") or "\\" in path or "#" in path or "?" in path
+        if (not path.startswith("/api/v1/web/") or path.startswith("//")
+                or "\\" in path or "#" in path or "?" in path
                 or re.search(r"[\x00-\x20\x7f]", path)):
             raise BotBridgeError(400, "Invalid BOT API path.")
         for segment in path.split("/"):
@@ -199,14 +197,7 @@ class BotBridge:
             except BotBridgeError:
                 raise
             except Exception as exc:
-                # Preserve the fail-closed route decision, but record the exact
-                # resolver failure in WEB logs. This makes signature/configuration
-                # failures diagnosable without exposing details to browser clients.
-                logging.getLogger(__name__).error(
-                    "BOT_ROUTE_AUTHORITY_RESOLUTION_FAILED error_type=%s reason=%s",
-                    type(exc).__name__, str(exc)[:240],
-                )
-                raise BotBridgeError(503, "Shared wave authority is unavailable or failed verification; BOT routing is blocked.") from exc
+                raise BotBridgeError(503, "Shared wave authority is unavailable; BOT routing is blocked.") from exc
             if not isinstance(route, dict):
                 raise BotBridgeError(503, "Shared wave authority returned an invalid BOT route.")
             wave = route.get("active_wave")
@@ -229,14 +220,6 @@ class BotBridge:
                     or parsed.path not in ("", "/")
                     or (port is not None and not (1 <= port <= 65535))):
                 raise BotBridgeError(503, "The active wave BOT endpoint is invalid.")
-            # The authority resolver may select only a BOT URL already present
-            # in this WEB deployment's configured allow-list. This prevents a
-            # compromised/misconfigured resolver from turning the bridge into
-            # an arbitrary signed-request proxy.
-            normalized = base_url.rstrip("/")
-            configured = {item.rstrip("/") for item in self.base_urls}
-            if normalized not in configured:
-                raise BotBridgeError(503, "The active BOT endpoint is not in this WEB service's configured pairing allow-list.")
             # Exactly one candidate: this resolver is the same configured-wave
             # pairing returned by app.py at /api/wave/current as bot_route.
             # GET retry and mutation retry cannot drift to a different wave or BOT.
@@ -265,7 +248,7 @@ class BotBridge:
             self._unhealthy_until[url] = time.monotonic() + self.cooldown
             self._last_failure[url] = str(reason)[:160]
 
-    def request(self, method, path, actor, role, payload=None, query=None, upstream_headers=None):
+    def request(self, method, path, actor, role, payload=None, query=None):
         method = str(method).upper()
         if method not in ALLOWED_METHODS:
             raise BotBridgeError(405, "Unsupported BOT method.")
@@ -305,15 +288,6 @@ class BotBridge:
             "X-Web-Role": role, "X-Web-Signature": signature,
             "X-GS-Wave-ID": wave_id, "X-GS-Wave-Epoch": wave_epoch,
         }
-        if upstream_headers is not None:
-            if not isinstance(upstream_headers, dict) or set(upstream_headers) - {"Authorization"}:
-                raise BotBridgeError(400, "Unsupported upstream authentication headers.")
-            bearer = upstream_headers.get("Authorization", "")
-            if bearer and (not isinstance(bearer, str) or not bearer.startswith("Bearer ")
-                           or len(bearer) > 8192 or "\r" in bearer or "\n" in bearer):
-                raise BotBridgeError(400, "Invalid worker bearer authentication.")
-            if bearer:
-                headers["Authorization"] = bearer
 
         if self.route_resolver is not None:
             route_info = getattr(self, "_active_route_log", None)
@@ -731,7 +705,6 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
                     "user_id": actor, "server": server, "login": login,
                     "password": password, "mode": mode,
                     "live_risk_acknowledged": live_risk_acknowledged,
-                    "label": data.get("label") or "My MT5 Account",
                     "broker": data.get("broker"), "symbol": symbol,
                 },
             )
@@ -740,7 +713,7 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
                 raise BotBridgeError(502, "BOT did not return an account identifier.")
             account = {
                 "id": account_id,
-                "label": data.get("label") or "My MT5 Account",
+                "label": data.get("label") or "Gold Mobile EA",
                 "login": login,
                 "server": server,
                 "mode": result.get("mode", mode),
@@ -766,30 +739,6 @@ def create_blueprint(get_identity, bridge=None, on_licence_activated=None):
     def get_account(account_id):
         def run():
             return _account_shape(call("GET", account_path(account_id)))
-        return respond(run)
-
-    @bp.put("/api/accounts/<account_id>")
-    def update_account(account_id):
-        def run():
-            data = _json_object()
-            actor, role, active = identity()
-            ensure_user(actor, role, active)
-            # GET first enforces tenant ownership before any update is forwarded.
-            call("GET", account_path(account_id))
-            payload = {
-                "user_id": actor,
-                "label": data.get("label"),
-                "login": data.get("login"),
-                "server": data.get("server"),
-                "broker": data.get("broker"),
-                "symbol": data.get("symbol"),
-                "mode": data.get("mode"),
-                "live_risk_acknowledged": data.get("live_risk_acknowledged") is True,
-            }
-            password = data.get("mt5_password") or data.get("password")
-            if password is not None:
-                payload["password"] = password
-            return client.request("PUT", account_path(account_id), actor, role, payload)
         return respond(run)
 
     @bp.put("/api/accounts/<account_id>/credentials")
