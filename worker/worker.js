@@ -70,7 +70,7 @@ function encodeBase64(bytes) {
 async function signedSnapshot(snapshot, privateKeyBase64) {
   if (!privateKeyBase64) throw new Error("AUTHORITY_SIGNING_PRIVATE_KEY is not configured");
   const payload = { ...snapshot, signature_algorithm: "Ed25519" };
-  const canonical = JSON.stringify(payload);
+  const canonical = canonicalJson(payload);
   const key = await crypto.subtle.importKey("pkcs8", decodeBase64(privateKeyBase64), { name: "Ed25519" }, false, ["sign"]);
   const signature = await crypto.subtle.sign("Ed25519", key, new TextEncoder().encode(canonical));
   return { ...payload, signature: encodeBase64(signature) };
