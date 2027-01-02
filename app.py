@@ -802,7 +802,7 @@ def read_cloudflare_wave_authority():
     """
     from urllib.parse import urlsplit
     endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-    public_key_b64 = "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY="  # TEMP LIVE TEST: must match worker.js signing key
+    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "")).strip()
     if not endpoint or not public_key_b64:
         raise WaveAuthorityError("Cloudflare wave authority URL/public key is not configured")
     parsed = urlsplit(endpoint)
@@ -3947,7 +3947,7 @@ def create_app():
 
         started = time.monotonic()
         endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-        public_key = "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY="  # TEMP LIVE TEST: must match worker.js signing key
+        public_key = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "")).strip()
         result = {
             "ok": False,
             "diagnostic": "cloudflare_authority_connectivity",
