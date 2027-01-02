@@ -798,11 +798,11 @@ def read_cloudflare_wave_authority():
     has no PostgreSQL fallback: missing configuration, stale leases, invalid
     signatures, or non-ACTIVE states all fail closed.
     Required public configuration: GS_WAVE_AUTHORITY_URL and
-    GS_WAVE_AUTHORITY_PUBLIC_KEY (base64 DER SubjectPublicKeyInfo).
+    GS_WAVE_AUTHORITY_PUBLIC_KEY (base64 DER SubjectPublicKeyInfo; defaults to the public key paired with the Worker test fallback key).
     """
     from urllib.parse import urlsplit
     endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "")).strip()
+    public_key_b64 = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY=")).strip()
     if not endpoint or not public_key_b64:
         raise WaveAuthorityError("Cloudflare wave authority URL/public key is not configured")
     parsed = urlsplit(endpoint)
@@ -3947,7 +3947,7 @@ def create_app():
 
         started = time.monotonic()
         endpoint = str(os.environ.get("GS_WAVE_AUTHORITY_URL", "https://gold-scalper.kassimismael95.workers.dev")).strip().rstrip("/")
-        public_key = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "")).strip()
+        public_key = str(os.environ.get("GS_WAVE_AUTHORITY_PUBLIC_KEY", "MCowBQYDK2VwAyEAV/M1hKVg6C27zbbIbBYJIQZEXLsV8PG9jb5NxW8VVXY=")).strip()
         result = {
             "ok": False,
             "diagnostic": "cloudflare_authority_connectivity",
