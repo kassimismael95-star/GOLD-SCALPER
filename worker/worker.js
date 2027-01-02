@@ -264,7 +264,11 @@ export class WaveAuthority {
       readiness,
       lease: { issued_at: issued, expires_at: issued + Math.floor(LEASE_TTL_MS / 1000) },
     };
-    return signedSnapshot(payload, this.env.AUTHORITY_SIGNING_PRIVATE_KEY || TEST_AUTHORITY_SIGNING_PRIVATE_KEY);
+    // TEMPORARY KEY-PAIR TEST: deliberately ignore AUTHORITY_SIGNING_PRIVATE_KEY
+    // so a Cloudflare secret cannot override this embedded test key. The WEB
+    // services must verify with the matching public key. Remove this override
+    // only when moving to a newly generated production key pair.
+    return signedSnapshot(payload, TEST_AUTHORITY_SIGNING_PRIVATE_KEY);
   }
 
   async fetch(request) {
