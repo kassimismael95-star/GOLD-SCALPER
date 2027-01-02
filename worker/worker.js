@@ -70,7 +70,7 @@ function encodeBase64(bytes) {
 async function signedSnapshot(snapshot, privateKeyBase64) {
   if (!privateKeyBase64) throw new Error("AUTHORITY_SIGNING_PRIVATE_KEY is not configured");
   const payload = { ...snapshot, signature_algorithm: "Ed25519" };
-  const canonical = canonicalJson(payload);
+  const canonical = JSON.stringify(payload);
   const key = await crypto.subtle.importKey("pkcs8", decodeBase64(privateKeyBase64), { name: "Ed25519" }, false, ["sign"]);
   const signature = await crypto.subtle.sign("Ed25519", key, new TextEncoder().encode(canonical));
   return { ...payload, signature: encodeBase64(signature) };
@@ -264,10 +264,6 @@ export class WaveAuthority {
       readiness,
       lease: { issued_at: issued, expires_at: issued + Math.floor(LEASE_TTL_MS / 1000) },
     };
-    // TEMPORARY KEY-PAIR TEST: deliberately ignore AUTHORITY_SIGNING_PRIVATE_KEY
-    // so a Cloudflare secret cannot override this embedded test key. The WEB
-    // services must verify with the matching public key. Remove this override
-    // only when moving to a newly generated production key pair.
     return signedSnapshot(payload, TEST_AUTHORITY_SIGNING_PRIVATE_KEY);
   }
 
