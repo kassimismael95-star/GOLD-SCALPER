@@ -202,7 +202,7 @@ class BotBridge:
                 # Preserve the fail-closed route decision, but record the exact
                 # resolver failure in WEB logs. This makes signature/configuration
                 # failures diagnosable without exposing details to browser clients.
-                current_app.logger.error(
+                logging.getLogger(__name__).error(
                     "BOT_ROUTE_AUTHORITY_RESOLUTION_FAILED error_type=%s reason=%s",
                     type(exc).__name__, str(exc)[:240],
                 )
